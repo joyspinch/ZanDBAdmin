@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 确定性 SQL 格式化与多语句光标提取器（零 AI）：
+// 1. ExtractStatementAtCursor: 按分号（忽略字符串字面量与注释内分号）定位光标所在的单条 SQL；
+// 2. Format: 将压缩/单行 SQL 整理为商业编辑器风格的多行缩进格式。
+public class SqlFormatter {
+    public static string ExtractStatementAtCursor(string text, int cursor) {
+        if (text == null) { return ""; }
+        string trimmedAll = text.Trim();
+        if (trimmedAll.Length == 0) { return ""; }
+        if (cursor < 0) { cursor = 0; }
+        if (cursor > text.Length) { cursor = text.Length; }
+
+        List<int> splitPos = new List<int>();
+        bool inSingle = false;
+        bool inDouble = false;
+        bool inLineComment = false;
+        int n = text.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            byte ch = text[i];
+            if (inLineComment) {
+                if (ch == (byte)'\n') { inLineComment = false; }
+                continue;
+            }
+            if (!inSingle && !inDouble && ch == (byte)'-' && i + 1 < n && text[i + 1] == (byte)'-') {
+                inLineComment = true;
+                i = i + 1;
+                continue;
+            }
+            if (!inDouble && ch == (byte)'\'') {
+                inSingle = !inSingle;
+                continue;
+            }
+            if (!inSingle && ch == (byte)'"') {
+                inDouble = !inDouble;
+                continue;
+            }
+            if (!inSingle && !inDouble && ch == (byte)';') {
+                splitPos.Add(i);
+            }
+        }
+
+        if (splitPos.Count == 0) {
+            return trimmedAll;
+        }
+
+        int start = 0;
+        for (int k = 0; k < splitPos.Count; k = k + 1) {
+            int semi = splitPos[k];
+            if (cursor <= semi + 1) {
+                string seg = text.Substring(start, semi - start).Trim();
+                if (seg.Length > 0) { return seg; }
+            }
+            start = semi + 1;
+        }
+        if (start < n) {
+            string tail = text.Substring(start, n - start).Trim();
+            if (tail.Length > 0) { return tail; }
+        }
+        // 若光标在末尾分号之后，回退返回最后一条非空语句
+        int prevStart = 0;
+        string lastNonEmpty = trimmedAll;
+        for (int k = 0; k < splitPos.Count; k = k + 1) {
+            int semi = splitPos[k];
+            string seg = text.Substring(prevStart, semi - prevStart).Trim();
+            if (seg.Length > 0) { lastNonEmpty = seg; }
+            prevStart = semi + 1;
+        }
+        return lastNonEmpty;
+    }
+
+    public static string Format(string sql) {
+        if (sql == null) { return ""; }
+        string raw = sql.Trim();
+        if (raw.Length == 0) { return ""; }
+
+        // 先规范空白（保留字符串字面量原样）
+        List<string> tokens = SqlFormatter.Tokenize(raw);
+        StringBuilder sb = new StringBuilder();
+        int parenDepth = 0;
+
+        for (int i = 0; i < tokens.Count; i = i + 1) {
+            string tok = tokens[i];
+            string up = tok.ToUpper();
+            string nextUp = (i + 1 < tokens.Count) ? tokens[i + 1].ToUpper() : "";
+
+            if (tok == "(") {
+                parenDepth = parenDepth + 1;
+                if (sb.Length > 0 && !SqlFormatter.EndsWithSpaceOrNewline(sb)) {
+                    // 函数名后紧跟括号不加空格，关键字后加空格
+                    string prev = i > 0 ? tokens[i - 1].ToUpper() : "";
+                    if (prev == "IN" || prev == "VALUES" || prev == "AND" || prev == "OR" || prev == "WHERE" || prev == "ON") {
+                        sb.Append(" ");
+                    }
+                }
+                sb.Append("(");
+                continue;
+            }
+            if (tok == ")") {
+                if (parenDepth > 0) { parenDepth = parenDepth - 1; }
+                sb.Append(")");
+                continue;
+            }
+            if (tok == ",") {
+                sb.Append(",");
+                if (parenDepth == 0) {
+                    sb.Append("\n  ");
+                } else {
+                    sb.Append(" ");
+                }
+                continue;
+            }
+            if (tok == ";") {
+                sb.Append(";\n\n");
+                continue;
+            }
+            if (tok == ".") {
+                sb.Append(".");
+                continue;
+            }
+
+            bool isMajor = parenDepth == 0 && (
+                up == "SELECT" || up == "FROM" || up == "WHERE"
+                || up == "HAVING" || up == "LIMIT" || up == "OFFSET"
+                || up == "UNION" || up == "SET" || up == "VALUES"
+                || (up == "ORDER" && nextUp == "BY")
+                || (up == "GROUP" && nextUp == "BY")
+                || (up == "LEFT" && nextUp == "JOIN")
+                || (up == "RIGHT" && nextUp == "JOIN")
+                || (up == "INNER" && nextUp == "JOIN")
+                || (up == "FULL" && nextUp == "JOIN")
+                || (up == "CROSS" && nextUp == "JOIN")
+                || (up == "JOIN" && (i == 0 || !SqlFormatter.IsJoinPrefix(tokens[i - 1].ToUpper())))
+            );
+            bool isSubClause = parenDepth == 0 && (up == "AND" || up == "OR");
+
+            if (isMajor && sb.Length > 0) {
+                SqlFormatter.TrimTrailingSpaces(sb);
+                if (!SqlFormatter.EndsWithNewline(sb)) { sb.Append("\n"); }
+                sb.Append(up);
+                continue;
+            }
+            if (isSubClause && sb.Length > 0) {
+                SqlFormatter.TrimTrailingSpaces(sb);
+                if (!SqlFormatter.EndsWithNewline(sb)) { sb.Append("\n  "); }
+                sb.Append(up);
+                continue;
+            }
+
+            bool needSpace = sb.Length > 0
+                && !SqlFormatter.EndsWithSpaceOrNewline(sb)
+                && !SqlFormatter.EndsWithChar(sb, '(')
+                && !SqlFormatter.EndsWithChar(sb, '.');
+            if (needSpace) { sb.Append(" "); }
+            sb.Append(SqlFormatter.IsSqlKeyword(up) ? up : tok);
+        }
+        return sb.ToString().Trim();
+    }
+
+    static bool IsJoinPrefix(string up) {
+        return up == "LEFT" || up == "RIGHT" || up == "INNER" || up == "OUTER" || up == "FULL" || up == "CROSS";
+    }
+
+    static bool IsSqlKeyword(string up) {
+        return up == "SELECT" || up == "FROM" || up == "WHERE" || up == "JOIN"
+            || up == "LEFT" || up == "RIGHT" || up == "INNER" || up == "OUTER" || up == "FULL" || up == "CROSS"
+            || up == "ON" || up == "AND" || up == "OR" || up == "NOT" || up == "IN" || up == "IS" || up == "NULL"
+            || up == "AS" || up == "ORDER" || up == "GROUP" || up == "BY" || up == "HAVING"
+            || up == "LIMIT" || up == "OFFSET" || up == "ASC" || up == "DESC" || up == "DISTINCT"
+            || up == "INSERT" || up == "INTO" || up == "VALUES" || up == "UPDATE" || up == "SET" || up == "DELETE"
+            || up == "CREATE" || up == "TABLE" || up == "DROP" || up == "ALTER" || up == "INDEX" || up == "UNION" || up == "ALL";
+    }
+
+    static List<string> Tokenize(string s) {
+        List<string> outList = new List<string>();
+        int n = s.Length;
+        int i = 0;
+        while (i < n) {
+            byte ch = s[i];
+            if (ch <= 32) { i = i + 1; continue; }
+            if (ch == (byte)'\'' || ch == (byte)'"') {
+                byte q = ch;
+                int start = i;
+                i = i + 1;
+                while (i < n) {
+                    if (s[i] == q) {
+                        i = i + 1;
+                        if (i < n && s[i] == q) { i = i + 1; continue; }
+                        break;
+                    }
+                    i = i + 1;
+                }
+                outList.Add(s.Substring(start, i - start));
+                continue;
+            }
+            if (ch == (byte)'(' || ch == (byte)')' || ch == (byte)',' || ch == (byte)';' || ch == (byte)'.') {
+                outList.Add(s.Substring(i, 1));
+                i = i + 1;
+                continue;
+            }
+            int startW = i;
+            while (i < n && s[i] > 32
+                && s[i] != (byte)'(' && s[i] != (byte)')'
+                && s[i] != (byte)',' && s[i] != (byte)';'
+                && s[i] != (byte)'.' && s[i] != (byte)'\'' && s[i] != (byte)'"') {
+                i = i + 1;
+            }
+            outList.Add(s.Substring(startW, i - startW));
+        }
+        return outList;
+    }
+
+    static void TrimTrailingSpaces(StringBuilder sb) {
+        string cur = sb.ToString();
+        int end = cur.Length;
+        while (end > 0 && cur[end - 1] == (byte)' ') { end = end - 1; }
+        if (end < cur.Length) {
+            sb.Clear();
+            sb.Append(cur.Substring(0, end));
+        }
+    }
+
+    static bool EndsWithNewline(StringBuilder sb) {
+        string cur = sb.ToString();
+        return cur.Length > 0 && cur[cur.Length - 1] == (byte)'\n';
+    }
+
+    static bool EndsWithSpaceOrNewline(StringBuilder sb) {
+        string cur = sb.ToString();
+        if (cur.Length == 0) { return true; }
+        byte last = cur[cur.Length - 1];
+        return last == (byte)' ' || last == (byte)'\n' || last == (byte)'\t';
+    }
+
+    static bool EndsWithChar(StringBuilder sb, char c) {
+        string cur = sb.ToString();
+        return cur.Length > 0 && cur[cur.Length - 1] == (byte)c;
+    }
+}

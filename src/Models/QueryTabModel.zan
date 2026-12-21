@@ -1,0 +1,20 @@
+using System;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// 单个独立 SQL / Redis 查询页签的状态快照（支持多查询标签页无缝切换不丢失文本与结果集）。
+public class QueryTabModel {
+    public string title = "查询 1";
+    public string sql = "";
+    public int cursorPos = 0;
+    public string statusText = "就绪 · Cmd/Ctrl+Enter 运行当前语句";
+    public DbResult lastResult = null;
+
+    public QueryTabModel() { }
+
+    public QueryTabModel(string title, string sql) {
+        this.title = title != null ? title : "查询";
+        this.sql = sql != null ? sql : "";
+    }
+}

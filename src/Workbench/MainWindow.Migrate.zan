@@ -42,13 +42,16 @@ public partial class MainWindow {
         this.migTargetSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的目标库");
         this.migTargetSelect.Grow();
 
-        Button btnReloadSess = new Button("刷新连接列表").Ghost().Small();
+        Button btnQuickTarget = new Button("+ 新建本地目标库").Ghost().Small();
+        btnQuickTarget.Click.Add(() => { this.CreateQuickLocalTargetDb(); });
+        Button btnReloadSess = new Button("刷新列表").Ghost().Small();
         btnReloadSess.Click.Add(() => { this.RefreshMigrateSessionOptions(); });
 
         row1.Add(lSrc);
         row1.Add(this.migSourceSelect);
         row1.Add(lDst);
         row1.Add(this.migTargetSelect);
+        row1.Add(btnQuickTarget);
         row1.Add(btnReloadSess);
         cfgCard.Add(row1);
 
@@ -115,6 +118,18 @@ public partial class MainWindow {
         pane.Add(this.migReportHost);
 
         return pane;
+    }
+
+    void CreateQuickLocalTargetDb() {
+        string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        ConnectionProfile p = new ConnectionProfile();
+        p.id = "local-target-" + stamp;
+        p.name = "本地迁移目标库 (SQLite)";
+        p.groupName = "迁移目标";
+        p.engine = EngineKind.SQLite;
+        p.filePath = this.store.baseDir + "/migrated_" + stamp + ".db";
+        this.UpsertProfile(p);
+        this.ConnectProfile(p);
     }
 
     void RefreshMigrateSessionOptions() {

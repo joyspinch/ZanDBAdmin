@@ -10,7 +10,7 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// ZanDBAdmin 主工作台窗口（商业级单标题栏 + 左对象树 / 右六页签工作台，零 AI，全皮肤原生适配）。
+// ZanDBAdmin 主工作台窗口（商业级单标题栏 + 键盘流快捷键 + 库切换 + 多查询 Tab + 可拖拽分隔 + 全皮肤原生适配）。
 public partial class MainWindow {
     Form form;
     App app;
@@ -23,8 +23,11 @@ public partial class MainWindow {
     List<string> queryHistory = new List<string>();
     string activeTableName = "";
 
-    // 顶部极简命令条与状态栏（标题与外观入口统一由窗口原生标题栏承担，绝不重复）
+    // 顶部极简命令条与状态栏
     Label connBadge;
+    SelectBox dbSelect;
+    List<string> dbOptions = new List<string>();
+    bool suppressDbSwitch = false;
     Label serverInfoLabel;
     Button btnNewConn;
     Button btnEditConn;
@@ -39,6 +42,7 @@ public partial class MainWindow {
 
     // 右侧主工作区 Tabs（6 大功能页）
     Tabs workspaceTabs;
+    int currentWorkspaceTab = 2;
     Panel paneData;
     Panel paneStructure;
     Panel paneQuery;
@@ -72,9 +76,15 @@ public partial class MainWindow {
     Panel structDdlPane;
     TextArea ddlViewer;
 
-    // SQL / Redis 查询与确定性自动补全页
+    // SQL / Redis 多标签页查询与确定性自动补全
+    List<QueryTabModel> queryTabs = new List<QueryTabModel>();
+    int activeQueryTabIdx = 0;
+    int nextQueryTabSeq = 1;
+    Tabs querySubTabs;
+    bool suppressQueryTabSwitch = false;
     TextArea sqlEditor;
     Button btnRunQuery;
+    Button btnRunAllQuery;
     Button btnExplainQuery;
     Button btnFormatSql;
     Button btnExportCsv;
@@ -88,6 +98,7 @@ public partial class MainWindow {
     List<CompletionItem> currentCompletions = new List<CompletionItem>();
     int acReplaceStart = 0;
     int acReplaceEnd = 0;
+    bool autoRanInitialSample = false;
 
     // 执行历史页
     ScrollColumn historyScroll;
@@ -98,6 +109,18 @@ public partial class MainWindow {
         return this.sessionMgr.GetActive();
     }
 
+    public int ActiveWorkspaceTabIndex() {
+        return this.currentWorkspaceTab;
+    }
+
+    public bool IsSqlEditorFocused(Control focused) {
+        return focused != null && this.sqlEditor != null && focused == this.sqlEditor;
+    }
+
+    public bool HasCompletions() {
+        return this.currentCompletions != null && this.currentCompletions.Count > 0;
+    }
+
     public void Run() {
         this.profiles = this.store.LoadConnections();
         this.queryHistory = this.store.LoadHistory();
@@ -106,11 +129,11 @@ public partial class MainWindow {
             this.store.SaveConnections(this.profiles);
         }
 
-        // 窗口标题简洁唯一，外观与 12 套皮肤抽屉由原生标题栏调色板按钮统一承载
-        this.form = Form.Create("ZanDBAdmin", 1400, 860);
+        this.form = Form.Create("ZanDBAdmin", 1420, 880);
         this.app = this.form.GetApp();
         this.app.EnableSkins();
         ThemeSettings.Enable(this.app);
+        this.app.UseKeyRouter(new WorkbenchKeyRouter(this));
         this.app.Backdrop.SetStaticSkinFx();
         this.app.SetMaxFps(60.0);
 
@@ -119,7 +142,7 @@ public partial class MainWindow {
 
         shell.Add(this.BuildCommandBar());
 
-        SplitPanel split = new SplitPanel(0, 272);
+        SplitPanel split = new SplitPanel(0, 276);
         split.Grow();
         split.First().Add(this.BuildSidebar());
         split.Second().Add(this.BuildWorkspace());
@@ -127,12 +150,11 @@ public partial class MainWindow {
 
         this.statusBar = new StatusBar();
         this.statusBar.AddLeft("就绪");
-        this.statusBar.AddRight("确定性自动补全");
+        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行 · Tab 补全 · Cmd/Ctrl+T 新查询 · 双击行编辑");
         this.statusBar.AddRight("活跃连接: 0");
         shell.Add(this.statusBar);
 
         this.form.Add(shell);
-        // 默认采用岩灰（slate）专业工作台皮肤，可通过标题栏外观按钮自由切换全部 12 套内置皮肤
         this.app.ApplySkinName("slate");
         this.app.UseAppCss(WorkbenchCss.Build());
 
@@ -153,9 +175,16 @@ public partial class MainWindow {
         left.AddClass("db-bar");
         this.connBadge = new Label("未连接");
         this.connBadge.AddClass("db-badge");
+
+        this.dbSelect = SelectBox.FromOptions(new List<string>(), "切换库 / Schema");
+        this.dbSelect.SetShown(false);
+        this.dbSelect.Change.Add(() => { this.OnDatabaseSelectChanged(); });
+
         this.serverInfoLabel = new Label("");
         this.serverInfoLabel.AddClass("db-muted");
+
         left.Add(this.connBadge);
+        left.Add(this.dbSelect);
         left.Add(this.serverInfoLabel);
 
         Flex right = Flex.Row().AlignCenter();
@@ -163,6 +192,7 @@ public partial class MainWindow {
 
         this.btnRefresh = new Button("刷新").Ghost().Small();
         this.btnRefresh.Icon = "refresh";
+        this.btnRefresh.Tip = "Cmd/Ctrl+R 刷新元数据";
         this.btnRefresh.Click.Add(() => { this.RefreshActiveSchema(); });
 
         this.btnEditConn = new Button("连接属性").Ghost().Small();
@@ -193,10 +223,18 @@ public partial class MainWindow {
         Flex head = Flex.Row().Between().AlignCenter();
         Label title = new Label("对象浏览器");
         title.AddClass("db-side-title");
+
+        Flex sideActs = Flex.Row().AlignCenter();
+        sideActs.AddClass("db-subbar");
+        Button btnDelConn = new Button("删连接").Ghost().Small();
+        btnDelConn.Click.Add(() => { this.PromptDeleteActiveProfile(); });
         Button btnNewTbl = new Button("+ 建表").Ghost().Small();
         btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
+        sideActs.Add(btnDelConn);
+        sideActs.Add(btnNewTbl);
+
         head.Add(title);
-        head.Add(btnNewTbl);
+        head.Add(sideActs);
         side.Add(head);
 
         this.treeSearch = new Input("筛选连接 / 表 / 视图 / Key...");
@@ -240,7 +278,8 @@ public partial class MainWindow {
         return main;
     }
 
-    void ShowWorkspaceTab(int idx) {
+    public void ShowWorkspaceTab(int idx) {
+        this.currentWorkspaceTab = idx;
         this.workspaceTabs.ActiveIndex.Set(idx);
         this.paneData.SetShown(idx == 0);
         this.paneStructure.SetShown(idx == 1);
@@ -278,6 +317,10 @@ public partial class MainWindow {
         st.striped = true;
         st.showStatusBar = true;
         st.ScaleDefaultWidths = true;
+        if (trackAsBrowseGrid) {
+            // 双击数据浏览表格中的任意单元格，直接打开编辑该行弹窗
+            st.CellDoubleClick.Add(() => { this.OpenEditSelectedRowDialog(); });
+        }
         DataTableControl tbl = new DataTableControl(DbResultRowSource.BuildColumns(res), src, st);
         tbl.RowHeightPx = 28;
         tbl.AddClass("db-grid");
@@ -289,7 +332,6 @@ public partial class MainWindow {
         }
     }
 
-    // 统一的高危操作二次确认模态框（确认按钮走 Danger 语义，避免误删表/误删行）。
     void ConfirmDanger(string title, string message, string confirmLabel, Action onConfirm) {
         Modal m = new Modal(title);
         Panel body = Panel.Column();

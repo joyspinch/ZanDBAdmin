@@ -180,17 +180,22 @@ public class Program {
             return 1;
         }
 
-        // 7. 确定性自动补全（FROM / 别名点号 / PG 方言 / Redis 命令）
+        // 7. 确定性自动补全（FROM / 别名点号 / PG 方言 / Redis 命令）+ SQL 格式化与光标单句提取
         int rs = 0;
         int re = 0;
         List<CompletionItem> cAlias = CompletionEngine.Complete(
             "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id", 12, EngineKind.SQLite, cat, out rs, out re);
         List<CompletionItem> cPg = CompletionEngine.Complete("SELECT DATE_TR", 14, EngineKind.PostgreSQL, cat, out rs, out re);
         List<CompletionItem> cRedis = CompletionEngine.Complete("HGET", 4, EngineKind.Redis, null, out rs, out re);
+        string fmt = SqlFormatter.Format("select o.id, o.status from orders o where o.id > 1 order by o.id desc");
+        string multi = "SELECT 1;\nSELECT * FROM orders;\nSELECT 3;";
+        string curStmt = SqlFormatter.ExtractStatementAtCursor(multi, 16);
         if (cAlias.Count == 0 || cAlias[0].label != "total_cents"
             || cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()"
-            || cRedis.Count == 0 || cRedis[0].label != "HGET") {
-            Console.WriteLine("FAIL: deterministic completion verification failed");
+            || cRedis.Count == 0 || cRedis[0].label != "HGET"
+            || fmt.IndexOf("\nFROM orders", 0) < 0
+            || curStmt != "SELECT * FROM orders") {
+            Console.WriteLine("FAIL: deterministic completion or formatter verification failed");
             mgr.CloseAll();
             return 1;
         }

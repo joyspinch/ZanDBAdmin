@@ -1,0 +1,79 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core.Input;
+
+namespace ZanDBAdmin;
+
+// 商业级键盘快捷键路由器：在控件消费 KeyDown 之前拦截全局与编辑器高频快捷键。
+// - Cmd/Ctrl + Enter       运行光标所在 SQL 语句
+// - Cmd/Ctrl + Shift+Enter 运行编辑器全部 SQL
+// - Cmd/Ctrl + E           EXPLAIN 执行计划
+// - Cmd/Ctrl + Shift + F   格式化 SQL
+// - Cmd/Ctrl + T           新建独立查询 Tab
+// - Cmd/Ctrl + R           刷新当前表数据 / 元数据
+// - Tab（编辑器聚焦且有候选） 直接采纳首项确定性自动补全
+public class WorkbenchKeyRouter : IKeyRouter {
+    MainWindow win;
+
+    public WorkbenchKeyRouter(MainWindow win) {
+        this.win = win;
+    }
+
+    public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
+        if (this.win == null) { return false; }
+        bool hasPrimary = ((mods & 1) != 0) || ((mods & 8) != 0); // Ctrl or macOS Cmd
+        bool hasShift = (mods & 2) != 0;
+        bool hasAlt = (mods & 4) != 0;
+
+        // Tab 在 SQL 编辑器内直接采纳首项补全（不吞 Shift+Tab 反向焦点移动）
+        if (keyCode == 9 && !hasPrimary && !hasShift && !hasAlt) {
+            if (this.win.IsSqlEditorFocused(focused) && this.win.HasCompletions()) {
+                this.win.AcceptCompletion(0);
+                return true;
+            }
+            return false;
+        }
+
+        if (!hasPrimary || hasAlt) { return false; }
+
+        // Cmd/Ctrl + Enter（或 Shift+Enter 运行全部）
+        if (keyCode == 13 || keyCode == 10) {
+            if (this.win.ActiveWorkspaceTabIndex() == 2) {
+                this.win.ExecuteEditorQuery(hasShift);
+                return true;
+            }
+            return false;
+        }
+
+        // Cmd/Ctrl + T：新建查询 Tab
+        if (keyCode == 84 || keyCode == 116) {
+            this.win.ShowWorkspaceTab(2);
+            this.win.AddNewQueryTab("");
+            return true;
+        }
+
+        // Cmd/Ctrl + E：EXPLAIN 执行计划
+        if ((keyCode == 69 || keyCode == 101) && this.win.ActiveWorkspaceTabIndex() == 2) {
+            this.win.ExplainEditorQuery();
+            return true;
+        }
+
+        // Cmd/Ctrl + Shift + F：SQL 格式化
+        if ((keyCode == 70 || keyCode == 102) && hasShift && this.win.ActiveWorkspaceTabIndex() == 2) {
+            this.win.FormatEditorSql();
+            return true;
+        }
+
+        // Cmd/Ctrl + R：刷新数据或元数据
+        if (keyCode == 82 || keyCode == 114) {
+            if (this.win.ActiveWorkspaceTabIndex() == 0) {
+                this.win.LoadActiveTableRows();
+            } else {
+                this.win.RefreshActiveSchema();
+            }
+            return true;
+        }
+
+        return false;
+    }
+}
