@@ -2,36 +2,44 @@ using System;
 
 namespace ZanDBAdmin;
 
-// ZanDBAdmin 工作台应用级 CSS（100% 使用 var(--*) 皮肤令牌，无缝兼容全部内置明暗皮肤）。
+// ZanDBAdmin 工作台应用级 CSS：
+// - 100% 遵循 Zan.Gui 皮肤令牌（var(--*)），绝不硬编码颜色；
+// - 根容器保持透明背景，完整保留各套内置皮肤（瓷白/曜黑/月藤/星雾/霁蓝/山墨/漆金/液态玻璃/磨砂等）的画布渐变、壁纸与玻璃材质。
 public class WorkbenchCss {
     public static string Build() {
         return
-            ".db-shell { background: var(--bg-canvas); }\n"
-            + ".db-toolbar { padding: 8px 12px; gap: 8px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }\n"
+            ".db-toolbar { padding: 8px 12px; gap: 8px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }\n"
             + ".db-brand { font-size: var(--font-size-large); font-weight: 600; color: var(--fg-primary); }\n"
             + ".db-badge { font-size: var(--font-size-small); color: var(--primary-soft-fg); background: var(--primary-soft-bg); padding: 2px 8px; border-radius: var(--radius-full); }\n"
             + ".db-muted { font-size: var(--font-size-small); color: var(--fg-secondary); }\n"
+            + ".db-skin-select { min-width: 132px; }\n"
             + ".db-sidebar { padding: 10px; gap: 8px; background: var(--bg-surface); border-right: 1px solid var(--border-subtle); }\n"
             + ".db-side-header { gap: 6px; }\n"
             + ".db-side-title { font-size: var(--font-size-medium); font-weight: 600; color: var(--fg-primary); }\n"
             + ".db-tree { min-height: 200px; }\n"
-            + ".db-main { padding: 10px 12px; gap: 8px; background: var(--bg-canvas); }\n"
+            + ".db-main { padding: 10px 12px; gap: 8px; }\n"
             + ".db-pane { gap: 8px; padding-top: 6px; }\n"
             + ".db-bar { gap: 8px; align-items: center; }\n"
-            + ".db-filter-input { min-width: 240px; }\n"
+            + ".db-filter-input { min-width: 220px; }\n"
             + ".db-editor { min-height: 150px; max-height: 260px; font-family: monospace; font-size: var(--font-size-medium); }\n"
-            + ".db-ddl-box { min-height: 130px; font-family: monospace; font-size: var(--font-size-small); }\n"
-            + ".db-ac-panel { padding: 6px 8px; gap: 6px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
+            + ".db-ddl-box { min-height: 120px; font-family: monospace; font-size: var(--font-size-small); }\n"
+            + ".db-ac-panel { padding: 8px 10px; gap: 8px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
             + ".db-ac-list { gap: 4px; }\n"
             + ".db-ac-btn { font-size: var(--font-size-small); }\n"
-            + ".db-grid-host { min-height: 220px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
-            + ".db-grid { min-height: 210px; }\n"
+            + ".db-grid-host { min-height: 180px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
+            + ".db-grid { min-height: 170px; }\n"
             + ".db-status-ok { color: var(--fg-primary); font-size: var(--font-size-small); }\n"
             + ".db-status-err { color: var(--danger-ink); font-size: var(--font-size-small); }\n"
-            + ".db-modal-body { gap: 10px; min-width: 480px; padding: 4px 0; }\n"
+            + ".db-modal-body { gap: 10px; min-width: 520px; padding: 4px 0; }\n"
             + ".db-form-row { gap: 8px; align-items: center; }\n"
             + ".db-form-label { min-width: 96px; font-size: var(--font-size-small); color: var(--fg-secondary); }\n"
             + ".db-form-field { min-width: 320px; }\n"
+            + ".db-crud-scroll { min-height: 180px; max-height: 360px; gap: 8px; }\n"
+            + ".db-crud-label { min-width: 150px; font-size: var(--font-size-small); color: var(--fg-secondary); }\n"
+            + ".db-kpi-row { gap: 8px; }\n"
+            + ".db-kpi-card { padding: 10px 12px; gap: 4px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
+            + ".db-kpi-value { font-size: var(--font-size-large); font-weight: 600; color: var(--fg-primary); }\n"
+            + ".db-mon-scroll { min-height: 240px; gap: 8px; }\n"
             + ".db-history-scroll { min-height: 240px; gap: 6px; }\n"
             + ".db-history-item { padding: 6px 8px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); gap: 6px; }\n";
     }

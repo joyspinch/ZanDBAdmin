@@ -1,4 +1,6 @@
 build/
-_scratch/
+.zan-cache/
+*.db-journal
+*.db-wal
+*.db-shm
 .DS_Store
-zan_leaks.log

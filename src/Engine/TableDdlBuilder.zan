@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 跨方言 DDL 构建器：支持可视建表、加列、建索引、删表，并用于跨库数据迁移的目标表结构翻译。
+public class TableDdlBuilder {
+    public static string BuildCreateTable(int providerId, string tableName, List<ColumnMeta> columns, bool ifNotExists) {
+        if (tableName == null || tableName.Length == 0 || columns == null || columns.Count == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("CREATE TABLE ");
+        if (ifNotExists && providerId != DbProvider.SqlServer && providerId != DbProvider.Firebird) {
+            sb.Append("IF NOT EXISTS ");
+        }
+        sb.Append(Dialect.QuoteIdentifier(providerId, tableName));
+        sb.Append(" (\n");
+
+        List<string> pkCols = new List<string>();
+        for (int i = 0; i < columns.Count; i = i + 1) {
+            if (columns[i].primaryKey) { pkCols.Add(columns[i].name); }
+        }
+        bool singlePk = pkCols.Count == 1;
+
+        for (int i = 0; i < columns.Count; i = i + 1) {
+            ColumnMeta c = columns[i];
+            if (i > 0) { sb.Append(",\n"); }
+            sb.Append("  ");
+            sb.Append(Dialect.QuoteIdentifier(providerId, c.name));
+            sb.Append(" ");
+            sb.Append(TableDdlBuilder.MapColumnType(providerId, c.dataType));
+            if (singlePk && c.primaryKey) {
+                sb.Append(" PRIMARY KEY");
+            } else if (!c.nullable) {
+                sb.Append(" NOT NULL");
+            }
+            if (c.defaultValue != null && c.defaultValue.Length > 0) {
+                sb.Append(" DEFAULT ");
+                sb.Append(c.defaultValue);
+            }
+        }
+
+        if (pkCols.Count > 1) {
+            sb.Append(",\n  PRIMARY KEY (");
+            for (int k = 0; k < pkCols.Count; k = k + 1) {
+                if (k > 0) { sb.Append(", "); }
+                sb.Append(Dialect.QuoteIdentifier(providerId, pkCols[k]));
+            }
+            sb.Append(")");
+        }
+        sb.Append("\n)");
+        return sb.ToString();
+    }
+
+    public static string BuildAddColumn(int providerId, string tableName, ColumnMeta col) {
+        if (tableName == null || tableName.Length == 0 || col == null || col.name.Length == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ALTER TABLE ");
+        sb.Append(Dialect.QuoteIdentifier(providerId, tableName));
+        sb.Append(" ADD COLUMN ");
+        sb.Append(Dialect.QuoteIdentifier(providerId, col.name));
+        sb.Append(" ");
+        sb.Append(TableDdlBuilder.MapColumnType(providerId, col.dataType));
+        if (!col.nullable) { sb.Append(" NOT NULL"); }
+        if (col.defaultValue != null && col.defaultValue.Length > 0) {
+            sb.Append(" DEFAULT ");
+            sb.Append(col.defaultValue);
+        }
+        return sb.ToString();
+    }
+
+    public static string BuildCreateIndex(int providerId, string tableName, string indexName, string colsCsv, bool unique) {
+        return Dialect.IndexDdl(providerId, indexName, tableName, colsCsv, unique);
+    }
+
+    public static string BuildDropTable(int providerId, string tableName) {
+        string q = Dialect.QuoteIdentifier(providerId, tableName);
+        if (providerId == DbProvider.Firebird) {
+            return "DROP TABLE " + q;
+        }
+        return "DROP TABLE IF EXISTS " + q;
+    }
+
+    // 将通用或源库类型映射为目标方言兼容的列类型。
+    public static string MapColumnType(int providerId, string rawType) {
+        if (rawType == null || rawType.Trim().Length == 0) {
+            return providerId == DbProvider.SQLite ? "TEXT" : "VARCHAR(255)";
+        }
+        string u = rawType.Trim().ToUpper();
+        bool isMy = providerId == DbProvider.MySQL || providerId == DbProvider.MariaDB;
+        bool isPg = providerId == DbProvider.PostgreSQL || providerId == DbProvider.OpenGauss || providerId == DbProvider.Kingbase;
+        bool isMs = providerId == DbProvider.SqlServer || providerId == DbProvider.DM;
+
+        if (u.IndexOf("BIGINT", 0) >= 0) {
+            return providerId == DbProvider.SQLite ? "INTEGER" : "BIGINT";
+        }
+        if (u.IndexOf("INT", 0) >= 0) {
+            return providerId == DbProvider.SQLite ? "INTEGER" : "INT";
+        }
+        if (u.IndexOf("BOOL", 0) >= 0 || u == "BIT") {
+            if (isMy) { return "TINYINT(1)"; }
+            if (isMs) { return "BIT"; }
+            if (providerId == DbProvider.SQLite) { return "INTEGER"; }
+            return "BOOLEAN";
+        }
+        if (u.IndexOf("DOUBLE", 0) >= 0 || u.IndexOf("FLOAT", 0) >= 0 || u.IndexOf("REAL", 0) >= 0) {
+            if (providerId == DbProvider.SQLite) { return "REAL"; }
+            if (isMs) { return "FLOAT"; }
+            return "DOUBLE PRECISION";
+        }
+        if (u.IndexOf("DECIMAL", 0) >= 0 || u.IndexOf("NUMERIC", 0) >= 0) {
+            return rawType.Trim();
+        }
+        if (u.IndexOf("TIMESTAMP", 0) >= 0 || u.IndexOf("DATETIME", 0) >= 0) {
+            if (providerId == DbProvider.SQLite) { return "TEXT"; }
+            if (isMs) { return "DATETIME2"; }
+            if (isPg) { return "TIMESTAMPTZ"; }
+            return "DATETIME";
+        }
+        if (u.IndexOf("BLOB", 0) >= 0 || u.IndexOf("BYTEA", 0) >= 0 || u.IndexOf("BINARY", 0) >= 0) {
+            if (isPg) { return "BYTEA"; }
+            if (isMs) { return "VARBINARY(MAX)"; }
+            return "BLOB";
+        }
+        if (u.IndexOf("TEXT", 0) >= 0 || u.IndexOf("CLOB", 0) >= 0 || u.IndexOf("JSON", 0) >= 0) {
+            if (isMs) { return "NVARCHAR(MAX)"; }
+            if (isPg && u.IndexOf("JSON", 0) >= 0) { return "JSONB"; }
+            return "TEXT";
+        }
+        if (u.IndexOf("CHAR", 0) >= 0) {
+            if (providerId == DbProvider.SQLite) { return "TEXT"; }
+            return rawType.Trim();
+        }
+        return rawType.Trim();
+    }
+}

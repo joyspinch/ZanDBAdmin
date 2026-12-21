@@ -1,0 +1,57 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// 单次查询延迟记录（本地查询性能剖析器条目）。
+public class QueryProfileEntry {
+    public long timestampMs = 0L;
+    public string engineName = "";
+    public string sql = "";
+    public long elapsedMs = 0L;
+    public int rowCount = 0;
+    public bool ok = true;
+
+    public QueryProfileEntry() { }
+
+    public QueryProfileEntry(long ts, string engineName, string sql, long elapsedMs, int rowCount, bool ok) {
+        this.timestampMs = ts;
+        this.engineName = engineName != null ? engineName : "";
+        this.sql = sql != null ? sql : "";
+        this.elapsedMs = elapsedMs;
+        this.rowCount = rowCount;
+        this.ok = ok;
+    }
+}
+
+// 跨引擎实时性能监测快照（供监控面板与诊断报告消费）。
+public class PerfSnapshot {
+    public long collectedAtMs = 0L;
+    public string engineLabel = "";
+    public string serverVersion = "";
+    public string statusSummary = "";
+    public int activeConnections = 0;
+    public string memoryOrSize = "-";
+    public double cacheHitRatePct = 0.0 - 1.0; // <0 表示该引擎无此指标
+    public string throughputText = "-";
+    public long slowQueryCount = 0L;
+    public long totalQueriesLocal = 0L;
+    public double avgLatencyMs = 0.0;
+    public long p95LatencyMs = 0L;
+    public long maxLatencyMs = 0L;
+
+    public DbResult metricsTable = null;    // 关键运行指标键值表
+    public DbResult sessionsTable = null;   // 活跃连接 / Processlist / 表统计
+    public DbResult slowLogTable = null;    // 慢查询 / 本地剖析明细
+
+    public PerfSnapshot() { }
+
+    public string CacheHitText() {
+        if (this.cacheHitRatePct < 0.0) { return "N/A"; }
+        long tenths = (long)(this.cacheHitRatePct * 10.0 + 0.5);
+        long whole = tenths / 10L;
+        long frac = tenths % 10L;
+        return Convert.ToString(whole) + "." + Convert.ToString(frac) + "%";
+    }
+}

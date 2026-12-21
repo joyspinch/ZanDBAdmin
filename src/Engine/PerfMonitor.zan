@@ -1,0 +1,406 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// 跨引擎实时性能监测与本地查询剖析器（SQLite / MySQL / PG / SQL Server / Redis + EXPLAIN 执行计划）。
+public class PerfMonitor {
+    public List<QueryProfileEntry> entries = new List<QueryProfileEntry>();
+    public long slowThresholdMs = 100L;
+
+    public PerfMonitor() { }
+
+    public void Record(string engineName, string sql, long elapsedMs, int rowCount, bool ok) {
+        string clean = sql != null ? sql.Trim() : "";
+        if (clean.Length > 240) { clean = clean.Substring(0, 240) + "..."; }
+        this.entries.Insert(0, new QueryProfileEntry(
+            DateTime.GetCurrentUnixMilliseconds(), engineName, clean, elapsedMs, rowCount, ok));
+        while (this.entries.Count > 500) {
+            this.entries.RemoveAt(this.entries.Count - 1);
+        }
+    }
+
+    public async PerfSnapshot CollectAsync(DbSession sess) {
+        PerfSnapshot snap = new PerfSnapshot();
+        snap.collectedAtMs = DateTime.GetCurrentUnixMilliseconds();
+        this.FillLocalProfilerStats(snap);
+
+        if (sess == null || !sess.IsConnected()) {
+            snap.engineLabel = "未连接";
+            snap.statusSummary = "请先连接数据库以采集实时运行指标";
+            snap.metricsTable = DbResult.Empty();
+            snap.sessionsTable = DbResult.Empty();
+            return snap;
+        }
+
+        int kind = sess.profile.engine;
+        snap.engineLabel = EngineKind.DisplayName(kind);
+        snap.serverVersion = sess.catalog != null ? sess.catalog.serverVersion : "";
+
+        if (kind == EngineKind.SQLite) {
+            await PerfMonitor.CollectSqliteAsync(sess, snap);
+        } else if (EngineKind.IsMySqlFamily(kind)) {
+            await PerfMonitor.CollectMySqlAsync(sess, snap);
+        } else if (EngineKind.IsPgFamily(kind)) {
+            await PerfMonitor.CollectPgAsync(sess, snap);
+        } else if (kind == EngineKind.SqlServer) {
+            await PerfMonitor.CollectSqlServerAsync(sess, snap);
+        } else if (EngineKind.IsRedis(kind)) {
+            await PerfMonitor.CollectRedisAsync(sess, snap);
+        } else {
+            snap.statusSummary = "基础监控已就绪（本地查询延迟剖析已启用）";
+            snap.metricsTable = PerfMonitor.BuildSingleKv("Engine", snap.engineLabel);
+            snap.sessionsTable = DbResult.Empty();
+        }
+        return snap;
+    }
+
+    public PerfSnapshot CollectSync(DbSession sess) {
+        return await this.CollectAsync(sess);
+    }
+
+    // 跨方言 SQL 执行计划（EXPLAIN / EXPLAIN QUERY PLAN）。
+    public static async QueryOutcome ExplainAsync(DbSession sess, string sql) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (sess == null || !sess.IsConnected()) {
+            return QueryOutcome.Fail(sql, "当前未连接数据库", 0L);
+        }
+        if (EngineKind.IsRedis(sess.profile.engine)) {
+            return QueryOutcome.Fail(sql, "Redis 不支持 SQL EXPLAIN，请直接执行 SLOWLOG GET 20", 0L);
+        }
+        string trimmed = sql != null ? sql.Trim() : "";
+        if (trimmed.Length == 0) {
+            return QueryOutcome.Fail("", "请先输入要分析的 SQL 语句", 0L);
+        }
+
+        int kind = sess.profile.engine;
+        string explainSql = "EXPLAIN " + trimmed;
+        if (kind == EngineKind.SQLite) {
+            explainSql = "EXPLAIN QUERY PLAN " + trimmed;
+        }
+        try {
+            DbResult res = await sess.sqlConn.QueryAsync(explainSql);
+            return QueryOutcome.Rows(explainSql, res, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail(explainSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public static QueryOutcome ExplainSync(DbSession sess, string sql) {
+        return await PerfMonitor.ExplainAsync(sess, sql);
+    }
+
+    void FillLocalProfilerStats(PerfSnapshot snap) {
+        int n = this.entries.Count;
+        snap.totalQueriesLocal = (long)n;
+        long sum = 0L;
+        long maxMs = 0L;
+        long slowCnt = 0L;
+        List<long> latencies = new List<long>();
+
+        DbResult logTbl = new DbResult();
+        logTbl.SetColumnCount(5);
+        logTbl.AddColumnName("状态");
+        logTbl.AddColumnName("耗时(ms)");
+        logTbl.AddColumnName("行数");
+        logTbl.AddColumnName("引擎");
+        logTbl.AddColumnName("SQL / 命令");
+
+        for (int i = 0; i < n; i = i + 1) {
+            QueryProfileEntry e = this.entries[i];
+            sum = sum + e.elapsedMs;
+            if (e.elapsedMs > maxMs) { maxMs = e.elapsedMs; }
+            if (e.elapsedMs >= this.slowThresholdMs) { slowCnt = slowCnt + 1L; }
+            latencies.Add(e.elapsedMs);
+
+            List<string> row = new List<string>();
+            row.Add(e.ok ? (e.elapsedMs >= this.slowThresholdMs ? "SLOW" : "OK") : "ERR");
+            row.Add(Convert.ToString(e.elapsedMs));
+            row.Add(Convert.ToString(e.rowCount));
+            row.Add(e.engineName);
+            row.Add(e.sql);
+            logTbl.AddRow(row);
+        }
+
+        snap.slowQueryCount = slowCnt;
+        snap.maxLatencyMs = maxMs;
+        snap.avgLatencyMs = n > 0 ? ((double)sum / (double)n) : 0.0;
+        snap.p95LatencyMs = PerfMonitor.ComputeP95(latencies);
+        snap.slowLogTable = logTbl;
+    }
+
+    static long ComputeP95(List<long> vals) {
+        int n = vals.Count;
+        if (n == 0) { return 0L; }
+        // 插入排序
+        for (int i = 1; i < n; i = i + 1) {
+            long cur = vals[i];
+            int j = i - 1;
+            while (j >= 0 && vals[j] > cur) {
+                vals[j + 1] = vals[j];
+                j = j - 1;
+            }
+            vals[j + 1] = cur;
+        }
+        int idx = (n * 95) / 100;
+        if (idx >= n) { idx = n - 1; }
+        return vals[idx];
+    }
+
+    static async void CollectSqliteAsync(DbSession sess, PerfSnapshot snap) {
+        snap.activeConnections = 1;
+        long pageCount = 0L;
+        long pageSize = 4096L;
+        long freelist = 0L;
+        string journal = "delete";
+        string cacheSize = "";
+        string syncMode = "";
+
+        try {
+            DbResult r1 = await sess.sqlConn.QueryAsync("PRAGMA page_count");
+            if (r1 != null && r1.RowCount() > 0) { pageCount = r1.GetLong(0, 0); }
+        } catch (Exception e) { }
+        try {
+            DbResult r2 = await sess.sqlConn.QueryAsync("PRAGMA page_size");
+            if (r2 != null && r2.RowCount() > 0) { pageSize = r2.GetLong(0, 0); }
+        } catch (Exception e) { }
+        try {
+            DbResult r3 = await sess.sqlConn.QueryAsync("PRAGMA freelist_count");
+            if (r3 != null && r3.RowCount() > 0) { freelist = r3.GetLong(0, 0); }
+        } catch (Exception e) { }
+        try { journal = await sess.sqlConn.ExecuteScalarAsync("PRAGMA journal_mode"); } catch (Exception e) { }
+        try { cacheSize = await sess.sqlConn.ExecuteScalarAsync("PRAGMA cache_size"); } catch (Exception e) { }
+        try { syncMode = await sess.sqlConn.ExecuteScalarAsync("PRAGMA synchronous"); } catch (Exception e) { }
+
+        long totalBytes = pageCount * pageSize;
+        snap.memoryOrSize = PerfMonitor.FormatBytes(totalBytes);
+        snap.throughputText = "Journal: " + journal + " · Page: " + Convert.ToString(pageSize) + "B";
+        snap.statusSummary = "SQLite 健康 · 文件 " + snap.memoryOrSize + " · 空闲页 " + Convert.ToString(freelist);
+
+        DbResult kv = new DbResult();
+        kv.SetColumnCount(2);
+        kv.AddColumnName("指标项");
+        kv.AddColumnName("当前值");
+        PerfMonitor.AddKv(kv, "文件体积", snap.memoryOrSize);
+        PerfMonitor.AddKv(kv, "总页数 (page_count)", Convert.ToString(pageCount));
+        PerfMonitor.AddKv(kv, "页大小 (page_size)", Convert.ToString(pageSize) + " bytes");
+        PerfMonitor.AddKv(kv, "空闲页 (freelist_count)", Convert.ToString(freelist));
+        PerfMonitor.AddKv(kv, "日志模式 (journal_mode)", journal);
+        PerfMonitor.AddKv(kv, "缓存页数 (cache_size)", cacheSize);
+        PerfMonitor.AddKv(kv, "同步级别 (synchronous)", syncMode);
+        snap.metricsTable = kv;
+
+        // 统计每张表的实时行数作为对象热力表
+        DbResult tblStats = new DbResult();
+        tblStats.SetColumnCount(4);
+        tblStats.AddColumnName("表名");
+        tblStats.AddColumnName("类型");
+        tblStats.AddColumnName("列数");
+        tblStats.AddColumnName("实时行数");
+        if (sess.catalog != null) {
+            for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+                TableMeta t = sess.catalog.tables[i];
+                long cnt = await CrudEngine.CountRowsAsync(sess, t.name, "");
+                List<string> row = new List<string>();
+                row.Add(t.name);
+                row.Add(t.kind);
+                row.Add(Convert.ToString(t.columns.Count));
+                row.Add(Convert.ToString(cnt));
+                tblStats.AddRow(row);
+            }
+        }
+        snap.sessionsTable = tblStats;
+    }
+
+    static async void CollectMySqlAsync(DbSession sess, PerfSnapshot snap) {
+        Dictionary<string, string> st = new Dictionary<string, string>();
+        try {
+            DbResult r = await sess.sqlConn.QueryAsync(
+                "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Questions','Queries','Slow_queries','Uptime','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Bytes_received','Bytes_sent')");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    st[r.GetString(i, 0)] = r.GetString(i, 1);
+                }
+            }
+        } catch (Exception e) { }
+
+        string tc = PerfMonitor.DictGet(st, "Threads_connected", "0");
+        string tr = PerfMonitor.DictGet(st, "Threads_running", "0");
+        string up = PerfMonitor.DictGet(st, "Uptime", "1");
+        string q = PerfMonitor.DictGet(st, "Questions", "0");
+        string slow = PerfMonitor.DictGet(st, "Slow_queries", "0");
+        string bpReq = PerfMonitor.DictGet(st, "Innodb_buffer_pool_read_requests", "0");
+        string bpReads = PerfMonitor.DictGet(st, "Innodb_buffer_pool_reads", "0");
+
+        try { snap.activeConnections = Convert.ToInt(tc); } catch (Exception e) { }
+        try { snap.slowQueryCount = Convert.ToInt64(slow); } catch (Exception e) { }
+        long reqN = PerfMonitor.SafeLong(bpReq);
+        long readN = PerfMonitor.SafeLong(bpReads);
+        if (reqN > 0L) {
+            snap.cacheHitRatePct = (double)(reqN - readN) * 100.0 / (double)reqN;
+        }
+        long upSec = PerfMonitor.SafeLong(up);
+        long qTotal = PerfMonitor.SafeLong(q);
+        long avgQps = upSec > 0L ? (qTotal / upSec) : 0L;
+        snap.throughputText = Convert.ToString(avgQps) + " avg QPS · Running: " + tr;
+        snap.memoryOrSize = "Recv " + PerfMonitor.FormatBytes(PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Bytes_received", "0")));
+        snap.statusSummary = "MySQL 运行中 · 连接 " + tc + " · 缓冲池命中率 " + snap.CacheHitText();
+
+        DbResult kv = new DbResult();
+        kv.SetColumnCount(2);
+        kv.AddColumnName("指标项");
+        kv.AddColumnName("当前值");
+        PerfMonitor.AddKv(kv, "Threads_connected", tc);
+        PerfMonitor.AddKv(kv, "Threads_running", tr);
+        PerfMonitor.AddKv(kv, "InnoDB Buffer Pool 命中率", snap.CacheHitText());
+        PerfMonitor.AddKv(kv, "Questions (累计查询)", q);
+        PerfMonitor.AddKv(kv, "Slow_queries (服务端慢查询)", slow);
+        PerfMonitor.AddKv(kv, "Uptime (秒)", up);
+        snap.metricsTable = kv;
+
+        try {
+            snap.sessionsTable = await sess.sqlConn.QueryAsync("SHOW FULL PROCESSLIST");
+        } catch (Exception e) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+    }
+
+    static async void CollectPgAsync(DbSession sess, PerfSnapshot snap) {
+        try {
+            DbResult r = await sess.sqlConn.QueryAsync(
+                "SELECT numbackends, xact_commit, xact_rollback, blks_read, blks_hit, deadlocks FROM pg_stat_database WHERE datname = current_database()");
+            if (r != null && r.RowCount() > 0) {
+                snap.activeConnections = r.GetInt(0, 0);
+                long commits = r.GetLong(0, 1);
+                long rollbacks = r.GetLong(0, 2);
+                long blksRead = r.GetLong(0, 3);
+                long blksHit = r.GetLong(0, 4);
+                long deadlocks = r.GetLong(0, 5);
+                if (blksHit + blksRead > 0L) {
+                    snap.cacheHitRatePct = (double)blksHit * 100.0 / (double)(blksHit + blksRead);
+                }
+                snap.throughputText = "Commits: " + Convert.ToString(commits) + " · Rollbacks: " + Convert.ToString(rollbacks);
+                snap.statusSummary = "PostgreSQL 健康 · 活跃连接 " + Convert.ToString(snap.activeConnections)
+                    + " · 缓存命中率 " + snap.CacheHitText();
+
+                DbResult kv = new DbResult();
+                kv.SetColumnCount(2);
+                kv.AddColumnName("指标项");
+                kv.AddColumnName("当前值");
+                PerfMonitor.AddKv(kv, "活跃后端连接 (numbackends)", Convert.ToString(snap.activeConnections));
+                PerfMonitor.AddKv(kv, "共享缓存命中率", snap.CacheHitText());
+                PerfMonitor.AddKv(kv, "事务提交数 (xact_commit)", Convert.ToString(commits));
+                PerfMonitor.AddKv(kv, "事务回滚数 (xact_rollback)", Convert.ToString(rollbacks));
+                PerfMonitor.AddKv(kv, "死锁计数 (deadlocks)", Convert.ToString(deadlocks));
+                snap.metricsTable = kv;
+            }
+        } catch (Exception e) {
+            snap.metricsTable = DbResult.Empty();
+        }
+
+        try {
+            snap.sessionsTable = await sess.sqlConn.QueryAsync(
+                "SELECT pid, usename, state, wait_event_type, query FROM pg_stat_activity ORDER BY backend_start DESC LIMIT 50");
+        } catch (Exception e) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+    }
+
+    static async void CollectSqlServerAsync(DbSession sess, PerfSnapshot snap) {
+        try {
+            DbResult r = await sess.sqlConn.QueryAsync(
+                "SELECT session_id, login_name, status, cpu_time, reads, writes FROM sys.dm_exec_sessions WHERE is_user_process = 1");
+            snap.sessionsTable = r != null ? r : DbResult.Empty();
+            snap.activeConnections = snap.sessionsTable.RowCount();
+            snap.statusSummary = "SQL Server 运行中 · 用户会话 " + Convert.ToString(snap.activeConnections);
+        } catch (Exception e) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+        snap.metricsTable = PerfMonitor.BuildSingleKv("Active User Sessions", Convert.ToString(snap.activeConnections));
+    }
+
+    static async void CollectRedisAsync(DbSession sess, PerfSnapshot snap) {
+        Dictionary<string, string> info = new Dictionary<string, string>();
+        try {
+            RedisReply rep = await sess.redisClient.CommandAsync("INFO");
+            string raw = rep != null ? rep.AsString() : "";
+            List<string> lines = raw.Split("\n");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line.StartsWith("#")) { continue; }
+                int colon = line.IndexOf(":", 0);
+                if (colon > 0) {
+                    string k = line.Substring(0, colon).Trim();
+                    string v = line.Substring(colon + 1, line.Length - colon - 1).Trim();
+                    info[k] = v;
+                }
+            }
+        } catch (Exception e) { }
+
+        string clients = PerfMonitor.DictGet(info, "connected_clients", "1");
+        string mem = PerfMonitor.DictGet(info, "used_memory_human", "-");
+        string ops = PerfMonitor.DictGet(info, "instantaneous_ops_per_sec", "0");
+        long hits = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "keyspace_hits", "0"));
+        long misses = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "keyspace_misses", "0"));
+        string evicted = PerfMonitor.DictGet(info, "evicted_keys", "0");
+
+        try { snap.activeConnections = Convert.ToInt(clients); } catch (Exception e) { }
+        snap.memoryOrSize = mem;
+        snap.throughputText = ops + " ops/sec";
+        if (hits + misses > 0L) {
+            snap.cacheHitRatePct = (double)hits * 100.0 / (double)(hits + misses);
+        }
+        snap.statusSummary = "Redis 运行中 · 内存 " + mem + " · " + ops + " ops/s · 命中率 " + snap.CacheHitText();
+
+        DbResult kv = new DbResult();
+        kv.SetColumnCount(2);
+        kv.AddColumnName("Redis INFO 指标");
+        kv.AddColumnName("当前值");
+        PerfMonitor.AddKv(kv, "connected_clients", clients);
+        PerfMonitor.AddKv(kv, "used_memory_human", mem);
+        PerfMonitor.AddKv(kv, "instantaneous_ops_per_sec", ops);
+        PerfMonitor.AddKv(kv, "Keyspace 命中率", snap.CacheHitText());
+        PerfMonitor.AddKv(kv, "evicted_keys", evicted);
+        PerfMonitor.AddKv(kv, "uptime_in_seconds", PerfMonitor.DictGet(info, "uptime_in_seconds", "0"));
+        snap.metricsTable = kv;
+        snap.sessionsTable = DbResult.Empty();
+    }
+
+    static DbResult BuildSingleKv(string k, string v) {
+        DbResult kv = new DbResult();
+        kv.SetColumnCount(2);
+        kv.AddColumnName("指标项");
+        kv.AddColumnName("当前值");
+        PerfMonitor.AddKv(kv, k, v);
+        return kv;
+    }
+
+    static void AddKv(DbResult kv, string k, string v) {
+        List<string> r = new List<string>();
+        r.Add(k);
+        r.Add(v != null ? v : "");
+        kv.AddRow(r);
+    }
+
+    static string DictGet(Dictionary<string, string> d, string k, string fallback) {
+        string v = "";
+        if (d != null && d.TryGetValue(k, out v)) { return v; }
+        return fallback;
+    }
+
+    static long SafeLong(string s) {
+        if (s == null || s.Length == 0) { return 0L; }
+        try { return Convert.ToInt64(s); } catch (Exception e) { return 0L; }
+    }
+
+    public static string FormatBytes(long bytes) {
+        if (bytes < 1024L) { return Convert.ToString(bytes) + " B"; }
+        if (bytes < 1048576L) { return Convert.ToString(bytes / 1024L) + " KB"; }
+        long mbTenths = (bytes * 10L) / 1048576L;
+        return Convert.ToString(mbTenths / 10L) + "." + Convert.ToString(mbTenths % 10L) + " MB";
+    }
+}

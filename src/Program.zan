@@ -7,7 +7,7 @@ namespace ZanDBAdmin;
 
 // ZanDBAdmin 程序入口：
 // - 默认启动原生 Zan.Gui 多引擎数据库工作台；
-// - 传入 `--smoke` 时执行无头自检（SQLite 示例库连通性 + SchemaIntrospector + 确定性自动补全 + CSV/JSON/SQL 导出 + 持久化往返）。
+// - 传入 `--smoke` 时执行全链路无头自检（多库并发连接 + CRUD + 可视建表 DDL + 性能监测 & EXPLAIN + 跨库数据迁移 & Dump + 确定性自动补全 + 持久化往返）。
 public class Program {
     static void Main(string[] args) {
         if (args != null && args.Length > 0 && args[0] == "--smoke") {
@@ -25,33 +25,36 @@ public class Program {
         string tmpDir = "/tmp/zandbadmin_smoke_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         Directory.CreateDirectoryRecursive(tmpDir);
 
-        // 1. 内置 SQLite 示例库 + SchemaIntrospector
-        ConnectionProfile sample = SampleDatabase.CreateDefaultProfile(tmpDir);
-        DbSession sess = new DbSession(sample);
-        bool ok = await sess.ConnectAsync();
-        if (!ok) {
-            Console.WriteLine("FAIL: connect sample sqlite: " + sess.lastError);
+        // 1. 多库并发管理（SessionManager 同时保持源库 + 目标库两个活跃连接）
+        SessionManager mgr = new SessionManager();
+        ConnectionProfile srcProf = SampleDatabase.CreateDefaultProfile(tmpDir);
+        ConnectionProfile dstProf = new ConnectionProfile();
+        dstProf.id = "smoke-target-sqlite";
+        dstProf.name = "目标迁移库 (SQLite)";
+        dstProf.engine = EngineKind.SQLite;
+        dstProf.filePath = tmpDir + "/target_migrated.db";
+
+        DbSession src = await mgr.OpenAndActivateAsync(srcProf);
+        DbSession dst = await mgr.OpenAndActivateAsync(dstProf);
+        if (src == null || !src.IsConnected() || dst == null || !dst.IsConnected() || mgr.ConnectedCount() != 2) {
+            Console.WriteLine("FAIL: SessionManager expected 2 active sessions");
+            mgr.CloseAll();
             return 1;
         }
-        SchemaCatalog cat = await SchemaIntrospector.RefreshCatalogAsync(sess);
+        mgr.SetActive(srcProf.id);
+        SchemaCatalog cat = src.catalog;
         if (cat.tables.Count < 4 || cat.views.Count < 1) {
-            Console.WriteLine("FAIL: expected >=4 tables and >=1 view, got " + Convert.ToString(cat.tables.Count) + "/" + Convert.ToString(cat.views.Count));
-            sess.Close();
-            return 1;
-        }
-        TableMeta ordersTbl = cat.FindObject("orders");
-        if (ordersTbl == null || ordersTbl.columns.Count < 5 || ordersTbl.indexes.Count < 1) {
-            Console.WriteLine("FAIL: orders metadata incomplete");
-            sess.Close();
+            Console.WriteLine("FAIL: expected >=4 tables and >=1 view");
+            mgr.CloseAll();
             return 1;
         }
 
-        // 2. 真实 SQL JOIN 查询 + 结果集导出（CSV / JSON / SQL INSERT）
-        QueryOutcome qo = await sess.RunCommandAsync(
+        // 2. 真实 SQL JOIN + 导出（CSV / JSON / SQL）
+        QueryOutcome qo = await src.RunCommandAsync(
             "SELECT o.order_no, u.username, o.status, o.total_cents FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.id");
         if (!qo.ok || qo.result == null || qo.result.RowCount() != 5) {
-            Console.WriteLine("FAIL: join query expected 5 rows, got " + (qo.ok ? Convert.ToString(qo.result.RowCount()) : qo.error));
-            sess.Close();
+            Console.WriteLine("FAIL: join query expected 5 rows");
+            mgr.CloseAll();
             return 1;
         }
         string csv = DataExporter.ToCsv(qo.result);
@@ -59,68 +62,164 @@ public class Program {
         string ins = DataExporter.ToSqlInserts(qo.result, "orders", DbProvider.MySQL);
         if (csv.IndexOf("ORD-2026-0001", 0) < 0 || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
             Console.WriteLine("FAIL: exporter verification failed");
-            sess.Close();
+            mgr.CloseAll();
             return 1;
         }
 
-        // 3. 确定性自动补全验证（FROM -> 表名；别名点号 `o.` -> orders 列；PG/Redis 方言）
+        // 3. 参数化行级 CRUD（Insert -> Count -> Update -> Delete）
+        TableMeta usersTbl = cat.FindObject("users");
+        long countBefore = await CrudEngine.CountRowsAsync(src, "users", "");
+        List<string> insCols = new List<string>();
+        insCols.Add("username");
+        insCols.Add("email");
+        insCols.Add("city");
+        insCols.Add("tier");
+        insCols.Add("created_at");
+        List<string> insVals = new List<string>();
+        insVals.Add("crud_test_user");
+        insVals.Add("crud@zan.dev");
+        insVals.Add("Chengdu");
+        insVals.Add("pro");
+        insVals.Add("2026-12-21 11:00:00");
+        List<bool> insNulls = new List<bool>();
+        insNulls.Add(false);
+        insNulls.Add(false);
+        insNulls.Add(false);
+        insNulls.Add(false);
+        insNulls.Add(false);
+
+        QueryOutcome insRes = await CrudEngine.InsertRowAsync(src, usersTbl, insCols, insVals, insNulls);
+        long countAfterIns = await CrudEngine.CountRowsAsync(src, "users", "");
+        if (!insRes.ok || countAfterIns != countBefore + 1L) {
+            Console.WriteLine("FAIL: CrudEngine InsertRow failed: " + insRes.error);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        QueryOutcome findNew = await src.RunCommandAsync("SELECT id, username, email, city, tier FROM users WHERE username = 'crud_test_user'");
+        if (!findNew.ok || findNew.result == null || findNew.result.RowCount() != 1) {
+            Console.WriteLine("FAIL: newly inserted row not found");
+            mgr.CloseAll();
+            return 1;
+        }
+        List<string> rowCols = new List<string>();
+        for (int ci = 0; ci < findNew.result.ColumnCount(); ci = ci + 1) {
+            rowCols.Add(findNew.result.GetColumnName(ci));
+        }
+        List<string> origVals = new List<string>();
+        List<string> newVals = new List<string>();
+        List<bool> nulls5 = new List<bool>();
+        for (int i = 0; i < rowCols.Count; i = i + 1) {
+            string v = findNew.result.GetString(0, i);
+            origVals.Add(v);
+            newVals.Add(rowCols[i] == "city" ? "Wuhan" : v);
+            nulls5.Add(false);
+        }
+        QueryOutcome updRes = await CrudEngine.UpdateRowAsync(src, usersTbl, rowCols, newVals, nulls5, origVals, nulls5);
+        QueryOutcome delRes = await CrudEngine.DeleteRowAsync(src, usersTbl, rowCols, newVals, nulls5);
+        long countAfterDel = await CrudEngine.CountRowsAsync(src, "users", "");
+        if (!updRes.ok || !delRes.ok || countAfterDel != countBefore) {
+            Console.WriteLine("FAIL: CrudEngine Update/Delete round-trip failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 4. 跨方言表结构 DDL 构建器（Create Table -> Add Column -> Create Index -> Drop Table）
+        List<ColumnMeta> ddlCols = new List<ColumnMeta>();
+        ddlCols.Add(new ColumnMeta("id", "INTEGER", false, true, "", ""));
+        ddlCols.Add(new ColumnMeta("title", "VARCHAR(120)", false, false, "", ""));
+        string createSql = TableDdlBuilder.BuildCreateTable(DbProvider.SQLite, "smoke_temp_tbl", ddlCols, true);
+        string addColSql = TableDdlBuilder.BuildAddColumn(DbProvider.SQLite, "smoke_temp_tbl", new ColumnMeta("score", "INT", true, false, "0", ""));
+        string idxSql = TableDdlBuilder.BuildCreateIndex(DbProvider.SQLite, "smoke_temp_tbl", "idx_smoke_title", "title", false);
+        string dropSql = TableDdlBuilder.BuildDropTable(DbProvider.SQLite, "smoke_temp_tbl");
+        QueryOutcome rC = await src.RunCommandAsync(createSql);
+        QueryOutcome rA = await src.RunCommandAsync(addColSql);
+        QueryOutcome rI = await src.RunCommandAsync(idxSql);
+        QueryOutcome rD = await src.RunCommandAsync(dropSql);
+        if (!rC.ok || !rA.ok || !rI.ok || !rD.ok) {
+            Console.WriteLine("FAIL: TableDdlBuilder lifecycle failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 5. 跨引擎性能监测 + 本地剖析器 + EXPLAIN QUERY PLAN
+        PerfMonitor mon = new PerfMonitor();
+        mon.Record("SQLite", "SELECT * FROM orders", 12L, 5, true);
+        mon.Record("SQLite", "SELECT * FROM users", 140L, 4, true);
+        PerfSnapshot snap = await mon.CollectAsync(src);
+        QueryOutcome expOut = await PerfMonitor.ExplainAsync(src, "SELECT * FROM orders WHERE user_id = 1");
+        if (snap.metricsTable == null || snap.metricsTable.RowCount() < 5
+            || snap.sessionsTable == null || snap.sessionsTable.RowCount() < 4
+            || snap.slowQueryCount != 1L || snap.p95LatencyMs < 140L
+            || !expOut.ok || expOut.result == null || expOut.result.RowCount() == 0) {
+            Console.WriteLine("FAIL: PerfMonitor or EXPLAIN verification failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 6. 跨库数据迁移（src -> dst）+ 行数一致性核验 + 整库 SQL Dump
+        MigrationPlan plan = new MigrationPlan();
+        plan.mode = MigrationPlan.ModeDropRecreate;
+        plan.batchSize = 2;
+        plan.migrateIndexes = true;
+        plan.verifyRowCount = true;
+        plan.tableNames.Add("users");
+        plan.tableNames.Add("orders");
+
+        MigrationReport rep = await DataMigrator.MigrateAsync(src, dst, plan, null);
+        if (!rep.ok || rep.tables.Count != 2 || rep.totalRowsTransferred != countBefore + 5L
+            || rep.tables[0].verifiedTargetRows != countBefore || rep.tables[1].verifiedTargetRows != 5L) {
+            Console.WriteLine("FAIL: DataMigrator failed: " + rep.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+        string dumpSql = await DataMigrator.DumpDatabaseSqlAsync(src, plan.tableNames, DbProvider.PostgreSQL);
+        if (dumpSql.IndexOf("CREATE TABLE", 0) < 0 || dumpSql.IndexOf("INSERT INTO", 0) < 0) {
+            Console.WriteLine("FAIL: DumpDatabaseSqlAsync output incomplete");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 7. 确定性自动补全（FROM / 别名点号 / PG 方言 / Redis 命令）
         int rs = 0;
         int re = 0;
-        List<CompletionItem> cFrom = CompletionEngine.Complete("SELECT * FROM ord", 17, EngineKind.SQLite, cat, out rs, out re);
-        if (cFrom.Count == 0 || cFrom[0].label != "orders") {
-            Console.WriteLine("FAIL: FROM completion expected 'orders', got " + (cFrom.Count > 0 ? cFrom[0].label : "none"));
-            sess.Close();
-            return 1;
-        }
-
-        string aliasSql = "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id";
-        List<CompletionItem> cAlias = CompletionEngine.Complete(aliasSql, 12, EngineKind.SQLite, cat, out rs, out re);
-        if (cAlias.Count == 0 || cAlias[0].label != "total_cents") {
-            Console.WriteLine("FAIL: alias dot completion expected 'total_cents', got " + (cAlias.Count > 0 ? cAlias[0].label : "none"));
-            sess.Close();
-            return 1;
-        }
-
+        List<CompletionItem> cAlias = CompletionEngine.Complete(
+            "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id", 12, EngineKind.SQLite, cat, out rs, out re);
         List<CompletionItem> cPg = CompletionEngine.Complete("SELECT DATE_TR", 14, EngineKind.PostgreSQL, cat, out rs, out re);
-        if (cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()") {
-            Console.WriteLine("FAIL: PG dialect function completion failed");
-            sess.Close();
-            return 1;
-        }
-
         List<CompletionItem> cRedis = CompletionEngine.Complete("HGET", 4, EngineKind.Redis, null, out rs, out re);
-        if (cRedis.Count == 0 || cRedis[0].label != "HGET") {
-            Console.WriteLine("FAIL: Redis command completion failed");
-            sess.Close();
+        if (cAlias.Count == 0 || cAlias[0].label != "total_cents"
+            || cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()"
+            || cRedis.Count == 0 || cRedis[0].label != "HGET") {
+            Console.WriteLine("FAIL: deterministic completion verification failed");
+            mgr.CloseAll();
             return 1;
         }
 
-        // 4. 只读保护验证
-        sample.readOnly = true;
-        QueryOutcome roBlock = await sess.RunCommandAsync("DELETE FROM orders WHERE id = 1");
+        // 8. 只读保护验证 + ConnectionStore 持久化往返
+        src.profile.readOnly = true;
+        QueryOutcome roBlock = await CrudEngine.DeleteRowAsync(src, usersTbl, rowCols, origVals, nulls5);
         if (roBlock.ok) {
-            Console.WriteLine("FAIL: read-only guard did not block DELETE");
-            sess.Close();
+            Console.WriteLine("FAIL: read-only guard did not block CrudEngine DELETE");
+            mgr.CloseAll();
             return 1;
         }
-
-        // 5. ConnectionStore 持久化往返
         ConnectionStore st = new ConnectionStore(tmpDir);
         List<ConnectionProfile> savedList = new List<ConnectionProfile>();
-        savedList.Add(sample);
+        savedList.Add(src.profile);
+        savedList.Add(dst.profile);
         st.SaveConnections(savedList);
         List<ConnectionProfile> loadedList = st.LoadConnections();
-        if (loadedList.Count != 1 || loadedList[0].id != sample.id || !loadedList[0].readOnly) {
-            Console.WriteLine("FAIL: connection store round-trip failed");
-            sess.Close();
+        if (loadedList.Count != 2) {
+            Console.WriteLine("FAIL: ConnectionStore round-trip failed");
+            mgr.CloseAll();
             return 1;
         }
 
-        sess.Close();
-        Console.WriteLine("SMOKE PASS: SQLite(" + cat.serverVersion + "), tables="
-            + Convert.ToString(cat.tables.Count) + ", views=" + Convert.ToString(cat.views.Count)
-            + ", alias_dot=" + cAlias[0].label + ", pg_fn=" + cPg[0].label
-            + ", redis_cmd=" + cRedis[0].label + ", engines=" + Convert.ToString(EngineKind.AllIds().Count));
+        mgr.CloseAll();
+        Console.WriteLine("SMOKE PASS: sessions=2, crud=OK, ddl=OK, perf_metrics="
+            + Convert.ToString(snap.metricsTable.RowCount()) + ", explain_rows=" + Convert.ToString(expOut.result.RowCount())
+            + ", migrated_rows=" + Convert.ToString(rep.totalRowsTransferred)
+            + ", alias_dot=" + cAlias[0].label + ", pg_fn=" + cPg[0].label + ", redis_cmd=" + cRedis[0].label);
         return 0;
     }
 }

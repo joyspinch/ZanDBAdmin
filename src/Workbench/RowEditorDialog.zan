@@ -1,0 +1,213 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Tasks;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 行级数据新增 / 编辑弹窗（参数化 CrudEngine 写入，支持逐列 NULL 标记与只读保护）。
+public class RowEditorDialog {
+    App app;
+    UiWorkQueue workQueue;
+    DbSession session;
+    TableMeta tableMeta;
+    Action<QueryOutcome> onDone;
+
+    Modal modal;
+    bool isInsert = true;
+    List<string> colNames = new List<string>();
+    List<bool> colIsPk = new List<bool>();
+    List<string> origValues = new List<string>();
+    List<bool> origNulls = new List<bool>();
+    List<Input> valueInputs = new List<Input>();
+    List<Checkbox> nullChecks = new List<Checkbox>();
+    Label statusLabel;
+    Button submitBtn;
+
+    public RowEditorDialog(App app, UiWorkQueue workQueue, DbSession session, TableMeta tableMeta, Action<QueryOutcome> onDone) {
+        this.app = app;
+        this.workQueue = workQueue;
+        this.session = session;
+        this.tableMeta = tableMeta;
+        this.onDone = onDone;
+    }
+
+    public void OpenInsert() {
+        this.isInsert = true;
+        this.colNames.Clear();
+        this.colIsPk.Clear();
+        this.origValues.Clear();
+        this.origNulls.Clear();
+
+        if (this.tableMeta != null) {
+            for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
+                ColumnMeta c = this.tableMeta.columns[i];
+                this.colNames.Add(c.name);
+                this.colIsPk.Add(c.primaryKey);
+                this.origValues.Add("");
+                this.origNulls.Add(false);
+            }
+        }
+        this.BuildAndShow("新增数据行 · " + (this.tableMeta != null ? this.tableMeta.name : ""));
+    }
+
+    public void OpenEdit(DbResult res, int rowIndex) {
+        this.isInsert = false;
+        this.colNames.Clear();
+        this.colIsPk.Clear();
+        this.origValues.Clear();
+        this.origNulls.Clear();
+
+        if (res != null && rowIndex >= 0 && rowIndex < res.RowCount()) {
+            int colCount = res.ColumnCount();
+            for (int c = 0; c < colCount; c = c + 1) {
+                string cn = res.GetColumnName(c);
+                this.colNames.Add(cn);
+                this.colIsPk.Add(this.IsPrimaryKey(cn));
+                bool isN = res.IsNull(rowIndex, c);
+                this.origNulls.Add(isN);
+                this.origValues.Add(isN ? "" : res.GetString(rowIndex, c));
+            }
+        }
+        this.BuildAndShow("编辑数据行 #" + Convert.ToString(rowIndex + 1) + " · " + (this.tableMeta != null ? this.tableMeta.name : ""));
+    }
+
+    bool IsPrimaryKey(string colName) {
+        if (this.tableMeta == null || colName == null) { return false; }
+        string low = colName.ToLower();
+        for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
+            if (this.tableMeta.columns[i].primaryKey && this.tableMeta.columns[i].name.ToLower() == low) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    string ColumnTypeHint(string colName) {
+        if (this.tableMeta == null || colName == null) { return ""; }
+        string low = colName.ToLower();
+        for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
+            ColumnMeta c = this.tableMeta.columns[i];
+            if (c.name.ToLower() == low) {
+                return c.dataType + (c.primaryKey ? " PK" : "");
+            }
+        }
+        return "";
+    }
+
+    void BuildAndShow(string title) {
+        this.valueInputs.Clear();
+        this.nullChecks.Clear();
+        this.modal = new Modal(title);
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        ScrollColumn fields = new ScrollColumn();
+        fields.AddClass("db-crud-scroll");
+        for (int i = 0; i < this.colNames.Count; i = i + 1) {
+            string cn = this.colNames[i];
+            string hint = this.ColumnTypeHint(cn);
+            Flex row = Flex.Row().AlignCenter();
+            row.AddClass("db-form-row");
+
+            Label lbl = new Label(hint.Length > 0 ? (cn + " (" + hint + ")") : cn);
+            lbl.AddClass("db-crud-label");
+
+            string ph = this.isInsert && this.colIsPk[i] ? "留空由数据库自增" : "输入值";
+            Input inp = new Input(ph);
+            inp.SetText(this.origValues[i]);
+            inp.Grow();
+
+            Checkbox chkNull = new Checkbox("NULL");
+            chkNull.SetChecked(this.origNulls[i]);
+
+            this.valueInputs.Add(inp);
+            this.nullChecks.Add(chkNull);
+
+            row.Add(lbl);
+            row.Add(inp);
+            row.Add(chkNull);
+            fields.Add(row);
+        }
+        body.Add(fields);
+
+        this.statusLabel = new Label("所有写入均采用参数化绑定，自动防注入。");
+        this.statusLabel.AddClass("db-muted");
+        this.statusLabel.wrap = true;
+        body.Add(this.statusLabel);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        this.submitBtn = new Button(this.isInsert ? "确认插入" : "保存修改").Primary();
+        this.submitBtn.Click.Add(() => { this.CommitAsync(); });
+        footer.Add(cancelBtn);
+        footer.Add(this.submitBtn);
+        body.Add(footer);
+
+        this.modal.Add(body);
+        this.modal.Show(this.app);
+    }
+
+    void CommitAsync() {
+        List<string> cols = new List<string>();
+        List<string> vals = new List<string>();
+        List<bool> nulls = new List<bool>();
+
+        if (this.isInsert) {
+            for (int i = 0; i < this.colNames.Count; i = i + 1) {
+                string txt = this.valueInputs[i].GetText();
+                bool isN = this.nullChecks[i].IsChecked();
+                // 新增行时，若主键留空且未勾选 NULL，则跳过该列交由数据库自增
+                if (this.colIsPk[i] && !isN && txt.Trim().Length == 0) {
+                    continue;
+                }
+                cols.Add(this.colNames[i]);
+                vals.Add(txt);
+                nulls.Add(isN);
+            }
+        } else {
+            for (int i = 0; i < this.colNames.Count; i = i + 1) {
+                cols.Add(this.colNames[i]);
+                vals.Add(this.valueInputs[i].GetText());
+                nulls.Add(this.nullChecks[i].IsChecked());
+            }
+        }
+
+        this.submitBtn.Disabled.Set(true);
+        this.statusLabel.Text = "正在提交...";
+        this.app.RequestRedraw();
+
+        DbSession sess = this.session;
+        TableMeta meta = this.tableMeta;
+        bool insertMode = this.isInsert;
+        List<string> oVals = this.origValues;
+        List<bool> oNulls = this.origNulls;
+
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            if (insertMode) {
+                outcome = CrudEngine.InsertRowSync(sess, meta, cols, vals, nulls);
+            } else {
+                outcome = CrudEngine.UpdateRowSync(sess, meta, cols, vals, nulls, oVals, oNulls);
+            }
+        }, (Exception ex) => {
+            this.submitBtn.Disabled.Set(false);
+            if (ex != null) {
+                this.statusLabel.Text = "提交异常: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            if (outcome != null && outcome.ok) {
+                this.modal.Hide();
+                if (this.onDone != null) { this.onDone(outcome); }
+            } else if (outcome != null) {
+                this.statusLabel.Text = outcome.SummaryText();
+                this.app.RequestRedraw();
+            }
+        });
+    }
+}

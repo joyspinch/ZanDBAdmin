@@ -1,0 +1,47 @@
+using System;
+using System.Collections.Generic;
+
+namespace ZanDBAdmin;
+
+// 单表迁移统计与校验结果。
+public class TableMigrationStat {
+    public string tableName = "";
+    public long sourceRows = 0L;
+    public long transferredRows = 0L;
+    public long verifiedTargetRows = 0L;
+    public long elapsedMs = 0L;
+    public bool ok = false;
+    public string error = "";
+
+    public TableMigrationStat() { }
+
+    public TableMigrationStat(string name) {
+        this.tableName = name != null ? name : "";
+    }
+}
+
+// 跨库数据迁移任务配置与执行报告。
+public class MigrationPlan {
+    public static int ModeCreateAndCopy = 1;   // 目标不存在则建表，然后迁移数据
+    public static int ModeDropRecreate = 2;    // 删除并重建目标表，再迁移数据
+    public static int ModeTruncateAndCopy = 3; // 清空目标表后写入
+    public static int ModeAppend = 4;          // 直接追加写入
+
+    public int mode = 1;
+    public int batchSize = 500;
+    public bool migrateIndexes = true;
+    public bool verifyRowCount = true;
+    public List<string> tableNames = new List<string>();
+
+    public MigrationPlan() { }
+}
+
+public class MigrationReport {
+    public bool ok = true;
+    public long totalRowsTransferred = 0L;
+    public long totalElapsedMs = 0L;
+    public string summary = "";
+    public List<TableMigrationStat> tables = new List<TableMigrationStat>();
+
+    public MigrationReport() { }
+}

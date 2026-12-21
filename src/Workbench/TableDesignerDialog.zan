@@ -1,0 +1,286 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Tasks;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 可视化表设计器弹窗：支持新建表（动态列定义 + 实时跨方言 DDL 预览）、添加字段与创建索引。
+public class TableDesignerDialog {
+    App app;
+    UiWorkQueue workQueue;
+    DbSession session;
+    Action<string> onDone;
+
+    Modal modal;
+    Input tableNameInput;
+    Panel colsHost;
+    List<Input> colNameInputs = new List<Input>();
+    List<Input> colTypeInputs = new List<Input>();
+    List<Checkbox> colPkChecks = new List<Checkbox>();
+    List<Checkbox> colNotNullChecks = new List<Checkbox>();
+    TextArea ddlPreview;
+    Label statusLabel;
+    Button execBtn;
+
+    public TableDesignerDialog(App app, UiWorkQueue workQueue, DbSession session, Action<string> onDone) {
+        this.app = app;
+        this.workQueue = workQueue;
+        this.session = session;
+        this.onDone = onDone;
+    }
+
+    public void OpenCreateTable() {
+        this.colNameInputs.Clear();
+        this.colTypeInputs.Clear();
+        this.colPkChecks.Clear();
+        this.colNotNullChecks.Clear();
+
+        this.modal = new Modal("可视化建表 · " + EngineKind.DisplayName(this.session.profile.engine));
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        Flex nameRow = Flex.Row().AlignCenter();
+        nameRow.AddClass("db-form-row");
+        Label nameLbl = new Label("新表名称");
+        nameLbl.AddClass("db-form-label");
+        this.tableNameInput = new Input("例如：audit_logs");
+        this.tableNameInput.SetText("new_table");
+        this.tableNameInput.Grow();
+        this.tableNameInput.Change.Add(() => { this.RefreshDdlPreview(); });
+        Button addColBtn = new Button("+ 添加字段").Ghost().Small();
+        addColBtn.Click.Add(() => {
+            this.AddColumnRow("col_" + Convert.ToString(this.colNameInputs.Count + 1), "VARCHAR(120)", false, false);
+            this.RefreshDdlPreview();
+        });
+        nameRow.Add(nameLbl);
+        nameRow.Add(this.tableNameInput);
+        nameRow.Add(addColBtn);
+        body.Add(nameRow);
+
+        ScrollColumn colScroll = new ScrollColumn();
+        colScroll.AddClass("db-crud-scroll");
+        this.colsHost = Panel.Column();
+        this.colsHost.AddClass("db-pane");
+        colScroll.Add(this.colsHost);
+        body.Add(colScroll);
+
+        // 预设 3 个常用起始列，开箱即用
+        this.AddColumnRow("id", "INTEGER", true, true);
+        this.AddColumnRow("name", "VARCHAR(120)", false, true);
+        this.AddColumnRow("created_at", "TIMESTAMP", false, false);
+
+        Label prevLbl = new Label("实时跨方言 DDL 预览");
+        prevLbl.AddClass("db-muted");
+        body.Add(prevLbl);
+
+        this.ddlPreview = new TextArea("");
+        this.ddlPreview.AddClass("db-ddl-box");
+        body.Add(this.ddlPreview);
+
+        this.statusLabel = new Label("确认 DDL 后点击“执行建表”。");
+        this.statusLabel.AddClass("db-muted");
+        body.Add(this.statusLabel);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        this.execBtn = new Button("执行建表").Primary();
+        this.execBtn.Click.Add(() => { this.ExecuteCreateTable(); });
+        footer.Add(cancelBtn);
+        footer.Add(this.execBtn);
+        body.Add(footer);
+
+        this.modal.Add(body);
+        this.RefreshDdlPreview();
+        this.modal.Show(this.app);
+    }
+
+    public void OpenAddColumn(string tableName) {
+        this.modal = new Modal("添加字段 · " + tableName);
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        Input colName = new Input("字段名（例如：remark）");
+        Input colType = new Input("类型（例如：VARCHAR(200) / INTEGER / TEXT）");
+        colType.SetText("TEXT");
+        Input colDef = new Input("默认值（可选，如 '' 或 0）");
+        Checkbox chkNotNull = new Checkbox("NOT NULL");
+
+        body.Add(this.MakeSimpleRow("字段名", colName));
+        body.Add(this.MakeSimpleRow("数据类型", colType));
+        body.Add(this.MakeSimpleRow("默认值", colDef));
+        body.Add(this.MakeSimpleRow("约束", chkNotNull));
+
+        Label st = new Label("将自动按当前方言生成 ALTER TABLE ADD COLUMN 语句。");
+        st.AddClass("db-muted");
+        body.Add(st);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        Button okBtn = new Button("执行添加").Primary();
+        okBtn.Click.Add(() => {
+            string cn = colName.GetText().Trim();
+            if (cn.Length == 0) {
+                st.Text = "请输入字段名";
+                this.app.RequestRedraw();
+                return;
+            }
+            ColumnMeta cm = new ColumnMeta(cn, colType.GetText().Trim(), !chkNotNull.IsChecked(), false, colDef.GetText().Trim(), "");
+            string ddl = TableDdlBuilder.BuildAddColumn(this.session.ProviderId(), tableName, cm);
+            this.RunDdlAndClose(ddl, st, okBtn, "已添加字段 " + tableName + "." + cn);
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        this.modal.Add(body);
+        this.modal.Show(this.app);
+    }
+
+    public void OpenCreateIndex(string tableName) {
+        this.modal = new Modal("新建索引 · " + tableName);
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        Input idxName = new Input("索引名（例如：idx_" + tableName + "_col）");
+        idxName.SetText("idx_" + tableName + "_1");
+        Input idxCols = new Input("索引列（多列用英文逗号分隔，如 user_id, status）");
+        Checkbox chkUnique = new Checkbox("唯一索引 (UNIQUE)");
+
+        body.Add(this.MakeSimpleRow("索引名称", idxName));
+        body.Add(this.MakeSimpleRow("索引列", idxCols));
+        body.Add(this.MakeSimpleRow("唯一约束", chkUnique));
+
+        Label st = new Label("将按当前方言生成 CREATE INDEX 语句。");
+        st.AddClass("db-muted");
+        body.Add(st);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        Button okBtn = new Button("创建索引").Primary();
+        okBtn.Click.Add(() => {
+            string iname = idxName.GetText().Trim();
+            string cols = idxCols.GetText().Trim();
+            if (iname.Length == 0 || cols.Length == 0) {
+                st.Text = "请填写索引名和索引列";
+                this.app.RequestRedraw();
+                return;
+            }
+            string ddl = TableDdlBuilder.BuildCreateIndex(this.session.ProviderId(), tableName, iname, cols, chkUnique.IsChecked());
+            this.RunDdlAndClose(ddl, st, okBtn, "已创建索引 " + iname);
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        this.modal.Add(body);
+        this.modal.Show(this.app);
+    }
+
+    Flex MakeSimpleRow(string labelText, Control field) {
+        Flex row = Flex.Row().AlignCenter();
+        row.AddClass("db-form-row");
+        Label lbl = new Label(labelText);
+        lbl.AddClass("db-form-label");
+        field.AddClass("db-form-field");
+        field.Grow();
+        row.Add(lbl);
+        row.Add(field);
+        return row;
+    }
+
+    void AddColumnRow(string name, string dataType, bool pk, bool notNull) {
+        Flex row = Flex.Row().AlignCenter();
+        row.AddClass("db-form-row");
+
+        Input nInp = new Input("列名");
+        nInp.SetText(name);
+        nInp.Grow();
+        nInp.Change.Add(() => { this.RefreshDdlPreview(); });
+
+        Input tInp = new Input("类型");
+        tInp.SetText(dataType);
+        tInp.Grow();
+        tInp.Change.Add(() => { this.RefreshDdlPreview(); });
+
+        Checkbox pkChk = new Checkbox("PK");
+        pkChk.SetChecked(pk);
+        pkChk.Change.Add(() => { this.RefreshDdlPreview(); });
+
+        Checkbox nnChk = new Checkbox("NOT NULL");
+        nnChk.SetChecked(notNull);
+        nnChk.Change.Add(() => { this.RefreshDdlPreview(); });
+
+        this.colNameInputs.Add(nInp);
+        this.colTypeInputs.Add(tInp);
+        this.colPkChecks.Add(pkChk);
+        this.colNotNullChecks.Add(nnChk);
+
+        row.Add(nInp);
+        row.Add(tInp);
+        row.Add(pkChk);
+        row.Add(nnChk);
+        this.colsHost.Add(row);
+    }
+
+    string BuildCurrentCreateDdl() {
+        string tname = this.tableNameInput.GetText().Trim();
+        List<ColumnMeta> cols = new List<ColumnMeta>();
+        for (int i = 0; i < this.colNameInputs.Count; i = i + 1) {
+            string cn = this.colNameInputs[i].GetText().Trim();
+            if (cn.Length == 0) { continue; }
+            string dt = this.colTypeInputs[i].GetText().Trim();
+            bool pk = this.colPkChecks[i].IsChecked();
+            bool nn = this.colNotNullChecks[i].IsChecked();
+            cols.Add(new ColumnMeta(cn, dt, !nn && !pk, pk, "", ""));
+        }
+        return TableDdlBuilder.BuildCreateTable(this.session.ProviderId(), tname, cols, true);
+    }
+
+    void RefreshDdlPreview() {
+        if (this.ddlPreview == null) { return; }
+        string ddl = this.BuildCurrentCreateDdl();
+        this.ddlPreview.SetText(ddl.Length > 0 ? ddl : "-- 请输入表名与至少一个字段");
+        this.app.RequestRedraw();
+    }
+
+    void ExecuteCreateTable() {
+        string ddl = this.BuildCurrentCreateDdl();
+        if (ddl.Length == 0) {
+            this.statusLabel.Text = "请输入表名和有效字段";
+            this.app.RequestRedraw();
+            return;
+        }
+        this.RunDdlAndClose(ddl, this.statusLabel, this.execBtn, "已创建表 " + this.tableNameInput.GetText().Trim());
+    }
+
+    void RunDdlAndClose(string ddl, Label st, Button btn, string okMsg) {
+        btn.Disabled.Set(true);
+        st.Text = "正在执行 DDL...";
+        this.app.RequestRedraw();
+
+        DbSession sess = this.session;
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            outcome = sess.RunCommandSync(ddl);
+        }, (Exception ex) => {
+            btn.Disabled.Set(false);
+            if (ex != null) {
+                st.Text = "执行失败: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            if (outcome != null && outcome.ok) {
+                this.modal.Hide();
+                if (this.onDone != null) { this.onDone(okMsg); }
+            } else if (outcome != null) {
+                st.Text = outcome.SummaryText();
+                this.app.RequestRedraw();
+            }
+        });
+    }
+}

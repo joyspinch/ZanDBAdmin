@@ -1,0 +1,303 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 跨库数据迁移与整库 SQL Dump 工作区页签：
+// 支持在多活跃连接之间选择源库与目标库，自动跨方言翻译建表 DDL、分批事务写入、二级索引重建与迁移后行数核验。
+public partial class MainWindow {
+    SelectBox migSourceSelect;
+    SelectBox migTargetSelect;
+    SelectBox migModeSelect;
+    Input migTablesInput;
+    Input migBatchInput;
+    Checkbox migIdxCheck;
+    Checkbox migVerifyCheck;
+    Button btnRunMigrate;
+    Button btnDumpSql;
+    Label migStatusLabel;
+    Panel migReportHost;
+    List<string> migSessionIds = new List<string>();
+
+    Panel BuildMigratePane() {
+        Panel pane = Panel.Column();
+        pane.AddClass("db-pane");
+        pane.Grow();
+
+        Panel cfgCard = Panel.Column();
+        cfgCard.AddClass("db-ac-panel");
+
+        Label title = new Label("跨库数据迁移与整库 SQL Dump（支持同时保持多个不同引擎连接）");
+        title.AddClass("db-side-title");
+        cfgCard.Add(title);
+
+        Flex row1 = Flex.Row().AlignCenter();
+        row1.AddClass("db-bar");
+        Label lSrc = new Label("源连接");
+        lSrc.AddClass("db-muted");
+        this.migSourceSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的源库");
+        this.migSourceSelect.Grow();
+
+        Label lDst = new Label("目标连接");
+        lDst.AddClass("db-muted");
+        this.migTargetSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的目标库");
+        this.migTargetSelect.Grow();
+
+        Button btnReloadSess = new Button("刷新连接列表").Ghost().Small();
+        btnReloadSess.Click.Add(() => { this.RefreshMigrateSessionOptions(); });
+
+        row1.Add(lSrc);
+        row1.Add(this.migSourceSelect);
+        row1.Add(lDst);
+        row1.Add(this.migTargetSelect);
+        row1.Add(btnReloadSess);
+        cfgCard.Add(row1);
+
+        Flex row2 = Flex.Row().AlignCenter();
+        row2.AddClass("db-bar");
+        Label lMode = new Label("写入策略");
+        lMode.AddClass("db-muted");
+        List<string> modes = new List<string>();
+        modes.Add("建表并迁移 (IF NOT EXISTS)");
+        modes.Add("删表重建并迁移 (DROP & CREATE)");
+        modes.Add("清空目标表后写入 (DELETE & COPY)");
+        modes.Add("直接追加写入 (APPEND)");
+        this.migModeSelect = SelectBox.FromOptions(modes, "写入策略");
+        this.migModeSelect.SetIndex(0);
+
+        Label lBatch = new Label("批大小");
+        lBatch.AddClass("db-muted");
+        this.migBatchInput = new Input("500");
+        this.migBatchInput.SetText("500");
+
+        this.migIdxCheck = new Checkbox("迁移二级索引");
+        this.migIdxCheck.SetChecked(true);
+        this.migVerifyCheck = new Checkbox("迁移后核验行数");
+        this.migVerifyCheck.SetChecked(true);
+
+        row2.Add(lMode);
+        row2.Add(this.migModeSelect);
+        row2.Add(lBatch);
+        row2.Add(this.migBatchInput);
+        row2.Add(this.migIdxCheck);
+        row2.Add(this.migVerifyCheck);
+        cfgCard.Add(row2);
+
+        Flex row3 = Flex.Row().AlignCenter();
+        row3.AddClass("db-bar");
+        Label lTbls = new Label("指定表名");
+        lTbls.AddClass("db-muted");
+        this.migTablesInput = new Input("留空迁移源库全部表，或英文逗号分隔（如 users, orders）");
+        this.migTablesInput.Clearable = true;
+        this.migTablesInput.Grow();
+
+        this.btnRunMigrate = new Button("开始跨库迁移").Primary().Small();
+        this.btnRunMigrate.Icon = "play";
+        this.btnRunMigrate.Click.Add(() => { this.StartMigration(); });
+
+        this.btnDumpSql = new Button("整库导出 SQL Dump").Ghost().Small();
+        this.btnDumpSql.Click.Add(() => { this.RunDatabaseSqlDump(); });
+
+        row3.Add(lTbls);
+        row3.Add(this.migTablesInput);
+        row3.Add(this.btnRunMigrate);
+        row3.Add(this.btnDumpSql);
+        cfgCard.Add(row3);
+
+        pane.Add(cfgCard);
+
+        this.migStatusLabel = new Label("提示：在左侧点击多个连接可同时保持活跃，然后在此选择源库与目标库执行跨引擎迁移。");
+        this.migStatusLabel.AddClass("db-status-ok");
+        pane.Add(this.migStatusLabel);
+
+        this.migReportHost = Panel.Column();
+        this.migReportHost.AddClass("db-grid-host");
+        this.migReportHost.Grow();
+        pane.Add(this.migReportHost);
+
+        return pane;
+    }
+
+    void RefreshMigrateSessionOptions() {
+        if (this.migSourceSelect == null || this.migTargetSelect == null) { return; }
+        this.migSessionIds.Clear();
+        List<string> labels = new List<string>();
+        List<DbSession> open = this.sessionMgr.ConnectedSessions();
+        for (int i = 0; i < open.Count; i = i + 1) {
+            DbSession s = open[i];
+            if (EngineKind.IsRedis(s.profile.engine)) { continue; }
+            this.migSessionIds.Add(s.profile.id);
+            labels.Add("[" + EngineKind.ShortBadge(s.profile.engine) + "] " + s.profile.name
+                + (s.profile.readOnly ? " [只读]" : ""));
+        }
+        this.migSourceSelect.ClearOptions();
+        this.migTargetSelect.ClearOptions();
+        for (int i = 0; i < labels.Count; i = i + 1) {
+            this.migSourceSelect.AddOption(labels[i]);
+            this.migTargetSelect.AddOption(labels[i]);
+        }
+        if (labels.Count >= 1) { this.migSourceSelect.SetIndex(0); }
+        if (labels.Count >= 2) { this.migTargetSelect.SetIndex(1); }
+        else if (labels.Count == 1) { this.migTargetSelect.SetIndex(0); }
+    }
+
+    DbSession SelectedMigrationSession(SelectBox box) {
+        int idx = box.SelectedIndex;
+        if (idx < 0 || idx >= this.migSessionIds.Count) { return null; }
+        return this.sessionMgr.GetById(this.migSessionIds[idx]);
+    }
+
+    List<string> ResolveMigrationTables(DbSession src) {
+        List<string> list = new List<string>();
+        string raw = this.migTablesInput.GetText().Trim();
+        if (raw.Length > 0) {
+            List<string> parts = raw.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string t = parts[i].Trim();
+                if (t.Length > 0) { list.Add(t); }
+            }
+            return list;
+        }
+        if (src != null && src.catalog != null) {
+            for (int i = 0; i < src.catalog.tables.Count; i = i + 1) {
+                list.Add(src.catalog.tables[i].name);
+            }
+        }
+        return list;
+    }
+
+    void StartMigration() {
+        DbSession src = this.SelectedMigrationSession(this.migSourceSelect);
+        DbSession dst = this.SelectedMigrationSession(this.migTargetSelect);
+        if (src == null || dst == null) {
+            this.migStatusLabel.Text = "请先在左侧至少连接源库与目标库（可在连接配置中新建一个 SQLite 目标库进行本地迁移演练）。";
+            this.app.RequestRedraw();
+            return;
+        }
+        if (src.profile.id == dst.profile.id) {
+            this.migStatusLabel.Text = "源连接与目标连接不能相同，请选择两个不同的连接。";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        MigrationPlan plan = new MigrationPlan();
+        int mIdx = this.migModeSelect.SelectedIndex;
+        plan.mode = mIdx >= 0 ? (mIdx + 1) : MigrationPlan.ModeCreateAndCopy;
+        try {
+            plan.batchSize = Convert.ToInt(this.migBatchInput.GetText().Trim());
+        } catch (Exception e) {
+            plan.batchSize = 500;
+        }
+        if (plan.batchSize <= 0) { plan.batchSize = 500; }
+        plan.migrateIndexes = this.migIdxCheck.IsChecked();
+        plan.verifyRowCount = this.migVerifyCheck.IsChecked();
+        plan.tableNames = this.ResolveMigrationTables(src);
+
+        if (plan.tableNames.Count == 0) {
+            this.migStatusLabel.Text = "源库中没有可迁移的表。";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        this.btnRunMigrate.Disabled.Set(true);
+        string runMsg = "正在迁移 " + Convert.ToString(plan.tableNames.Count) + " 张表（"
+            + src.profile.name + " -> " + dst.profile.name + "）...";
+        this.migStatusLabel.Text = runMsg;
+        this.SetStatus(runMsg);
+        this.app.RequestRedraw();
+
+        MigrationReport report = null;
+        this.workQueue.Submit(this.app, () => {
+            report = DataMigrator.MigrateSync(src, dst, plan, null);
+            SchemaIntrospector.RefreshCatalogSync(dst);
+        }, (Exception ex) => {
+            this.btnRunMigrate.Disabled.Set(false);
+            if (ex != null) {
+                this.migStatusLabel.Text = "迁移异常: " + ex.Message;
+                this.SetStatus("迁移异常: " + ex.Message);
+                this.app.RequestRedraw();
+                return;
+            }
+            if (report != null) {
+                this.migStatusLabel.Text = report.summary;
+                this.SetStatus(report.summary);
+                this.RenderMigrationReport(report);
+                this.RebuildObjectTree();
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void RenderMigrationReport(MigrationReport report) {
+        DbResult r = new DbResult();
+        r.SetColumnCount(7);
+        r.AddColumnName("表名");
+        r.AddColumnName("源表行数");
+        r.AddColumnName("已写入行数");
+        r.AddColumnName("目标校验行数");
+        r.AddColumnName("耗时(ms)");
+        r.AddColumnName("状态");
+        r.AddColumnName("错误信息");
+
+        for (int i = 0; i < report.tables.Count; i = i + 1) {
+            TableMigrationStat t = report.tables[i];
+            List<string> row = new List<string>();
+            row.Add(t.tableName);
+            row.Add(Convert.ToString(t.sourceRows));
+            row.Add(Convert.ToString(t.transferredRows));
+            row.Add(Convert.ToString(t.verifiedTargetRows));
+            row.Add(Convert.ToString(t.elapsedMs));
+            row.Add(t.ok ? "PASS" : "FAIL");
+            row.Add(t.error);
+            r.AddRow(row);
+        }
+        this.MountGrid(this.migReportHost, r, false);
+    }
+
+    void RunDatabaseSqlDump() {
+        DbSession src = this.SelectedMigrationSession(this.migSourceSelect);
+        if (src == null) { src = this.sessionMgr.GetActive(); }
+        if (src == null || !src.IsConnected() || EngineKind.IsRedis(src.profile.engine)) {
+            this.migStatusLabel.Text = "请先选择一个已连接的 SQL 源数据库。";
+            this.app.RequestRedraw();
+            return;
+        }
+        List<string> tables = this.ResolveMigrationTables(src);
+        if (tables.Count == 0) {
+            this.migStatusLabel.Text = "源库中没有可导出的表。";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        this.btnDumpSql.Disabled.Set(true);
+        this.migStatusLabel.Text = "正在导出整库 SQL Dump...";
+        this.app.RequestRedraw();
+
+        string dumpText = "";
+        int prov = src.ProviderId();
+        this.workQueue.Submit(this.app, () => {
+            dumpText = DataMigrator.DumpDatabaseSqlSync(src, tables, prov);
+        }, (Exception ex) => {
+            this.btnDumpSql.Disabled.Set(false);
+            if (ex != null) {
+                this.migStatusLabel.Text = "导出失败: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            string exportDir = this.store.baseDir + "/exports";
+            if (!Directory.Exists(exportDir)) {
+                Directory.CreateDirectoryRecursive(exportDir);
+            }
+            string path = exportDir + "/dump_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
+            File.WriteAllText(path, dumpText);
+            string doneMsg = "整库 SQL Dump 完成（" + Convert.ToString(tables.Count) + " 张表）-> " + path;
+            this.migStatusLabel.Text = doneMsg;
+            this.SetStatus(doneMsg);
+            this.app.RequestRedraw();
+        });
+    }
+}

@@ -1,0 +1,152 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 性能监测与查询剖析面板分片：
+// - 实时采集当前活动引擎的关键指标（SQLite PRAGMA + 表行数 / MySQL Buffer Pool + Processlist / PG pg_stat_database + pg_stat_activity / SQL Server / Redis INFO）
+// - 展示本地查询剖析统计（总查询数、平均耗时、P95、最大耗时、慢查询数）与明细表
+public partial class MainWindow {
+    Label monSummaryLabel;
+    Label kpiConnsVal;
+    Label kpiMemVal;
+    Label kpiHitVal;
+    Label kpiTpsVal;
+    Label kpiLatencyVal;
+    Label kpiSlowVal;
+    Button btnMonRefresh;
+    Panel monMetricsHost;
+    Panel monSessionsHost;
+    Panel monSlowHost;
+
+    Panel BuildMonitorPane() {
+        Panel pane = Panel.Column();
+        pane.AddClass("db-pane");
+        pane.Grow();
+
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-bar");
+
+        this.monSummaryLabel = new Label("点击“立即采集”获取实时数据库性能指标。");
+        this.monSummaryLabel.AddClass("db-side-title");
+
+        Flex right = Flex.Row().AlignCenter();
+        right.AddClass("db-bar");
+        this.btnMonRefresh = new Button("立即采集").Primary().Small();
+        this.btnMonRefresh.Icon = "refresh";
+        this.btnMonRefresh.Click.Add(() => { this.RefreshPerfMonitor(); });
+
+        Button btnClearLog = new Button("清空本地剖析").Ghost().Small();
+        btnClearLog.Click.Add(() => {
+            this.perfMonitor.entries.Clear();
+            this.RefreshPerfMonitor();
+        });
+        right.Add(this.btnMonRefresh);
+        right.Add(btnClearLog);
+
+        bar.Add(this.monSummaryLabel);
+        bar.Add(right);
+        pane.Add(bar);
+
+        // KPI 卡片行
+        Flex kpiRow = Flex.Row();
+        kpiRow.AddClass("db-kpi-row");
+        this.kpiConnsVal = this.AddKpiCard(kpiRow, "活跃连接");
+        this.kpiMemVal = this.AddKpiCard(kpiRow, "内存 / 库体积");
+        this.kpiHitVal = this.AddKpiCard(kpiRow, "缓存命中率");
+        this.kpiTpsVal = this.AddKpiCard(kpiRow, "吞吐 / 模式");
+        this.kpiLatencyVal = this.AddKpiCard(kpiRow, "本地均值 / P95");
+        this.kpiSlowVal = this.AddKpiCard(kpiRow, "慢查询 (>=100ms)");
+        pane.Add(kpiRow);
+
+        // 下方指标与剖析表格区
+        ScrollColumn body = new ScrollColumn();
+        body.AddClass("db-mon-scroll");
+        body.Grow();
+
+        Label l1 = new Label("服务端运行指标（PRAGMA / SHOW STATUS / pg_stat / Redis INFO）");
+        l1.AddClass("db-muted");
+        body.Add(l1);
+        this.monMetricsHost = Panel.Column();
+        this.monMetricsHost.AddClass("db-grid-host");
+        body.Add(this.monMetricsHost);
+
+        Label l2 = new Label("活跃会话 / Processlist / 表行数统计");
+        l2.AddClass("db-muted");
+        body.Add(l2);
+        this.monSessionsHost = Panel.Column();
+        this.monSessionsHost.AddClass("db-grid-host");
+        body.Add(this.monSessionsHost);
+
+        Label l3 = new Label("本地查询延迟剖析日志");
+        l3.AddClass("db-muted");
+        body.Add(l3);
+        this.monSlowHost = Panel.Column();
+        this.monSlowHost.AddClass("db-grid-host");
+        body.Add(this.monSlowHost);
+
+        pane.Add(body);
+        return pane;
+    }
+
+    Label AddKpiCard(Flex parent, string title) {
+        Panel card = Panel.Column();
+        card.AddClass("db-kpi-card");
+        card.Grow();
+
+        Label t = new Label(title);
+        t.AddClass("db-muted");
+        Label v = new Label("-");
+        v.AddClass("db-kpi-value");
+
+        card.Add(t);
+        card.Add(v);
+        parent.Add(card);
+        return v;
+    }
+
+    void RefreshPerfMonitor() {
+        DbSession sess = this.sessionMgr.GetActive();
+        this.btnMonRefresh.Disabled.Set(true);
+        this.monSummaryLabel.Text = "正在采集实时性能快照...";
+        this.app.RequestRedraw();
+
+        PerfSnapshot snap = null;
+        this.workQueue.Submit(this.app, () => {
+            snap = this.perfMonitor.CollectSync(sess);
+        }, (Exception ex) => {
+            this.btnMonRefresh.Disabled.Set(false);
+            if (ex != null) {
+                this.monSummaryLabel.Text = "采集失败: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            if (snap == null) { return; }
+            this.monSummaryLabel.Text = snap.engineLabel + " · " + snap.statusSummary;
+            this.kpiConnsVal.Text = Convert.ToString(snap.activeConnections);
+            this.kpiMemVal.Text = snap.memoryOrSize;
+            this.kpiHitVal.Text = snap.CacheHitText();
+            this.kpiTpsVal.Text = snap.throughputText;
+
+            long avgTenths = (long)(snap.avgLatencyMs * 10.0 + 0.5);
+            string avgStr = Convert.ToString(avgTenths / 10L) + "." + Convert.ToString(avgTenths % 10L) + "ms";
+            this.kpiLatencyVal.Text = avgStr + " / " + Convert.ToString(snap.p95LatencyMs) + "ms";
+            this.kpiSlowVal.Text = Convert.ToString(snap.slowQueryCount) + " / " + Convert.ToString(snap.totalQueriesLocal);
+
+            if (snap.metricsTable != null) {
+                this.MountGrid(this.monMetricsHost, snap.metricsTable, false);
+            }
+            if (snap.sessionsTable != null) {
+                this.MountGrid(this.monSessionsHost, snap.sessionsTable, false);
+            }
+            if (snap.slowLogTable != null) {
+                this.MountGrid(this.monSlowHost, snap.slowLogTable, false);
+            }
+            this.SetStatus("性能采集完成 · " + snap.statusSummary);
+            this.app.RequestRedraw();
+        });
+    }
+}

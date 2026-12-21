@@ -7,7 +7,7 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow SQL/Redis 编辑器、实时确定性自动补全条、结果导出与执行历史分片。
+// MainWindow SQL/Redis 编辑器、实时确定性自动补全条、EXPLAIN 执行计划、结果导出与执行历史分片。
 public partial class MainWindow {
     Panel BuildQueryPane() {
         Panel pane = Panel.Column();
@@ -24,6 +24,9 @@ public partial class MainWindow {
         this.btnRunQuery.Icon = "play";
         this.btnRunQuery.Click.Add(() => { this.ExecuteEditorQuery(); });
 
+        this.btnExplainQuery = new Button("EXPLAIN 执行计划").Ghost().Small();
+        this.btnExplainQuery.Click.Add(() => { this.ExplainEditorQuery(); });
+
         this.btnApplyCompletion = new Button("采纳首项补全").Ghost().Small();
         this.btnApplyCompletion.Click.Add(() => { this.AcceptCompletion(0); });
 
@@ -33,6 +36,7 @@ public partial class MainWindow {
             this.RefreshCompletions();
         });
         left.Add(this.btnRunQuery);
+        left.Add(this.btnExplainQuery);
         left.Add(this.btnApplyCompletion);
         left.Add(this.btnFormatSql);
 
@@ -72,7 +76,7 @@ public partial class MainWindow {
         pane.Add(acPanel);
 
         // 执行状态与结果表
-        this.queryStatusLabel = new Label("点击“运行查询”执行当前语句。");
+        this.queryStatusLabel = new Label("点击“运行查询”执行当前语句，或点击“EXPLAIN 执行计划”查看索引命中情况。");
         this.queryStatusLabel.AddClass("db-status-ok");
         pane.Add(this.queryStatusLabel);
 
@@ -102,8 +106,9 @@ public partial class MainWindow {
     }
 
     void UpdateEditorDefaultHint() {
-        if (this.activeSession == null) { return; }
-        if (EngineKind.IsRedis(this.activeSession.profile.engine)) {
+        DbSession sess = this.ActiveSession();
+        if (sess == null) { return; }
+        if (EngineKind.IsRedis(sess.profile.engine)) {
             this.sqlEditor.SetText("SCAN 0 MATCH * COUNT 50");
         }
     }
@@ -112,8 +117,9 @@ public partial class MainWindow {
         if (this.sqlEditor == null || this.acListHost == null) { return; }
         string text = this.sqlEditor.GetText();
         int caret = this.sqlEditor.cursorPos;
-        int engine = this.activeSession != null ? this.activeSession.profile.engine : EngineKind.SQLite;
-        SchemaCatalog cat = this.activeSession != null ? this.activeSession.catalog : null;
+        DbSession sess = this.ActiveSession();
+        int engine = sess != null ? sess.profile.engine : EngineKind.SQLite;
+        SchemaCatalog cat = sess != null ? sess.catalog : null;
 
         int repStart = 0;
         int repEnd = 0;
@@ -160,7 +166,8 @@ public partial class MainWindow {
     }
 
     void ExecuteEditorQuery() {
-        if (this.activeSession == null || !this.activeSession.IsConnected()) {
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) {
             this.queryStatusLabel.Text = "请先连接一个数据库";
             this.app.RequestRedraw();
             return;
@@ -172,7 +179,6 @@ public partial class MainWindow {
             return;
         }
 
-        DbSession sess = this.activeSession;
         this.btnRunQuery.Disabled.Set(true);
         this.queryStatusLabel.Text = "正在后台执行...";
         this.SetStatus("正在执行语句...");
@@ -187,6 +193,8 @@ public partial class MainWindow {
                 this.queryStatusLabel.Text = "执行异常: " + ex.Message;
                 this.SetStatus("执行异常: " + ex.Message);
             } else if (outcome != null) {
+                int rCount = outcome.hasResultSet && outcome.result != null ? outcome.result.RowCount() : outcome.affectedRows;
+                this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), sql, outcome.elapsedMs, rCount, outcome.ok);
                 this.queryStatusLabel.Text = outcome.SummaryText();
                 this.SetStatus(outcome.SummaryText());
                 if (outcome.ok) {
@@ -194,9 +202,44 @@ public partial class MainWindow {
                     this.RebuildHistoryView();
                     if (outcome.hasResultSet && outcome.result != null) {
                         this.lastQueryResult = outcome.result;
-                        this.MountGrid(this.queryGridHost, outcome.result);
+                        this.MountGrid(this.queryGridHost, outcome.result, false);
                     }
                 }
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void ExplainEditorQuery() {
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) {
+            this.queryStatusLabel.Text = "请先连接一个数据库";
+            this.app.RequestRedraw();
+            return;
+        }
+        string sql = this.sqlEditor.GetText().Trim();
+        if (sql.Length == 0) {
+            this.queryStatusLabel.Text = "请输入要分析执行计划的 SQL";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        this.btnExplainQuery.Disabled.Set(true);
+        this.queryStatusLabel.Text = "正在生成 EXPLAIN 执行计划...";
+        this.app.RequestRedraw();
+
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            outcome = PerfMonitor.ExplainSync(sess, sql);
+        }, (Exception ex) => {
+            this.btnExplainQuery.Disabled.Set(false);
+            if (ex != null) {
+                this.queryStatusLabel.Text = "EXPLAIN 异常: " + ex.Message;
+            } else if (outcome != null && outcome.ok && outcome.result != null) {
+                this.queryStatusLabel.Text = "EXPLAIN 执行计划 · " + outcome.SummaryText();
+                this.MountGrid(this.queryGridHost, outcome.result, false);
+            } else if (outcome != null) {
+                this.queryStatusLabel.Text = outcome.SummaryText();
             }
             this.app.RequestRedraw();
         });
@@ -221,7 +264,8 @@ public partial class MainWindow {
         } else if (fmt == "json") {
             payload = DataExporter.ToJson(res);
         } else {
-            int prov = this.activeSession != null ? this.activeSession.ProviderId() : DbProvider.SQLite;
+            DbSession sess = this.ActiveSession();
+            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
             payload = DataExporter.ToSqlInserts(res, safeName, prov);
         }
         File.WriteAllText(path, payload);

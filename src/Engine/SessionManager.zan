@@ -1,0 +1,150 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 多数据库并发会话管理器：同时保持多个不同引擎的活跃连接，支持无缝切换当前活动库、
+// 库内切换 Schema/Database（MySQL USE / PG search_path / Redis SELECT）与统一释放。
+public class SessionManager {
+    public Dictionary<string, DbSession> sessions = new Dictionary<string, DbSession>();
+    public string activeId = "";
+
+    public SessionManager() { }
+
+    public DbSession GetActive() {
+        if (this.activeId.Length == 0) { return null; }
+        DbSession s = null;
+        if (this.sessions.TryGetValue(this.activeId, out s)) {
+            return s;
+        }
+        return null;
+    }
+
+    public DbSession GetById(string id) {
+        if (id == null || id.Length == 0) { return null; }
+        DbSession s = null;
+        if (this.sessions.TryGetValue(id, out s)) {
+            return s;
+        }
+        return null;
+    }
+
+    public bool IsConnected(string id) {
+        DbSession s = this.GetById(id);
+        return s != null && s.IsConnected();
+    }
+
+    public List<DbSession> ConnectedSessions() {
+        List<DbSession> list = new List<DbSession>();
+        foreach (DbSession s in this.sessions.Values) {
+            if (s != null && s.IsConnected()) {
+                list.Add(s);
+            }
+        }
+        return list;
+    }
+
+    public int ConnectedCount() {
+        return this.ConnectedSessions().Count;
+    }
+
+    public async DbSession OpenAndActivateAsync(ConnectionProfile profile) {
+        if (profile == null) { return null; }
+        DbSession existing = this.GetById(profile.id);
+        if (existing != null) {
+            existing.Close();
+        }
+        DbSession next = new DbSession(profile.Clone());
+        bool ok = await next.ConnectAsync();
+        if (!ok) {
+            return next;
+        }
+        await SchemaIntrospector.RefreshCatalogAsync(next);
+        this.sessions[profile.id] = next;
+        this.activeId = profile.id;
+        return next;
+    }
+
+    public DbSession OpenAndActivateSync(ConnectionProfile profile) {
+        return await this.OpenAndActivateAsync(profile);
+    }
+
+    public bool SetActive(string id) {
+        DbSession s = this.GetById(id);
+        if (s != null && s.IsConnected()) {
+            this.activeId = id;
+            return true;
+        }
+        return false;
+    }
+
+    // 在同一连接上切换目标数据库/Schema（MySQL USE / PG SET search_path / Redis SELECT / SqlServer USE）。
+    public async bool SwitchDatabaseAsync(DbSession sess, string dbName) {
+        if (sess == null || !sess.IsConnected() || dbName == null || dbName.Length == 0) {
+            return false;
+        }
+        int kind = sess.profile.engine;
+        try {
+            if (EngineKind.IsRedis(kind)) {
+                string clean = dbName.StartsWith("db") ? dbName.Substring(2, dbName.Length - 2) : dbName;
+                int idx = Convert.ToInt(clean);
+                bool ok = await sess.redisClient.SelectAsync(idx);
+                if (ok) {
+                    sess.profile.redisDb = idx;
+                    await SchemaIntrospector.RefreshCatalogAsync(sess);
+                }
+                return ok;
+            }
+            if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
+                string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
+                await sess.sqlConn.ExecuteAsync("USE " + q);
+                sess.profile.database = dbName;
+                await SchemaIntrospector.RefreshCatalogAsync(sess);
+                return true;
+            }
+            if (EngineKind.IsPgFamily(kind)) {
+                string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
+                await sess.sqlConn.ExecuteAsync("SET search_path TO " + q);
+                sess.profile.database = dbName;
+                await SchemaIntrospector.RefreshCatalogAsync(sess);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            sess.lastError = e.Message;
+            return false;
+        }
+    }
+
+    public bool SwitchDatabaseSync(DbSession sess, string dbName) {
+        return await this.SwitchDatabaseAsync(sess, dbName);
+    }
+
+    public void CloseSession(string id) {
+        DbSession s = this.GetById(id);
+        if (s != null) {
+            s.Close();
+            this.sessions.Remove(id);
+        }
+        if (this.activeId == id) {
+            this.activeId = "";
+            foreach (string k in this.sessions.Keys) {
+                DbSession cand = this.sessions[k];
+                if (cand != null && cand.IsConnected()) {
+                    this.activeId = k;
+                    break;
+                }
+            }
+        }
+    }
+
+    public void CloseAll() {
+        foreach (DbSession s in this.sessions.Values) {
+            if (s != null) { s.Close(); }
+        }
+        this.sessions.Clear();
+        this.activeId = "";
+    }
+}

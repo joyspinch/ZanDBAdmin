@@ -1,0 +1,220 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 跨库数据迁移与整库 SQL Dump 引擎：
+// 支持任意两个 SQL 会话（SQLite / MySQL / PG / SQL Server / Firebird 等）之间的
+// 结构 DDL 自动翻译、分批事务写入、二级索引重建与迁移后行数一致性核验。
+public class DataMigrator {
+    public static async MigrationReport MigrateAsync(
+            DbSession source, DbSession target, MigrationPlan plan,
+            Action<string> onProgress) {
+        long tAll = DateTime.GetCurrentUnixMilliseconds();
+        MigrationReport report = new MigrationReport();
+
+        if (source == null || !source.IsConnected()) {
+            report.ok = false;
+            report.summary = "源数据库未连接";
+            return report;
+        }
+        if (target == null || !target.IsConnected()) {
+            report.ok = false;
+            report.summary = "目标数据库未连接";
+            return report;
+        }
+        if (EngineKind.IsRedis(source.profile.engine) || EngineKind.IsRedis(target.profile.engine)) {
+            report.ok = false;
+            report.summary = "当前表级迁移仅支持 SQL 关系型数据库之间传输";
+            return report;
+        }
+        if (target.profile.readOnly) {
+            report.ok = false;
+            report.summary = "目标连接处于只读模式，已拒绝写入";
+            return report;
+        }
+        if (plan == null || plan.tableNames.Count == 0) {
+            report.ok = false;
+            report.summary = "未选择需要迁移的表";
+            return report;
+        }
+
+        int batchSize = plan.batchSize > 0 ? plan.batchSize : 500;
+        int srcProv = source.ProviderId();
+        int dstProv = target.ProviderId();
+
+        for (int ti = 0; ti < plan.tableNames.Count; ti = ti + 1) {
+            string tblName = plan.tableNames[ti];
+            TableMigrationStat stat = new TableMigrationStat(tblName);
+            long tTable = DateTime.GetCurrentUnixMilliseconds();
+            if (onProgress != null) {
+                onProgress("正在迁移 [" + Convert.ToString(ti + 1) + "/" + Convert.ToString(plan.tableNames.Count) + "] " + tblName + " ...");
+            }
+
+            try {
+                TableMeta meta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
+                if (meta == null) {
+                    meta = new TableMeta(tblName, "TABLE");
+                }
+                if (!meta.detailLoaded || meta.columns.Count == 0) {
+                    await SchemaIntrospector.LoadTableDetailAsync(source, meta);
+                }
+                if (meta.columns.Count == 0) {
+                    stat.ok = false;
+                    stat.error = "无法获取源表列结构";
+                    report.ok = false;
+                    report.tables.Add(stat);
+                    continue;
+                }
+
+                // 1) 目标结构准备
+                if (plan.mode == MigrationPlan.ModeDropRecreate) {
+                    await target.sqlConn.ExecuteAsync(TableDdlBuilder.BuildDropTable(dstProv, tblName));
+                }
+                if (plan.mode == MigrationPlan.ModeCreateAndCopy || plan.mode == MigrationPlan.ModeDropRecreate) {
+                    string createDdl = TableDdlBuilder.BuildCreateTable(dstProv, tblName, meta.columns, true);
+                    await target.sqlConn.ExecuteAsync(createDdl);
+                } else if (plan.mode == MigrationPlan.ModeTruncateAndCopy) {
+                    string qDst = Dialect.QuoteIdentifier(dstProv, tblName);
+                    await target.sqlConn.ExecuteAsync("DELETE FROM " + qDst);
+                }
+
+                // 2) 分批读取源表并按事务写入目标表
+                stat.sourceRows = await CrudEngine.CountRowsAsync(source, tblName, "");
+
+                StringBuilder colList = new StringBuilder();
+                StringBuilder qmList = new StringBuilder();
+                for (int c = 0; c < meta.columns.Count; c = c + 1) {
+                    if (c > 0) {
+                        colList.Append(", ");
+                        qmList.Append(", ");
+                    }
+                    colList.Append(Dialect.QuoteIdentifier(dstProv, meta.columns[c].name));
+                    qmList.Append("?");
+                }
+                string insertSql = "INSERT INTO " + Dialect.QuoteIdentifier(dstProv, tblName)
+                    + " (" + colList.ToString() + ") VALUES (" + qmList.ToString() + ")";
+
+                StringBuilder selectCols = new StringBuilder();
+                for (int c = 0; c < meta.columns.Count; c = c + 1) {
+                    if (c > 0) { selectCols.Append(", "); }
+                    selectCols.Append(Dialect.QuoteIdentifier(srcProv, meta.columns[c].name));
+                }
+                string qSrc = Dialect.QuoteIdentifier(srcProv, tblName);
+
+                long offset = 0L;
+                while (true) {
+                    string fetchSql = "SELECT " + selectCols.ToString() + " FROM " + qSrc
+                        + " LIMIT " + Convert.ToString(batchSize)
+                        + " OFFSET " + Convert.ToString(offset);
+                    DbResult chunk = await source.sqlConn.QueryAsync(fetchSql);
+                    if (chunk == null || chunk.RowCount() == 0) { break; }
+
+                    await target.sqlConn.BeginTransactionAsync();
+                    try {
+                        int rows = chunk.RowCount();
+                        int cols = meta.columns.Count;
+                        for (int r = 0; r < rows; r = r + 1) {
+                            DbParams prms = new DbParams();
+                            for (int c = 0; c < cols; c = c + 1) {
+                                if (chunk.IsNull(r, c)) {
+                                    prms.AddNull();
+                                } else {
+                                    prms.Add(chunk.GetString(r, c));
+                                }
+                            }
+                            await target.sqlConn.ExecuteAsync(insertSql, prms);
+                            stat.transferredRows = stat.transferredRows + 1L;
+                        }
+                        await target.sqlConn.CommitAsync();
+                    } catch (Exception batchEx) {
+                        try { await target.sqlConn.RollbackAsync(); } catch (Exception rbEx) { }
+                        throw batchEx;
+                    }
+
+                    offset = offset + (long)chunk.RowCount();
+                    if (chunk.RowCount() < batchSize) { break; }
+                }
+
+                // 3) 迁移二级索引（忽略主键自动索引）
+                if (plan.migrateIndexes && (plan.mode == MigrationPlan.ModeCreateAndCopy || plan.mode == MigrationPlan.ModeDropRecreate)) {
+                    for (int ix = 0; ix < meta.indexes.Count; ix = ix + 1) {
+                        IndexMeta im = meta.indexes[ix];
+                        if (im.name.StartsWith("sqlite_autoindex") || im.name.ToUpper() == "PRIMARY" || im.columns.Length == 0) {
+                            continue;
+                        }
+                        try {
+                            string idxDdl = TableDdlBuilder.BuildCreateIndex(dstProv, tblName, im.name, im.columns, im.unique);
+                            await target.sqlConn.ExecuteAsync(idxDdl);
+                        } catch (Exception idxEx) { }
+                    }
+                }
+
+                // 4) 行数一致性核验
+                if (plan.verifyRowCount) {
+                    stat.verifiedTargetRows = await CrudEngine.CountRowsAsync(target, tblName, "");
+                }
+
+                stat.ok = true;
+                report.totalRowsTransferred = report.totalRowsTransferred + stat.transferredRows;
+            } catch (Exception ex) {
+                stat.ok = false;
+                stat.error = ex.Message;
+                report.ok = false;
+            }
+
+            stat.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - tTable;
+            report.tables.Add(stat);
+        }
+
+        report.totalElapsedMs = DateTime.GetCurrentUnixMilliseconds() - tAll;
+        report.summary = (report.ok ? "迁移完成" : "迁移部分失败")
+            + " · 表 " + Convert.ToString(report.tables.Count)
+            + " 张 · 共写入 " + Convert.ToString(report.totalRowsTransferred)
+            + " 行 · 耗时 " + Convert.ToString(report.totalElapsedMs) + " ms";
+        return report;
+    }
+
+    public static MigrationReport MigrateSync(
+            DbSession source, DbSession target, MigrationPlan plan,
+            Action<string> onProgress) {
+        return await DataMigrator.MigrateAsync(source, target, plan, onProgress);
+    }
+
+    // 整库 SQL Dump（导出全部选中表的结构 DDL + INSERT 数据脚本）。
+    public static async string DumpDatabaseSqlAsync(DbSession source, List<string> tables, int targetProviderId) {
+        if (source == null || !source.IsConnected() || tables == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("-- ZanDBAdmin SQL Dump\n");
+        sb.Append("-- Source: ");
+        sb.Append(source.profile.name);
+        sb.Append("\n\n");
+
+        for (int i = 0; i < tables.Count; i = i + 1) {
+            string tbl = tables[i];
+            TableMeta meta = source.catalog != null ? source.catalog.FindObject(tbl) : null;
+            if (meta != null) {
+                if (!meta.detailLoaded) { await SchemaIntrospector.LoadTableDetailAsync(source, meta); }
+                string ddl = TableDdlBuilder.BuildCreateTable(targetProviderId, tbl, meta.columns, true);
+                if (ddl.Length > 0) {
+                    sb.Append(ddl);
+                    sb.Append(";\n\n");
+                }
+            }
+            string qSrc = Dialect.QuoteIdentifier(source.ProviderId(), tbl);
+            DbResult rows = await source.sqlConn.QueryAsync("SELECT * FROM " + qSrc);
+            if (rows != null && rows.RowCount() > 0) {
+                sb.Append(DataExporter.ToSqlInserts(rows, tbl, targetProviderId));
+                sb.Append("\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static string DumpDatabaseSqlSync(DbSession source, List<string> tables, int targetProviderId) {
+        return await DataMigrator.DumpDatabaseSqlAsync(source, tables, targetProviderId);
+    }
+}
