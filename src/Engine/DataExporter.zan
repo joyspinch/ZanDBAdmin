@@ -1,0 +1,113 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 查询结果集多格式导出（CSV RFC 4180 / JSON / SQL INSERT 语句）。
+public class DataExporter {
+    public static string ToCsv(DbResult res) {
+        if (res == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int cols = res.ColumnCount();
+        for (int c = 0; c < cols; c = c + 1) {
+            if (c > 0) { sb.Append(","); }
+            sb.Append(DataExporter.EscapeCsv(res.GetColumnName(c)));
+        }
+        sb.Append("\n");
+        int rows = res.RowCount();
+        for (int r = 0; r < rows; r = r + 1) {
+            for (int c = 0; c < cols; c = c + 1) {
+                if (c > 0) { sb.Append(","); }
+                if (!res.IsNull(r, c)) {
+                    sb.Append(DataExporter.EscapeCsv(res.GetString(r, c)));
+                }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    public static string ToJson(DbResult res) {
+        if (res == null) { return "[]"; }
+        JsonValue arr = JsonValue.NewArray();
+        int cols = res.ColumnCount();
+        int rows = res.RowCount();
+        for (int r = 0; r < rows; r = r + 1) {
+            JsonValue obj = JsonValue.NewObject();
+            for (int c = 0; c < cols; c = c + 1) {
+                string col = res.GetColumnName(c);
+                if (col.Length == 0) { col = "col_" + Convert.ToString(c); }
+                if (res.IsNull(r, c)) {
+                    obj.PutNull(col);
+                } else {
+                    obj.PutStr(col, res.GetString(r, c));
+                }
+            }
+            arr.Append(obj);
+        }
+        return JsonSerializer.SerializePretty(arr);
+    }
+
+    public static string ToSqlInserts(DbResult res, string tableName, int providerId) {
+        if (res == null || res.RowCount() == 0) { return ""; }
+        string tbl = tableName != null && tableName.Length > 0 ? tableName : "exported_table";
+        string qTable = Dialect.QuoteIdentifier(providerId, tbl);
+        int cols = res.ColumnCount();
+
+        StringBuilder colList = new StringBuilder();
+        for (int c = 0; c < cols; c = c + 1) {
+            if (c > 0) { colList.Append(", "); }
+            colList.Append(Dialect.QuoteIdentifier(providerId, res.GetColumnName(c)));
+        }
+        string header = "INSERT INTO " + qTable + " (" + colList.ToString() + ") VALUES (";
+
+        StringBuilder sb = new StringBuilder();
+        int rows = res.RowCount();
+        for (int r = 0; r < rows; r = r + 1) {
+            sb.Append(header);
+            for (int c = 0; c < cols; c = c + 1) {
+                if (c > 0) { sb.Append(", "); }
+                if (res.IsNull(r, c)) {
+                    sb.Append("NULL");
+                } else {
+                    sb.Append(DataExporter.QuoteSqlLiteral(res.GetString(r, c)));
+                }
+            }
+            sb.Append(");\n");
+        }
+        return sb.ToString();
+    }
+
+    static string EscapeCsv(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        bool needQuote = s.IndexOf(",", 0) >= 0 || s.IndexOf("\"", 0) >= 0
+            || s.IndexOf("\n", 0) >= 0 || s.IndexOf("\r", 0) >= 0;
+        if (!needQuote) { return s; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        for (int i = 0; i < s.Length; i = i + 1) {
+            string ch = s.Substring(i, 1);
+            if (ch == "\"") { sb.Append("\"\""); }
+            else { sb.Append(ch); }
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    static string QuoteSqlLiteral(string s) {
+        if (s == null) { return "NULL"; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("'");
+        for (int i = 0; i < s.Length; i = i + 1) {
+            string ch = s.Substring(i, 1);
+            if (ch == "'") { sb.Append("''"); }
+            else { sb.Append(ch); }
+        }
+        sb.Append("'");
+        return sb.ToString();
+    }
+}

@@ -1,0 +1,9 @@
+name = "ZanDBAdmin"
+version = "0.1.0"
+
+[dependencies]
+Zan.Data = { version = "^1.0.0", source = "github:joyspinch/zan-data#main" }
+Zan.Gui = { version = "^1.0.0", source = "github:joyspinch/zan-gui#main" }
+Zan.Gui.DataTable = { version = "^1.0.0", source = "github:joyspinch/zan-gui-datatable#main" }
+Zan.Gui.Markup = { version = "^1.0.0", source = "github:joyspinch/zan-gui-markup#main" }
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }

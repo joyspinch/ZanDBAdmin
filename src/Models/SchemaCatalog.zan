@@ -1,0 +1,106 @@
+using System;
+using System.Collections.Generic;
+
+namespace ZanDBAdmin;
+
+// 表列元数据。
+public class ColumnMeta {
+    public string name = "";
+    public string dataType = "";
+    public bool nullable = true;
+    public bool primaryKey = false;
+    public string defaultValue = "";
+    public string comment = "";
+
+    public ColumnMeta() { }
+
+    public ColumnMeta(string name, string dataType, bool nullable, bool primaryKey, string defaultValue, string comment) {
+        this.name = name != null ? name : "";
+        this.dataType = dataType != null ? dataType : "";
+        this.nullable = nullable;
+        this.primaryKey = primaryKey;
+        this.defaultValue = defaultValue != null ? defaultValue : "";
+        this.comment = comment != null ? comment : "";
+    }
+}
+
+// 索引元数据。
+public class IndexMeta {
+    public string name = "";
+    public bool unique = false;
+    public string columns = "";
+    public string definition = "";
+
+    public IndexMeta() { }
+
+    public IndexMeta(string name, bool unique, string columns, string definition) {
+        this.name = name != null ? name : "";
+        this.unique = unique;
+        this.columns = columns != null ? columns : "";
+        this.definition = definition != null ? definition : "";
+    }
+}
+
+// 表/视图/Redis 键空间元数据。
+public class TableMeta {
+    public string name = "";
+    public string kind = "TABLE"; // TABLE | VIEW | REDIS_DB
+    public long rowCountEstimate = 0L - 1L;
+    public string ddl = "";
+    public List<ColumnMeta> columns = new List<ColumnMeta>();
+    public List<IndexMeta> indexes = new List<IndexMeta>();
+    public bool detailLoaded = false;
+
+    public TableMeta() { }
+
+    public TableMeta(string name, string kind) {
+        this.name = name != null ? name : "";
+        this.kind = kind != null ? kind : "TABLE";
+    }
+}
+
+// 活跃会话的实时元数据目录（供左侧对象树与 SQL/Redis 自动补全共享，零幻觉单一事实源）。
+public class SchemaCatalog {
+    public string currentDatabase = "";
+    public List<string> databases = new List<string>();
+    public List<TableMeta> tables = new List<TableMeta>();
+    public List<TableMeta> views = new List<TableMeta>();
+    public Dictionary<string, TableMeta> tableByLower = new Dictionary<string, TableMeta>();
+    public string serverVersion = "";
+
+    public SchemaCatalog() { }
+
+    public void Clear() {
+        this.databases.Clear();
+        this.tables.Clear();
+        this.views.Clear();
+        this.tableByLower.Clear();
+    }
+
+    public void AddTable(TableMeta t) {
+        if (t == null || t.name.Length == 0) { return; }
+        if (t.kind == "VIEW") {
+            this.views.Add(t);
+        } else {
+            this.tables.Add(t);
+        }
+        string key = t.name.ToLower();
+        this.tableByLower[key] = t;
+    }
+
+    public TableMeta FindObject(string name) {
+        if (name == null || name.Length == 0) { return null; }
+        TableMeta found = null;
+        if (this.tableByLower.TryGetValue(name.ToLower(), out found)) {
+            return found;
+        }
+        return null;
+    }
+
+    public List<TableMeta> AllObjects() {
+        List<TableMeta> all = new List<TableMeta>();
+        for (int i = 0; i < this.tables.Count; i = i + 1) { all.Add(this.tables[i]); }
+        for (int i = 0; i < this.views.Count; i = i + 1) { all.Add(this.views[i]); }
+        return all;
+    }
+}

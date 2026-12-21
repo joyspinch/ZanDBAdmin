@@ -1,0 +1,54 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Data.Sqlite;
+
+namespace ZanDBAdmin;
+
+// 首次启动内置的本地 SQLite 示例库（电商业务模型：users / products / orders / order_items + 索引 + 视图），
+// 开箱即可体验对象树、表结构/索引/DDL、数据浏览、关联查询与实时 Schema 自动补全。
+public class SampleDatabase {
+    public static string EnsureSampleDb(string baseDir) {
+        if (!Directory.Exists(baseDir)) {
+            Directory.CreateDirectoryRecursive(baseDir);
+        }
+        string dbPath = baseDir + "/sample_ecommerce.db";
+        if (File.Exists(dbPath)) { return dbPath; }
+
+        SqliteConnection conn = SqliteConnection.Open(dbPath);
+        if (conn == null || !conn.IsConnected()) { return dbPath; }
+
+        try {
+            conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL, tier TEXT NOT NULL DEFAULT 'standard', city TEXT, created_at INTEGER NOT NULL)");
+            conn.Execute("CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL UNIQUE, title TEXT NOT NULL, category TEXT NOT NULL, price_cents INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1)");
+            conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL, status TEXT NOT NULL, total_cents INTEGER NOT NULL, note TEXT, created_at INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id))");
+            conn.Execute("CREATE TABLE order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL, unit_price_cents INTEGER NOT NULL, FOREIGN KEY(order_id) REFERENCES orders(id), FOREIGN KEY(product_id) REFERENCES products(id))");
+
+            conn.Execute("CREATE INDEX idx_orders_user_status ON orders(user_id, status)");
+            conn.Execute("CREATE INDEX idx_products_category ON products(category)");
+            conn.Execute("CREATE INDEX idx_order_items_order ON order_items(order_id)");
+
+            conn.Execute("CREATE VIEW v_order_summary AS SELECT o.id, o.order_no, u.username, u.city, o.status, o.total_cents, o.created_at FROM orders o JOIN users u ON o.user_id = u.id");
+
+            conn.Execute("INSERT INTO users (username, email, tier, city, created_at) VALUES ('lin_wei', 'lin@example.com', 'vip', 'Shanghai', 1735689600), ('chen_yu', 'chen@example.com', 'pro', 'Shenzhen', 1735776000), ('zhao_ming', 'zhao@example.com', 'standard', 'Hangzhou', 1735862400), ('wang_fang', 'wang@example.com', 'vip', 'Beijing', 1735948800), ('zhou_jie', 'zhou@example.com', 'pro', 'Chengdu', 1736035200)");
+            conn.Execute("INSERT INTO products (sku, title, category, price_cents, stock, active) VALUES ('SKU-1001', 'Zan Mechanical Keyboard', 'Hardware', 89900, 42, 1), ('SKU-1002', 'USB-C 4K Docking Station', 'Hardware', 45900, 88, 1), ('SKU-1003', 'Ergonomic Vertical Mouse', 'Hardware', 29900, 120, 1), ('SKU-2001', 'Systems Performance Handbook', 'Books', 12800, 65, 1), ('SKU-2002', 'Database Internals Guide', 'Books', 14900, 31, 1), ('SKU-3001', 'Acoustic Desk Mat', 'Accessories', 15900, 200, 1)");
+            conn.Execute("INSERT INTO orders (order_no, user_id, status, total_cents, note, created_at) VALUES ('ORD-2026-0001', 1, 'paid', 135800, 'Express delivery', 1736121600), ('ORD-2026-0002', 2, 'shipped', 29900, NULL, 1736208000), ('ORD-2026-0003', 1, 'completed', 27700, 'Invoice requested', 1736294400), ('ORD-2026-0004', 4, 'pending', 89900, NULL, 1736380800), ('ORD-2026-0005', 5, 'paid', 61800, 'Gift wrap', 1736467200)");
+            conn.Execute("INSERT INTO order_items (order_id, product_id, quantity, unit_price_cents) VALUES (1, 1, 1, 89900), (1, 2, 1, 45900), (2, 3, 1, 29900), (3, 4, 1, 12800), (3, 5, 1, 14900), (4, 1, 1, 89900), (5, 2, 1, 45900), (5, 6, 1, 15900)");
+        } finally {
+            conn.Close();
+        }
+        return dbPath;
+    }
+
+    public static ConnectionProfile CreateDefaultProfile(string baseDir) {
+        string dbPath = SampleDatabase.EnsureSampleDb(baseDir);
+        ConnectionProfile p = new ConnectionProfile();
+        p.id = "sample-sqlite-demo";
+        p.name = "示例库 · 电商业务 (SQLite)";
+        p.groupName = "本地示例";
+        p.engine = EngineKind.SQLite;
+        p.filePath = dbPath;
+        p.database = "main";
+        return p;
+    }
+}

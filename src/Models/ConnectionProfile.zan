@@ -1,0 +1,63 @@
+using System;
+
+namespace ZanDBAdmin;
+
+// 保存的数据库连接配置实体。
+public class ConnectionProfile {
+    public string id = "";
+    public string name = "";
+    public string groupName = "默认分组";
+    public int engine = 1;
+    public string host = "127.0.0.1";
+    public int port = 0;
+    public string database = "";
+    public string user = "";
+    public string password = "";
+    public string filePath = "";
+    public string odbcConnStr = "";
+    public int redisDb = 0;
+    public bool useTls = false;
+    public bool readOnly = false;
+    public string colorTag = "";
+
+    public ConnectionProfile() { }
+
+    public string EndpointSummary() {
+        if (EngineKind.IsFileBased(this.engine)) {
+            return this.filePath.Length > 0 ? this.filePath : ":memory:";
+        }
+        if (EngineKind.IsOdbc(this.engine)) {
+            return this.odbcConnStr.Length > 0 ? this.odbcConnStr : "ODBC DSN";
+        }
+        string h = this.host.Length > 0 ? this.host : "127.0.0.1";
+        int p = this.port > 0 ? this.port : EngineKind.DefaultPort(this.engine);
+        string ep = h + ":" + Convert.ToString(p);
+        if (EngineKind.IsRedis(this.engine)) {
+            return ep + " / db" + Convert.ToString(this.redisDb);
+        }
+        if (this.database.Length > 0) {
+            return ep + " / " + this.database;
+        }
+        return ep;
+    }
+
+    public ConnectionProfile Clone() {
+        ConnectionProfile c = new ConnectionProfile();
+        c.id = this.id;
+        c.name = this.name;
+        c.groupName = this.groupName;
+        c.engine = this.engine;
+        c.host = this.host;
+        c.port = this.port;
+        c.database = this.database;
+        c.user = this.user;
+        c.password = this.password;
+        c.filePath = this.filePath;
+        c.odbcConnStr = this.odbcConnStr;
+        c.redisDb = this.redisDb;
+        c.useTls = this.useTls;
+        c.readOnly = this.readOnly;
+        c.colorTag = this.colorTag;
+        return c;
+    }
+}

@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 支持的全部数据库引擎定义（与 Zan.Data 驱动及 ORM Dialect 严格对齐）。
+public class EngineKind {
+    public static int SQLite = 1;
+    public static int MySQL = 2;
+    public static int MariaDB = 3;
+    public static int PostgreSQL = 4;
+    public static int OpenGauss = 5;
+    public static int Kingbase = 6;
+    public static int SqlServer = 7;
+    public static int Redis = 8;
+    public static int Firebird = 9;
+    public static int TDengine = 10;
+    public static int ODBC = 11;
+
+    public static List<int> AllIds() {
+        List<int> ids = new List<int>();
+        ids.Add(EngineKind.SQLite);
+        ids.Add(EngineKind.MySQL);
+        ids.Add(EngineKind.MariaDB);
+        ids.Add(EngineKind.PostgreSQL);
+        ids.Add(EngineKind.OpenGauss);
+        ids.Add(EngineKind.Kingbase);
+        ids.Add(EngineKind.SqlServer);
+        ids.Add(EngineKind.Redis);
+        ids.Add(EngineKind.Firebird);
+        ids.Add(EngineKind.TDengine);
+        ids.Add(EngineKind.ODBC);
+        return ids;
+    }
+
+    public static List<string> AllDisplayNames() {
+        List<string> names = new List<string>();
+        List<int> ids = EngineKind.AllIds();
+        for (int i = 0; i < ids.Count; i = i + 1) {
+            names.Add(EngineKind.DisplayName(ids[i]));
+        }
+        return names;
+    }
+
+    public static string DisplayName(int kind) {
+        if (kind == EngineKind.SQLite) { return "SQLite"; }
+        if (kind == EngineKind.MySQL) { return "MySQL"; }
+        if (kind == EngineKind.MariaDB) { return "MariaDB"; }
+        if (kind == EngineKind.PostgreSQL) { return "PostgreSQL"; }
+        if (kind == EngineKind.OpenGauss) { return "openGauss / GaussDB"; }
+        if (kind == EngineKind.Kingbase) { return "Kingbase (人大金仓)"; }
+        if (kind == EngineKind.SqlServer) { return "SQL Server"; }
+        if (kind == EngineKind.Redis) { return "Redis"; }
+        if (kind == EngineKind.Firebird) { return "Firebird"; }
+        if (kind == EngineKind.TDengine) { return "TDengine"; }
+        if (kind == EngineKind.ODBC) { return "ODBC (Oracle/达梦/ClickHouse/DuckDB)"; }
+        return "SQLite";
+    }
+
+    public static string ShortBadge(int kind) {
+        if (kind == EngineKind.SQLite) { return "SQLite"; }
+        if (kind == EngineKind.MySQL) { return "MySQL"; }
+        if (kind == EngineKind.MariaDB) { return "Maria"; }
+        if (kind == EngineKind.PostgreSQL) { return "PG"; }
+        if (kind == EngineKind.OpenGauss) { return "Gauss"; }
+        if (kind == EngineKind.Kingbase) { return "King"; }
+        if (kind == EngineKind.SqlServer) { return "MSSQL"; }
+        if (kind == EngineKind.Redis) { return "Redis"; }
+        if (kind == EngineKind.Firebird) { return "FB"; }
+        if (kind == EngineKind.TDengine) { return "TD"; }
+        if (kind == EngineKind.ODBC) { return "ODBC"; }
+        return "DB";
+    }
+
+    public static string KeyOf(int kind) {
+        if (kind == EngineKind.SQLite) { return "sqlite"; }
+        if (kind == EngineKind.MySQL) { return "mysql"; }
+        if (kind == EngineKind.MariaDB) { return "mariadb"; }
+        if (kind == EngineKind.PostgreSQL) { return "postgres"; }
+        if (kind == EngineKind.OpenGauss) { return "opengauss"; }
+        if (kind == EngineKind.Kingbase) { return "kingbase"; }
+        if (kind == EngineKind.SqlServer) { return "sqlserver"; }
+        if (kind == EngineKind.Redis) { return "redis"; }
+        if (kind == EngineKind.Firebird) { return "firebird"; }
+        if (kind == EngineKind.TDengine) { return "tdengine"; }
+        if (kind == EngineKind.ODBC) { return "odbc"; }
+        return "sqlite";
+    }
+
+    public static int FromKey(string key) {
+        if (key == null) { return EngineKind.SQLite; }
+        string k = key.Trim().ToLower();
+        if (k == "mysql") { return EngineKind.MySQL; }
+        if (k == "mariadb") { return EngineKind.MariaDB; }
+        if (k == "postgres" || k == "postgresql" || k == "pg") { return EngineKind.PostgreSQL; }
+        if (k == "opengauss" || k == "gaussdb") { return EngineKind.OpenGauss; }
+        if (k == "kingbase") { return EngineKind.Kingbase; }
+        if (k == "sqlserver" || k == "mssql") { return EngineKind.SqlServer; }
+        if (k == "redis") { return EngineKind.Redis; }
+        if (k == "firebird") { return EngineKind.Firebird; }
+        if (k == "tdengine") { return EngineKind.TDengine; }
+        if (k == "odbc") { return EngineKind.ODBC; }
+        return EngineKind.SQLite;
+    }
+
+    public static int DefaultPort(int kind) {
+        if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) { return 3306; }
+        if (kind == EngineKind.PostgreSQL) { return 5432; }
+        if (kind == EngineKind.OpenGauss) { return 5432; }
+        if (kind == EngineKind.Kingbase) { return 54321; }
+        if (kind == EngineKind.SqlServer) { return 1433; }
+        if (kind == EngineKind.Redis) { return 6379; }
+        if (kind == EngineKind.Firebird) { return 3050; }
+        if (kind == EngineKind.TDengine) { return 6041; }
+        return 0;
+    }
+
+    public static string DefaultUser(int kind) {
+        if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) { return "root"; }
+        if (kind == EngineKind.PostgreSQL) { return "postgres"; }
+        if (kind == EngineKind.OpenGauss) { return "gaussdb"; }
+        if (kind == EngineKind.Kingbase) { return "system"; }
+        if (kind == EngineKind.SqlServer) { return "sa"; }
+        if (kind == EngineKind.Firebird) { return "SYSDBA"; }
+        if (kind == EngineKind.TDengine) { return "root"; }
+        return "";
+    }
+
+    public static bool IsFileBased(int kind) {
+        return kind == EngineKind.SQLite;
+    }
+
+    public static bool IsOdbc(int kind) {
+        return kind == EngineKind.ODBC;
+    }
+
+    public static bool IsRedis(int kind) {
+        return kind == EngineKind.Redis;
+    }
+
+    public static bool IsPgFamily(int kind) {
+        return kind == EngineKind.PostgreSQL || kind == EngineKind.OpenGauss || kind == EngineKind.Kingbase;
+    }
+
+    public static bool IsMySqlFamily(int kind) {
+        return kind == EngineKind.MySQL || kind == EngineKind.MariaDB;
+    }
+
+    public static int ToDbProvider(int kind) {
+        if (kind == EngineKind.SQLite) { return DbProvider.SQLite; }
+        if (kind == EngineKind.MySQL) { return DbProvider.MySQL; }
+        if (kind == EngineKind.MariaDB) { return DbProvider.MariaDB; }
+        if (kind == EngineKind.PostgreSQL) { return DbProvider.PostgreSQL; }
+        if (kind == EngineKind.OpenGauss) { return DbProvider.OpenGauss; }
+        if (kind == EngineKind.Kingbase) { return DbProvider.Kingbase; }
+        if (kind == EngineKind.SqlServer) { return DbProvider.SqlServer; }
+        if (kind == EngineKind.Firebird) { return DbProvider.Firebird; }
+        if (kind == EngineKind.TDengine) { return DbProvider.TDengine; }
+        if (kind == EngineKind.ODBC) { return DbProvider.ODBC; }
+        return DbProvider.Unknown;
+    }
+}

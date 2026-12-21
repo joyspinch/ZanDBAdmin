@@ -1,0 +1,60 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui.DataTable;
+
+namespace ZanDBAdmin;
+
+// 将 Zan.Data.DbResult 零拷贝桥接到 Zan.Gui.DataTable 的虚拟数据源（支持百万级虚拟滚动、排序、筛选与 NULL 标记）。
+public class DbResultRowSource : BackgroundVirtualSource {
+    public DbResult data;
+
+    public DbResultRowSource(DbResult data) {
+        this.data = data != null ? data : DbResult.Empty();
+    }
+
+    public void SetData(DbResult next) {
+        this.data = next != null ? next : DbResult.Empty();
+    }
+
+    protected override DataSource CreateOrderReader() {
+        return new DbResultRowSource(this.data);
+    }
+
+    public override int RowCount() {
+        return this.data != null ? this.data.RowCount() : 0;
+    }
+
+    public override bool UsesPositionKeys() {
+        return true;
+    }
+
+    public override string CellText(int row, int col) {
+        if (this.data == null) { return ""; }
+        if (row < 0 || row >= this.data.RowCount()) { return ""; }
+        if (col < 0 || col >= this.data.ColumnCount()) { return ""; }
+        if (this.data.IsNull(row, col)) { return "NULL"; }
+        return this.data.GetString(row, col);
+    }
+
+    public static List<DataColumn> BuildColumns(DbResult res) {
+        List<DataColumn> cols = new List<DataColumn>();
+        if (res == null || res.ColumnCount() == 0) {
+            cols.Add(DataColumn.Field(new DataColumn("结果", 220), "col_0"));
+            return cols;
+        }
+        int n = res.ColumnCount();
+        for (int i = 0; i < n; i = i + 1) {
+            string name = res.GetColumnName(i);
+            if (name == null || name.Length == 0) {
+                name = "col_" + Convert.ToString(i);
+            }
+            int w = 130;
+            if (name == "id" || name == "#" || name == "pk") { w = 76; }
+            else if (name.Length > 12) { w = 176; }
+            DataColumn col = DataColumn.Field(new DataColumn(name, w), "c_" + Convert.ToString(i));
+            cols.Add(col);
+        }
+        return cols;
+    }
+}

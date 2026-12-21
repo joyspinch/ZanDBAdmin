@@ -1,0 +1,362 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// 跨方言实时元数据探测器：拉取数据库列表、表/视图、列定义、主外键、索引与 CREATE DDL。
+public class SchemaIntrospector {
+    public static SchemaCatalog RefreshCatalogSync(DbSession session) {
+        return await SchemaIntrospector.RefreshCatalogAsync(session);
+    }
+
+    public static void LoadTableDetailSync(DbSession session, TableMeta table) {
+        await SchemaIntrospector.LoadTableDetailAsync(session, table);
+    }
+
+    public static async SchemaCatalog RefreshCatalogAsync(DbSession session) {
+        SchemaCatalog cat = new SchemaCatalog();
+        if (session == null || !session.IsConnected()) { return cat; }
+        int kind = session.profile.engine;
+
+        if (EngineKind.IsRedis(kind)) {
+            await SchemaIntrospector.LoadRedisCatalogAsync(session, cat);
+            session.catalog = cat;
+            return cat;
+        }
+
+        if (kind == EngineKind.SQLite) {
+            await SchemaIntrospector.LoadSqliteCatalogAsync(session, cat);
+        } else if (EngineKind.IsMySqlFamily(kind)) {
+            await SchemaIntrospector.LoadMySqlCatalogAsync(session, cat);
+        } else if (EngineKind.IsPgFamily(kind)) {
+            await SchemaIntrospector.LoadPgCatalogAsync(session, cat);
+        } else if (kind == EngineKind.SqlServer) {
+            await SchemaIntrospector.LoadSqlServerCatalogAsync(session, cat);
+        } else if (kind == EngineKind.Firebird) {
+            await SchemaIntrospector.LoadFirebirdCatalogAsync(session, cat);
+        } else if (kind == EngineKind.TDengine) {
+            await SchemaIntrospector.LoadTDengineCatalogAsync(session, cat);
+        } else {
+            await SchemaIntrospector.LoadGenericInfoSchemaAsync(session, cat);
+        }
+
+        session.catalog = cat;
+        return cat;
+    }
+
+    public static async void LoadTableDetailAsync(DbSession session, TableMeta table) {
+        if (session == null || !session.IsConnected() || table == null) { return; }
+        if (EngineKind.IsRedis(session.profile.engine)) { return; }
+        int kind = session.profile.engine;
+        table.columns.Clear();
+        table.indexes.Clear();
+
+        if (kind == EngineKind.SQLite) {
+            await SchemaIntrospector.LoadSqliteTableDetailAsync(session, table);
+        } else if (EngineKind.IsMySqlFamily(kind)) {
+            await SchemaIntrospector.LoadMySqlTableDetailAsync(session, table);
+        } else if (EngineKind.IsPgFamily(kind)) {
+            await SchemaIntrospector.LoadPgTableDetailAsync(session, table);
+        } else if (kind == EngineKind.SqlServer) {
+            await SchemaIntrospector.LoadSqlServerTableDetailAsync(session, table);
+        } else {
+            await SchemaIntrospector.LoadGenericColumnsAsync(session, table);
+        }
+        table.detailLoaded = true;
+    }
+
+    static async void LoadSqliteCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.filePath.Length > 0 ? session.profile.filePath : "main";
+        cat.databases.Add("main");
+        try {
+            cat.serverVersion = "SQLite " + await session.sqlConn.ExecuteScalarAsync("SELECT sqlite_version()");
+        } catch (Exception e) {
+            cat.serverVersion = "SQLite";
+        }
+
+        DbResult r = await session.sqlConn.QueryAsync(
+            "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name");
+        if (r == null) { return; }
+        for (int i = 0; i < r.RowCount(); i = i + 1) {
+            string name = r.GetString(i, 0);
+            string tp = r.GetString(i, 1).ToUpper();
+            string ddl = r.GetString(i, 2);
+            TableMeta t = new TableMeta(name, tp == "VIEW" ? "VIEW" : "TABLE");
+            t.ddl = ddl;
+            // 预加载 SQLite 列结构（本地零网络开销，让自动补全开箱即全表列感知）
+            await SchemaIntrospector.LoadSqliteTableDetailAsync(session, t);
+            t.detailLoaded = true;
+            cat.AddTable(t);
+        }
+    }
+
+    static async void LoadSqliteTableDetailAsync(DbSession session, TableMeta table) {
+        string q = Dialect.QuoteIdentifier(DbProvider.SQLite, table.name);
+        try {
+            DbResult cr = await session.sqlConn.QueryAsync("PRAGMA table_info(" + q + ")");
+            if (cr != null) {
+                for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    string cname = cr.GetString(i, 1);
+                    string ctype = cr.GetString(i, 2);
+                    bool notNull = cr.GetInt(i, 3) != 0;
+                    string dflt = cr.IsNull(i, 4) ? "" : cr.GetString(i, 4);
+                    bool pk = cr.GetInt(i, 5) != 0;
+                    table.columns.Add(new ColumnMeta(cname, ctype, !notNull, pk, dflt, ""));
+                }
+            }
+        } catch (Exception e) { }
+
+        try {
+            DbResult ir = await session.sqlConn.QueryAsync("PRAGMA index_list(" + q + ")");
+            if (ir != null) {
+                for (int i = 0; i < ir.RowCount(); i = i + 1) {
+                    string idxName = ir.GetString(i, 1);
+                    bool uniq = ir.GetInt(i, 2) != 0;
+                    string colsText = "";
+                    try {
+                        DbResult ic = await session.sqlConn.QueryAsync(
+                            "PRAGMA index_info(" + Dialect.QuoteIdentifier(DbProvider.SQLite, idxName) + ")");
+                        if (ic != null) {
+                            StringBuilder sb = new StringBuilder();
+                            for (int j = 0; j < ic.RowCount(); j = j + 1) {
+                                if (j > 0) { sb.Append(", "); }
+                                sb.Append(ic.GetString(j, 2));
+                            }
+                            colsText = sb.ToString();
+                        }
+                    } catch (Exception e2) { }
+                    table.indexes.Add(new IndexMeta(idxName, uniq, colsText, uniq ? "UNIQUE" : "INDEX"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadMySqlCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        try { cat.serverVersion = await session.sqlConn.ExecuteScalarAsync("SELECT VERSION()"); } catch (Exception e) { }
+        try {
+            DbResult dbs = await session.sqlConn.QueryAsync("SHOW DATABASES");
+            if (dbs != null) {
+                for (int i = 0; i < dbs.RowCount(); i = i + 1) { cat.databases.Add(dbs.GetString(i, 0)); }
+            }
+        } catch (Exception e) { }
+
+        try {
+            DbResult r = await session.sqlConn.QueryAsync(
+                "SELECT table_name, table_type, table_rows FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_type, table_name");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    string name = r.GetString(i, 0);
+                    string tp = r.GetString(i, 1).ToUpper();
+                    TableMeta t = new TableMeta(name, tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE");
+                    if (!r.IsNull(i, 2)) { t.rowCountEstimate = r.GetLong(i, 2); }
+                    cat.AddTable(t);
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadMySqlTableDetailAsync(DbSession session, TableMeta table) {
+        try {
+            DbResult cr = await session.sqlConn.QueryAsync(
+                "SELECT column_name, column_type, is_nullable, column_key, column_default, column_comment FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position",
+                new DbParams().Add(table.name));
+            if (cr != null) {
+                for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    table.columns.Add(new ColumnMeta(
+                        cr.GetString(i, 0),
+                        cr.GetString(i, 1),
+                        cr.GetString(i, 2).ToUpper() == "YES",
+                        cr.GetString(i, 3).ToUpper() == "PRI",
+                        cr.IsNull(i, 4) ? "" : cr.GetString(i, 4),
+                        cr.GetString(i, 5)));
+                }
+            }
+        } catch (Exception e) { }
+
+        try {
+            DbResult ir = await session.sqlConn.QueryAsync(
+                "SELECT index_name, non_unique, GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? GROUP BY index_name, non_unique",
+                new DbParams().Add(table.name));
+            if (ir != null) {
+                for (int i = 0; i < ir.RowCount(); i = i + 1) {
+                    table.indexes.Add(new IndexMeta(ir.GetString(i, 0), ir.GetInt(i, 1) == 0, ir.GetString(i, 2), ""));
+                }
+            }
+        } catch (Exception e) { }
+
+        try {
+            string q = Dialect.QuoteIdentifier(DbProvider.MySQL, table.name);
+            DbResult dr = await session.sqlConn.QueryAsync("SHOW CREATE TABLE " + q);
+            if (dr != null && dr.RowCount() > 0 && dr.ColumnCount() > 1) {
+                table.ddl = dr.GetString(0, 1);
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadPgCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        try { cat.serverVersion = await session.sqlConn.ExecuteScalarAsync("SELECT version()"); } catch (Exception e) { }
+        try {
+            DbResult dbs = await session.sqlConn.QueryAsync("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname");
+            if (dbs != null) {
+                for (int i = 0; i < dbs.RowCount(); i = i + 1) { cat.databases.Add(dbs.GetString(i, 0)); }
+            }
+        } catch (Exception e) { }
+
+        try {
+            DbResult r = await session.sqlConn.QueryAsync(
+                "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY table_type, table_name");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    string tp = r.GetString(i, 1).ToUpper();
+                    cat.AddTable(new TableMeta(r.GetString(i, 0), tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadPgTableDetailAsync(DbSession session, TableMeta table) {
+        try {
+            DbResult cr = await session.sqlConn.QueryAsync(
+                "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
+                new DbParams().Add(table.name));
+            if (cr != null) {
+                for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    table.columns.Add(new ColumnMeta(
+                        cr.GetString(i, 0),
+                        cr.GetString(i, 1),
+                        cr.GetString(i, 2).ToUpper() == "YES",
+                        false,
+                        cr.IsNull(i, 3) ? "" : cr.GetString(i, 3),
+                        ""));
+                }
+            }
+        } catch (Exception e) { }
+
+        try {
+            DbResult ir = await session.sqlConn.QueryAsync(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ?",
+                new DbParams().Add(table.name));
+            if (ir != null) {
+                for (int i = 0; i < ir.RowCount(); i = i + 1) {
+                    string def = ir.GetString(i, 1);
+                    bool uniq = def.ToUpper().IndexOf("UNIQUE", 0) >= 0;
+                    table.indexes.Add(new IndexMeta(ir.GetString(i, 0), uniq, "", def));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadSqlServerCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        try { cat.serverVersion = await session.sqlConn.ExecuteScalarAsync("SELECT @@VERSION"); } catch (Exception e) { }
+        try {
+            DbResult dbs = await session.sqlConn.QueryAsync("SELECT name FROM sys.databases ORDER BY name");
+            if (dbs != null) {
+                for (int i = 0; i < dbs.RowCount(); i = i + 1) { cat.databases.Add(dbs.GetString(i, 0)); }
+            }
+        } catch (Exception e) { }
+        try {
+            DbResult r = await session.sqlConn.QueryAsync(
+                "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = SCHEMA_NAME() ORDER BY table_type, table_name");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    string tp = r.GetString(i, 1).ToUpper();
+                    cat.AddTable(new TableMeta(r.GetString(i, 0), tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadSqlServerTableDetailAsync(DbSession session, TableMeta table) {
+        await SchemaIntrospector.LoadGenericColumnsAsync(session, table);
+    }
+
+    static async void LoadFirebirdCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        cat.serverVersion = "Firebird";
+        try {
+            DbResult r = await session.sqlConn.QueryAsync(
+                "SELECT RDB$RELATION_NAME, RDB$VIEW_BLR FROM RDB$RELATIONS WHERE RDB$SYSTEM_FLAG = 0 ORDER BY RDB$RELATION_NAME");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    string name = r.GetString(i, 0).Trim();
+                    bool isView = !r.IsNull(i, 1);
+                    cat.AddTable(new TableMeta(name, isView ? "VIEW" : "TABLE"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadTDengineCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        try { cat.serverVersion = "TDengine " + await session.sqlConn.ExecuteScalarAsync("SELECT SERVER_VERSION()"); } catch (Exception e) { }
+        try {
+            DbResult dbs = await session.sqlConn.QueryAsync("SHOW DATABASES");
+            if (dbs != null) {
+                for (int i = 0; i < dbs.RowCount(); i = i + 1) { cat.databases.Add(dbs.GetString(i, 0)); }
+            }
+        } catch (Exception e) { }
+        try {
+            DbResult r = await session.sqlConn.QueryAsync("SHOW TABLES");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) { cat.AddTable(new TableMeta(r.GetString(i, 0), "TABLE")); }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadGenericInfoSchemaAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = session.profile.database;
+        try {
+            DbResult r = await session.sqlConn.QueryAsync("SELECT table_name, table_type FROM information_schema.tables ORDER BY table_name");
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    string tp = r.GetString(i, 1).ToUpper();
+                    cat.AddTable(new TableMeta(r.GetString(i, 0), tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadGenericColumnsAsync(DbSession session, TableMeta table) {
+        try {
+            DbResult cr = await session.sqlConn.QueryAsync(
+                "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
+                new DbParams().Add(table.name));
+            if (cr != null) {
+                for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    table.columns.Add(new ColumnMeta(
+                        cr.GetString(i, 0),
+                        cr.GetString(i, 1),
+                        cr.GetString(i, 2).ToUpper() == "YES",
+                        false,
+                        cr.IsNull(i, 3) ? "" : cr.GetString(i, 3),
+                        ""));
+                }
+            }
+        } catch (Exception e) { }
+    }
+
+    static async void LoadRedisCatalogAsync(DbSession session, SchemaCatalog cat) {
+        cat.currentDatabase = "db" + Convert.ToString(session.profile.redisDb);
+        cat.serverVersion = "Redis";
+        for (int i = 0; i < 16; i = i + 1) {
+            cat.databases.Add("db" + Convert.ToString(i));
+        }
+        try {
+            RedisReply scan = await session.redisClient.CommandAsync("SCAN", "0", "COUNT", "200");
+            if (scan != null && scan.kind == RedisReply.ARRAY && scan.Count() >= 2) {
+                RedisReply keys = scan.At(1);
+                int n = keys.Count();
+                for (int i = 0; i < n; i = i + 1) {
+                    cat.AddTable(new TableMeta(keys.At(i).AsString(), "REDIS_KEY"));
+                }
+            }
+        } catch (Exception e) { }
+    }
+}

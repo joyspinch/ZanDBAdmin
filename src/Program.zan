@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 程序入口：
+// - 默认启动原生 Zan.Gui 多引擎数据库工作台；
+// - 传入 `--smoke` 时执行无头自检（SQLite 示例库连通性 + SchemaIntrospector + 确定性自动补全 + CSV/JSON/SQL 导出 + 持久化往返）。
+public class Program {
+    static void Main(string[] args) {
+        if (args != null && args.Length > 0 && args[0] == "--smoke") {
+            int code = Program.RunSmokeCheck();
+            if (code != 0) {
+                Environment.Exit(code);
+            }
+            return;
+        }
+        MainWindow win = new MainWindow();
+        win.Run();
+    }
+
+    static int RunSmokeCheck() {
+        string tmpDir = "/tmp/zandbadmin_smoke_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        Directory.CreateDirectoryRecursive(tmpDir);
+
+        // 1. 内置 SQLite 示例库 + SchemaIntrospector
+        ConnectionProfile sample = SampleDatabase.CreateDefaultProfile(tmpDir);
+        DbSession sess = new DbSession(sample);
+        bool ok = await sess.ConnectAsync();
+        if (!ok) {
+            Console.WriteLine("FAIL: connect sample sqlite: " + sess.lastError);
+            return 1;
+        }
+        SchemaCatalog cat = await SchemaIntrospector.RefreshCatalogAsync(sess);
+        if (cat.tables.Count < 4 || cat.views.Count < 1) {
+            Console.WriteLine("FAIL: expected >=4 tables and >=1 view, got " + Convert.ToString(cat.tables.Count) + "/" + Convert.ToString(cat.views.Count));
+            sess.Close();
+            return 1;
+        }
+        TableMeta ordersTbl = cat.FindObject("orders");
+        if (ordersTbl == null || ordersTbl.columns.Count < 5 || ordersTbl.indexes.Count < 1) {
+            Console.WriteLine("FAIL: orders metadata incomplete");
+            sess.Close();
+            return 1;
+        }
+
+        // 2. 真实 SQL JOIN 查询 + 结果集导出（CSV / JSON / SQL INSERT）
+        QueryOutcome qo = await sess.RunCommandAsync(
+            "SELECT o.order_no, u.username, o.status, o.total_cents FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.id");
+        if (!qo.ok || qo.result == null || qo.result.RowCount() != 5) {
+            Console.WriteLine("FAIL: join query expected 5 rows, got " + (qo.ok ? Convert.ToString(qo.result.RowCount()) : qo.error));
+            sess.Close();
+            return 1;
+        }
+        string csv = DataExporter.ToCsv(qo.result);
+        string json = DataExporter.ToJson(qo.result);
+        string ins = DataExporter.ToSqlInserts(qo.result, "orders", DbProvider.MySQL);
+        if (csv.IndexOf("ORD-2026-0001", 0) < 0 || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
+            Console.WriteLine("FAIL: exporter verification failed");
+            sess.Close();
+            return 1;
+        }
+
+        // 3. 确定性自动补全验证（FROM -> 表名；别名点号 `o.` -> orders 列；PG/Redis 方言）
+        int rs = 0;
+        int re = 0;
+        List<CompletionItem> cFrom = CompletionEngine.Complete("SELECT * FROM ord", 17, EngineKind.SQLite, cat, out rs, out re);
+        if (cFrom.Count == 0 || cFrom[0].label != "orders") {
+            Console.WriteLine("FAIL: FROM completion expected 'orders', got " + (cFrom.Count > 0 ? cFrom[0].label : "none"));
+            sess.Close();
+            return 1;
+        }
+
+        string aliasSql = "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id";
+        List<CompletionItem> cAlias = CompletionEngine.Complete(aliasSql, 12, EngineKind.SQLite, cat, out rs, out re);
+        if (cAlias.Count == 0 || cAlias[0].label != "total_cents") {
+            Console.WriteLine("FAIL: alias dot completion expected 'total_cents', got " + (cAlias.Count > 0 ? cAlias[0].label : "none"));
+            sess.Close();
+            return 1;
+        }
+
+        List<CompletionItem> cPg = CompletionEngine.Complete("SELECT DATE_TR", 14, EngineKind.PostgreSQL, cat, out rs, out re);
+        if (cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()") {
+            Console.WriteLine("FAIL: PG dialect function completion failed");
+            sess.Close();
+            return 1;
+        }
+
+        List<CompletionItem> cRedis = CompletionEngine.Complete("HGET", 4, EngineKind.Redis, null, out rs, out re);
+        if (cRedis.Count == 0 || cRedis[0].label != "HGET") {
+            Console.WriteLine("FAIL: Redis command completion failed");
+            sess.Close();
+            return 1;
+        }
+
+        // 4. 只读保护验证
+        sample.readOnly = true;
+        QueryOutcome roBlock = await sess.RunCommandAsync("DELETE FROM orders WHERE id = 1");
+        if (roBlock.ok) {
+            Console.WriteLine("FAIL: read-only guard did not block DELETE");
+            sess.Close();
+            return 1;
+        }
+
+        // 5. ConnectionStore 持久化往返
+        ConnectionStore st = new ConnectionStore(tmpDir);
+        List<ConnectionProfile> savedList = new List<ConnectionProfile>();
+        savedList.Add(sample);
+        st.SaveConnections(savedList);
+        List<ConnectionProfile> loadedList = st.LoadConnections();
+        if (loadedList.Count != 1 || loadedList[0].id != sample.id || !loadedList[0].readOnly) {
+            Console.WriteLine("FAIL: connection store round-trip failed");
+            sess.Close();
+            return 1;
+        }
+
+        sess.Close();
+        Console.WriteLine("SMOKE PASS: SQLite(" + cat.serverVersion + "), tables="
+            + Convert.ToString(cat.tables.Count) + ", views=" + Convert.ToString(cat.views.Count)
+            + ", alias_dot=" + cAlias[0].label + ", pg_fn=" + cPg[0].label
+            + ", redis_cmd=" + cRedis[0].label + ", engines=" + Convert.ToString(EngineKind.AllIds().Count));
+        return 0;
+    }
+}

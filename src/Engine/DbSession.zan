@@ -1,0 +1,299 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// 活跃数据库会话：统一管理 SQL (IDbConnection) 与 Redis (RedisClient) 的连接、执行与释放。
+public partial class DbSession {
+    public ConnectionProfile profile;
+    public IDbConnection sqlConn = null;
+    public RedisClient redisClient = null;
+    public SchemaCatalog catalog = new SchemaCatalog();
+    public bool connected = false;
+    public string lastError = "";
+
+    public DbSession(ConnectionProfile profile) {
+        this.profile = profile;
+    }
+
+    public bool IsConnected() {
+        if (!this.connected) { return false; }
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            return this.redisClient != null;
+        }
+        return this.sqlConn != null && this.sqlConn.IsConnected();
+    }
+
+    public int ProviderId() {
+        if (this.sqlConn != null) { return this.sqlConn.GetProvider(); }
+        return EngineKind.ToDbProvider(this.profile.engine);
+    }
+
+    public void Close() {
+        this.connected = false;
+        if (this.sqlConn != null) {
+            try { this.sqlConn.Close(); } catch (Exception e) { }
+            this.sqlConn = null;
+        }
+        if (this.redisClient != null) {
+            try { this.redisClient.Close(); } catch (Exception e) { }
+            this.redisClient = null;
+        }
+    }
+
+    // 供后台工作线程（UiWorkQueue）调用的同步包装。
+    public bool ConnectSync() { return await this.ConnectAsync(); }
+    public QueryOutcome RunCommandSync(string text) { return await this.RunCommandAsync(text); }
+    public QueryOutcome BrowseTableSync(string tableName, string whereClause, int limit, int offset) {
+        return await this.BrowseTableAsync(tableName, whereClause, limit, offset);
+    }
+
+    // 统一执行入口：自动识别 Redis 命令 vs SQL 查询/DML/DDL，带只读保护与毫秒计时。
+    public async QueryOutcome RunCommandAsync(string text) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (text == null) { return QueryOutcome.Fail("", "请输入 SQL 或命令", 0L); }
+        string cmd = text.Trim();
+        if (cmd.Length == 0) { return QueryOutcome.Fail("", "请输入 SQL 或命令", 0L); }
+        if (!this.IsConnected()) {
+            return QueryOutcome.Fail(cmd, "当前未连接数据库", 0L);
+        }
+
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            return await this.RunRedisCommandAsync(cmd, t0);
+        }
+
+        if (this.profile.readOnly && !DbSession.IsReadOnlySql(cmd)) {
+            long dtRo = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Fail(cmd, "当前连接为只读模式，已拦截写操作", dtRo);
+        }
+
+        try {
+            if (DbSession.ExpectsResultSet(cmd)) {
+                DbResult res = await this.sqlConn.QueryAsync(cmd);
+                long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+                return QueryOutcome.Rows(cmd, res, dt);
+            }
+            int affected = await this.sqlConn.ExecuteAsync(cmd);
+            long dtExec = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Exec(cmd, affected, dtExec);
+        } catch (Exception ex) {
+            long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Fail(cmd, ex.Message, dtErr);
+        }
+    }
+
+    // 分页浏览单表数据（带方言安全的标识符转义与 LIMIT/TOP 截断）。
+    public async QueryOutcome BrowseTableAsync(string tableName, string whereClause, int limit, int offset) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
+            return QueryOutcome.Fail("", "当前会话不支持 SQL 表浏览", 0L);
+        }
+        if (limit <= 0) { limit = 200; }
+        if (offset < 0) { offset = 0; }
+        int p = this.ProviderId();
+        string qTable = Dialect.QuoteIdentifier(p, tableName);
+        string filter = whereClause != null ? whereClause.Trim() : "";
+        string wherePart = filter.Length > 0 ? " WHERE " + filter : "";
+
+        string sql = "";
+        if (p == DbProvider.SqlServer) {
+            sql = "SELECT TOP " + Convert.ToString(limit) + " * FROM " + qTable + wherePart;
+        } else if (p == DbProvider.Firebird) {
+            sql = "SELECT FIRST " + Convert.ToString(limit) + " SKIP " + Convert.ToString(offset)
+                + " * FROM " + qTable + wherePart;
+        } else {
+            sql = "SELECT * FROM " + qTable + wherePart
+                + " LIMIT " + Convert.ToString(limit)
+                + " OFFSET " + Convert.ToString(offset);
+        }
+
+        try {
+            DbResult res = await this.sqlConn.QueryAsync(sql);
+            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Rows(sql, res, dt);
+        } catch (Exception ex) {
+            long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Fail(sql, ex.Message, dtErr);
+        }
+    }
+
+    async QueryOutcome RunRedisCommandAsync(string cmd, long t0) {
+        List<string> args = DbSession.TokenizeRedisCommand(cmd);
+        if (args.Count == 0) {
+            return QueryOutcome.Fail(cmd, "空 Redis 命令", 0L);
+        }
+        if (this.profile.readOnly && !DbSession.IsReadOnlyRedisCmd(args[0])) {
+            return QueryOutcome.Fail(cmd, "当前 Redis 连接为只读模式，已拦截写命令: " + args[0],
+                DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+        try {
+            RedisReply reply = await this.redisClient.CommandAsync(args);
+            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+            if (reply != null && reply.IsError()) {
+                return QueryOutcome.Fail(cmd, reply.AsString(), dt);
+            }
+            string formatted = DbSession.FormatRedisReply(reply, 0);
+            DbResult asTable = DbSession.RedisReplyToTable(args[0], reply);
+            return QueryOutcome.Redis(cmd, formatted, asTable, dt);
+        } catch (Exception ex) {
+            long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Fail(cmd, ex.Message, dtErr);
+        }
+    }
+
+    public static bool ExpectsResultSet(string sql) {
+        string head = DbSession.FirstKeywordUpper(sql);
+        return head == "SELECT" || head == "WITH" || head == "SHOW"
+            || head == "DESCRIBE" || head == "DESC" || head == "EXPLAIN"
+            || head == "PRAGMA" || head == "VALUES" || head == "TABLE";
+    }
+
+    public static bool IsReadOnlySql(string sql) {
+        string head = DbSession.FirstKeywordUpper(sql);
+        return head == "SELECT" || head == "SHOW" || head == "DESCRIBE"
+            || head == "DESC" || head == "EXPLAIN" || head == "PRAGMA" || head == "VALUES";
+    }
+
+    public static bool IsReadOnlyRedisCmd(string cmd) {
+        string u = cmd.ToUpper();
+        return u == "PING" || u == "ECHO" || u == "INFO" || u == "DBSIZE"
+            || u == "GET" || u == "MGET" || u == "EXISTS" || u == "TYPE"
+            || u == "TTL" || u == "PTTL" || u == "STRLEN" || u == "SCAN"
+            || u == "KEYS" || u == "HGET" || u == "HGETALL" || u == "HKEYS"
+            || u == "HVALS" || u == "HLEN" || u == "LRANGE" || u == "LLEN"
+            || u == "SMEMBERS" || u == "SCARD" || u == "ZRANGE" || u == "ZCARD"
+            || u == "ZSCORE" || u == "CLIENT" || u == "CONFIG" || u == "MEMORY";
+    }
+
+    public static string FirstKeywordUpper(string sql) {
+        if (sql == null) { return ""; }
+        int n = sql.Length;
+        int i = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            if (c <= 32) { i = i + 1; continue; }
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) { i = i + 1; }
+                i = i + 2;
+                continue;
+            }
+            break;
+        }
+        int start = i;
+        while (i < n) {
+            int c = sql[i] & 255;
+            bool alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            if (!alpha) { break; }
+            i = i + 1;
+        }
+        if (i <= start) { return ""; }
+        return sql.Substring(start, i - start).ToUpper();
+    }
+
+    // 支持带双引号/单引号的 Redis CLI 参数切分。
+    public static List<string> TokenizeRedisCommand(string line) {
+        List<string> args = new List<string>();
+        if (line == null) { return args; }
+        int n = line.Length;
+        int i = 0;
+        while (i < n) {
+            while (i < n && (line[i] & 255) <= 32) { i = i + 1; }
+            if (i >= n) { break; }
+            int c = line[i] & 255;
+            if (c == 34 || c == 39) {
+                int quote = c;
+                i = i + 1;
+                StringBuilder sb = new StringBuilder();
+                while (i < n) {
+                    int ch = line[i] & 255;
+                    if (ch == 92 && i + 1 < n) {
+                        i = i + 1;
+                        sb.Append(line.Substring(i, 1));
+                        i = i + 1;
+                        continue;
+                    }
+                    if (ch == quote) { i = i + 1; break; }
+                    sb.Append(line.Substring(i, 1));
+                    i = i + 1;
+                }
+                args.Add(sb.ToString());
+            } else {
+                int start = i;
+                while (i < n && (line[i] & 255) > 32) { i = i + 1; }
+                args.Add(line.Substring(start, i - start));
+            }
+        }
+        return args;
+    }
+
+    public static string FormatRedisReply(RedisReply r, int depth) {
+        if (r == null || r.IsNil()) { return "(nil)"; }
+        if (r.kind == RedisReply.INT) { return "(integer) " + Convert.ToString(r.integer64); }
+        if (r.kind == RedisReply.STR) { return r.AsString(); }
+        if (r.kind == RedisReply.BULK) { return "\"" + r.AsString() + "\""; }
+        if (r.kind == RedisReply.ERROR) { return "(error) " + r.AsString(); }
+        if (r.kind == RedisReply.ARRAY) {
+            int n = r.Count();
+            if (n == 0) { return "(empty array)"; }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0) { sb.Append("\n"); }
+                for (int d = 0; d < depth; d = d + 1) { sb.Append("  "); }
+                sb.Append(Convert.ToString(i + 1));
+                sb.Append(") ");
+                sb.Append(DbSession.FormatRedisReply(r.At(i), depth + 1));
+            }
+            return sb.ToString();
+        }
+        return "";
+    }
+
+    static DbResult RedisReplyToTable(string cmdName, RedisReply r) {
+        DbResult res = new DbResult();
+        if (r == null) { return res; }
+        string u = cmdName.ToUpper();
+        if (r.kind == RedisReply.ARRAY && (u == "HGETALL" || u == "CONFIG")) {
+            res.SetColumnCount(2);
+            res.AddColumnName("Field");
+            res.AddColumnName("Value");
+            int n = r.Count();
+            for (int i = 0; i + 1 < n; i = i + 2) {
+                List<string> row = new List<string>();
+                row.Add(r.At(i).AsString());
+                row.Add(r.At(i + 1).AsString());
+                res.AddRow(row);
+            }
+            return res;
+        }
+        if (r.kind == RedisReply.ARRAY) {
+            res.SetColumnCount(2);
+            res.AddColumnName("#");
+            res.AddColumnName("Value");
+            int n = r.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                List<string> row = new List<string>();
+                row.Add(Convert.ToString(i + 1));
+                row.Add(DbSession.FormatRedisReply(r.At(i), 0));
+                res.AddRow(row);
+            }
+            return res;
+        }
+        res.SetColumnCount(2);
+        res.AddColumnName("Command");
+        res.AddColumnName("Reply");
+        List<string> single = new List<string>();
+        single.Add(cmdName.ToUpper());
+        single.Add(DbSession.FormatRedisReply(r, 0));
+        res.AddRow(single);
+        return res;
+    }
+}

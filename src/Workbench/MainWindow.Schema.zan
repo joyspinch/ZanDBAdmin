@@ -1,0 +1,393 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 左侧对象树、多引擎异步连接、表数据浏览与表结构/索引/DDL 分片。
+public partial class MainWindow {
+    Panel BuildDataBrowserPane() {
+        Panel pane = Panel.Column();
+        pane.AddClass("db-pane");
+        pane.Grow();
+
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-bar");
+
+        Flex left = Flex.Row().AlignCenter();
+        left.AddClass("db-bar");
+        this.dataTableTitle = new Label("请在左侧选择表或视图");
+        this.dataTableTitle.AddClass("db-side-title");
+        this.whereInput = new Input("WHERE 过滤条件（例如：status = 'paid'）");
+        this.whereInput.AddClass("db-filter-input");
+        this.whereInput.Clearable = true;
+        this.btnBrowseRun = new Button("筛选").Primary().Small();
+        this.btnBrowseRun.Click.Add(() => {
+            this.browsePage = 0;
+            this.LoadActiveTableRows();
+        });
+        left.Add(this.dataTableTitle);
+        left.Add(this.whereInput);
+        left.Add(this.btnBrowseRun);
+
+        Flex right = Flex.Row().AlignCenter();
+        right.AddClass("db-bar");
+        this.btnPrevPage = new Button("上一页").Ghost().Small();
+        this.btnPrevPage.Click.Add(() => {
+            if (this.browsePage > 0) {
+                this.browsePage = this.browsePage - 1;
+                this.LoadActiveTableRows();
+            }
+        });
+        this.pageInfoLabel = new Label("第 1 页");
+        this.pageInfoLabel.AddClass("db-muted");
+        this.btnNextPage = new Button("下一页").Ghost().Small();
+        this.btnNextPage.Click.Add(() => {
+            this.browsePage = this.browsePage + 1;
+            this.LoadActiveTableRows();
+        });
+        Button btnExpCsv = new Button("导出 CSV").Ghost().Small();
+        btnExpCsv.Click.Add(() => { this.ExportResult("csv", this.lastBrowseResult, this.activeTableName); });
+        right.Add(this.btnPrevPage);
+        right.Add(this.pageInfoLabel);
+        right.Add(this.btnNextPage);
+        right.Add(btnExpCsv);
+
+        bar.Add(left);
+        bar.Add(right);
+        pane.Add(bar);
+
+        this.dataGridHost = Panel.Column();
+        this.dataGridHost.AddClass("db-grid-host");
+        this.dataGridHost.Grow();
+        pane.Add(this.dataGridHost);
+
+        return pane;
+    }
+
+    Panel BuildStructurePane() {
+        Panel pane = Panel.Column();
+        pane.AddClass("db-pane");
+        pane.Grow();
+
+        this.structTitle = new Label("表结构、索引与 DDL（选择左侧表查看）");
+        this.structTitle.AddClass("db-side-title");
+        pane.Add(this.structTitle);
+
+        Label lCols = new Label("字段定义");
+        lCols.AddClass("db-muted");
+        pane.Add(lCols);
+        this.structColsHost = Panel.Column();
+        this.structColsHost.AddClass("db-grid-host");
+        this.structColsHost.Grow();
+        pane.Add(this.structColsHost);
+
+        Label lIdx = new Label("索引列表");
+        lIdx.AddClass("db-muted");
+        pane.Add(lIdx);
+        this.structIdxHost = Panel.Column();
+        this.structIdxHost.AddClass("db-grid-host");
+        pane.Add(this.structIdxHost);
+
+        Label lDdl = new Label("CREATE DDL");
+        lDdl.AddClass("db-muted");
+        pane.Add(lDdl);
+        this.ddlViewer = new TextArea("DDL 将在此展示...");
+        this.ddlViewer.AddClass("db-ddl-box");
+        pane.Add(this.ddlViewer);
+
+        return pane;
+    }
+
+    void OpenNewConnectionDialog() {
+        ConnectionDialog dlg = new ConnectionDialog(this.app, this.workQueue, (ConnectionProfile saved) => {
+            this.UpsertProfile(saved);
+            this.ConnectProfile(saved);
+        });
+        dlg.OpenNew();
+    }
+
+    void OpenEditActiveConnectionDialog() {
+        if (this.activeSession == null) {
+            this.OpenNewConnectionDialog();
+            return;
+        }
+        ConnectionDialog dlg = new ConnectionDialog(this.app, this.workQueue, (ConnectionProfile saved) => {
+            this.UpsertProfile(saved);
+            this.ConnectProfile(saved);
+        });
+        dlg.OpenEdit(this.activeSession.profile);
+    }
+
+    void UpsertProfile(ConnectionProfile p) {
+        bool updated = false;
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            if (this.profiles[i].id == p.id) {
+                this.profiles[i] = p;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            this.profiles.Add(p);
+        }
+        this.store.SaveConnections(this.profiles);
+        this.RebuildObjectTree();
+    }
+
+    void DisconnectActive() {
+        if (this.activeSession != null) {
+            this.activeSession.Close();
+            this.activeSession = null;
+        }
+        this.activeTableName = "";
+        this.connBadge.Text = "未连接";
+        this.serverInfoLabel.Text = "";
+        this.SetStatus("已断开数据库连接");
+        this.RebuildObjectTree();
+        this.app.RequestRedraw();
+    }
+
+    void ConnectProfile(ConnectionProfile profile) {
+        if (profile == null) { return; }
+        if (this.activeSession != null) {
+            this.activeSession.Close();
+            this.activeSession = null;
+        }
+        this.activeTableName = "";
+        this.connBadge.Text = "连接中...";
+        this.SetStatus("正在连接 " + profile.name + " (" + profile.EndpointSummary() + ") ...");
+        this.app.RequestRedraw();
+
+        DbSession next = new DbSession(profile);
+        bool ok = false;
+        this.workQueue.Submit(this.app, () => {
+            ok = next.ConnectSync();
+            if (ok) {
+                SchemaIntrospector.RefreshCatalogSync(next);
+            }
+        }, (Exception ex) => {
+            if (ex != null || !ok) {
+                string err = ex != null ? ex.Message : next.lastError;
+                next.Close();
+                this.connBadge.Text = "连接失败";
+                this.SetStatus("连接失败: " + err);
+                this.app.RequestRedraw();
+                return;
+            }
+            this.activeSession = next;
+            string badge = EngineKind.ShortBadge(profile.engine) + " · " + profile.name
+                + (profile.readOnly ? " [只读]" : "");
+            this.connBadge.Text = badge;
+            this.serverInfoLabel.Text = next.catalog.serverVersion;
+            this.SetStatus("已连接 " + profile.name + " · 表 "
+                + Convert.ToString(next.catalog.tables.Count) + " / 视图 "
+                + Convert.ToString(next.catalog.views.Count));
+            this.RebuildObjectTree();
+            this.UpdateEditorDefaultHint();
+            this.RefreshCompletions();
+            this.app.RequestRedraw();
+        });
+    }
+
+    void RefreshActiveSchema() {
+        if (this.activeSession == null || !this.activeSession.IsConnected()) {
+            this.SetStatus("请先连接一个数据库");
+            return;
+        }
+        DbSession sess = this.activeSession;
+        this.SetStatus("正在刷新元数据...");
+        this.workQueue.Submit(this.app, () => {
+            SchemaIntrospector.RefreshCatalogSync(sess);
+        }, (Exception ex) => {
+            if (ex != null) {
+                this.SetStatus("刷新失败: " + ex.Message);
+            } else {
+                this.SetStatus("元数据已刷新 · 对象 " + Convert.ToString(sess.catalog.tables.Count + sess.catalog.views.Count) + " 个");
+                this.RebuildObjectTree();
+                this.RefreshCompletions();
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void RebuildObjectTree() {
+        this.treeNodes.Clear();
+        string q = this.treeSearch != null ? this.treeSearch.GetText().Trim().ToLower() : "";
+
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            ConnectionProfile p = this.profiles[i];
+            bool isActive = this.activeSession != null && this.activeSession.profile.id == p.id && this.activeSession.IsConnected();
+            string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + p.name + (isActive ? " (已连接)" : "");
+            TreeNode connNode = TreeNode.Dir(label, 0, isActive);
+            connNode.payload = "conn:" + p.id;
+            this.treeNodes.Add(connNode);
+
+            if (isActive && this.activeSession.catalog != null) {
+                SchemaCatalog cat = this.activeSession.catalog;
+                bool isRedis = EngineKind.IsRedis(p.engine);
+
+                TreeNode tblDir = TreeNode.Dir(isRedis ? "Redis Keys (" + Convert.ToString(cat.tables.Count) + ")" : "表 (" + Convert.ToString(cat.tables.Count) + ")", 1, true);
+                tblDir.payload = "dir:tables";
+                this.treeNodes.Add(tblDir);
+
+                for (int t = 0; t < cat.tables.Count; t = t + 1) {
+                    string tname = cat.tables[t].name;
+                    if (q.Length > 0 && tname.ToLower().IndexOf(q, 0) < 0) { continue; }
+                    TreeNode tn = TreeNode.File(tname, 2);
+                    tn.payload = (isRedis ? "rkey:" : "table:") + tname;
+                    this.treeNodes.Add(tn);
+                }
+
+                if (!isRedis && cat.views.Count > 0) {
+                    TreeNode viewDir = TreeNode.Dir("视图 (" + Convert.ToString(cat.views.Count) + ")", 1, true);
+                    viewDir.payload = "dir:views";
+                    this.treeNodes.Add(viewDir);
+                    for (int v = 0; v < cat.views.Count; v = v + 1) {
+                        string vname = cat.views[v].name;
+                        if (q.Length > 0 && vname.ToLower().IndexOf(q, 0) < 0) { continue; }
+                        TreeNode vn = TreeNode.File(vname, 2);
+                        vn.payload = "view:" + vname;
+                        this.treeNodes.Add(vn);
+                    }
+                }
+            }
+        }
+
+        this.objectTree.ItemsSource = this.treeNodes;
+        this.app.RequestRedraw();
+    }
+
+    void OnTreeSelected() {
+        int idx = this.objectTree.SelectedIndex();
+        if (idx < 0 || idx >= this.treeNodes.Count) { return; }
+        string payload = this.treeNodes[idx].payload;
+        if (payload == null || payload.Length == 0) { return; }
+
+        if (payload.StartsWith("conn:")) {
+            string id = payload.Substring(5, payload.Length - 5);
+            for (int i = 0; i < this.profiles.Count; i = i + 1) {
+                if (this.profiles[i].id == id) {
+                    if (this.activeSession == null || this.activeSession.profile.id != id || !this.activeSession.IsConnected()) {
+                        this.ConnectProfile(this.profiles[i]);
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+
+        if (payload.StartsWith("table:") || payload.StartsWith("view:")) {
+            int sep = payload.IndexOf(":", 0);
+            string name = payload.Substring(sep + 1, payload.Length - sep - 1);
+            this.SelectTableObject(name);
+            return;
+        }
+
+        if (payload.StartsWith("rkey:")) {
+            string key = payload.Substring(5, payload.Length - 5);
+            this.sqlEditor.SetText("GET " + key);
+            this.ShowWorkspaceTab(2);
+            this.ExecuteEditorQuery();
+        }
+    }
+
+    void SelectTableObject(string tableName) {
+        this.activeTableName = tableName;
+        this.browsePage = 0;
+        this.dataTableTitle.Text = tableName;
+        this.structTitle.Text = "对象结构 · " + tableName;
+        this.ShowWorkspaceTab(0);
+        this.LoadActiveTableRows();
+        this.LoadActiveTableStructure();
+    }
+
+    void LoadActiveTableRows() {
+        if (this.activeSession == null || !this.activeSession.IsConnected() || this.activeTableName.Length == 0) {
+            return;
+        }
+        DbSession sess = this.activeSession;
+        string tbl = this.activeTableName;
+        string whereText = this.whereInput.GetText().Trim();
+        int page = this.browsePage;
+        int limit = this.browsePageSize;
+        int offset = page * limit;
+
+        this.SetStatus("正在加载 " + tbl + " 第 " + Convert.ToString(page + 1) + " 页...");
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            outcome = sess.BrowseTableSync(tbl, whereText, limit, offset);
+        }, (Exception ex) => {
+            if (ex != null) {
+                this.SetStatus("加载失败: " + ex.Message);
+            } else if (outcome != null && outcome.ok) {
+                this.lastBrowseResult = outcome.result;
+                this.MountGrid(this.dataGridHost, outcome.result);
+                this.pageInfoLabel.Text = "第 " + Convert.ToString(page + 1) + " 页 (" + Convert.ToString(outcome.result.RowCount()) + " 行)";
+                this.SetStatus(tbl + " · " + outcome.SummaryText());
+            } else if (outcome != null) {
+                this.SetStatus(outcome.SummaryText());
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void LoadActiveTableStructure() {
+        if (this.activeSession == null || this.activeTableName.Length == 0) { return; }
+        DbSession sess = this.activeSession;
+        TableMeta meta = sess.catalog.FindObject(this.activeTableName);
+        if (meta == null) { return; }
+
+        this.workQueue.Submit(this.app, () => {
+            if (!meta.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, meta);
+            }
+        }, (Exception ex) => {
+            if (ex != null) { return; }
+            DbResult colRes = new DbResult();
+            colRes.SetColumnCount(6);
+            colRes.AddColumnName("列名");
+            colRes.AddColumnName("类型");
+            colRes.AddColumnName("主键");
+            colRes.AddColumnName("可空");
+            colRes.AddColumnName("默认值");
+            colRes.AddColumnName("备注");
+            for (int i = 0; i < meta.columns.Count; i = i + 1) {
+                ColumnMeta c = meta.columns[i];
+                List<string> r = new List<string>();
+                r.Add(c.name);
+                r.Add(c.dataType);
+                r.Add(c.primaryKey ? "PK" : "");
+                r.Add(c.nullable ? "YES" : "NO");
+                r.Add(c.defaultValue);
+                r.Add(c.comment);
+                colRes.AddRow(r);
+            }
+            this.MountGrid(this.structColsHost, colRes);
+
+            DbResult idxRes = new DbResult();
+            idxRes.SetColumnCount(4);
+            idxRes.AddColumnName("索引名");
+            idxRes.AddColumnName("唯一");
+            idxRes.AddColumnName("列");
+            idxRes.AddColumnName("定义");
+            for (int i = 0; i < meta.indexes.Count; i = i + 1) {
+                IndexMeta ix = meta.indexes[i];
+                List<string> r = new List<string>();
+                r.Add(ix.name);
+                r.Add(ix.unique ? "UNIQUE" : "INDEX");
+                r.Add(ix.columns);
+                r.Add(ix.definition);
+                idxRes.AddRow(r);
+            }
+            this.MountGrid(this.structIdxHost, idxRes);
+
+            string ddl = meta.ddl.Length > 0 ? meta.ddl : "-- 当前驱动未返回原始 CREATE DDL";
+            this.ddlViewer.SetText(ddl);
+            this.RefreshCompletions();
+            this.app.RequestRedraw();
+        });
+    }
+}

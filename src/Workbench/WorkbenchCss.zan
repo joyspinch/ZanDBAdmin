@@ -1,0 +1,38 @@
+using System;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 工作台应用级 CSS（100% 使用 var(--*) 皮肤令牌，无缝兼容全部内置明暗皮肤）。
+public class WorkbenchCss {
+    public static string Build() {
+        return
+            ".db-shell { background: var(--bg-canvas); }\n"
+            + ".db-toolbar { padding: 8px 12px; gap: 8px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }\n"
+            + ".db-brand { font-size: var(--font-size-large); font-weight: 600; color: var(--fg-primary); }\n"
+            + ".db-badge { font-size: var(--font-size-small); color: var(--primary-soft-fg); background: var(--primary-soft-bg); padding: 2px 8px; border-radius: var(--radius-full); }\n"
+            + ".db-muted { font-size: var(--font-size-small); color: var(--fg-secondary); }\n"
+            + ".db-sidebar { padding: 10px; gap: 8px; background: var(--bg-surface); border-right: 1px solid var(--border-subtle); }\n"
+            + ".db-side-header { gap: 6px; }\n"
+            + ".db-side-title { font-size: var(--font-size-medium); font-weight: 600; color: var(--fg-primary); }\n"
+            + ".db-tree { min-height: 200px; }\n"
+            + ".db-main { padding: 10px 12px; gap: 8px; background: var(--bg-canvas); }\n"
+            + ".db-pane { gap: 8px; padding-top: 6px; }\n"
+            + ".db-bar { gap: 8px; align-items: center; }\n"
+            + ".db-filter-input { min-width: 240px; }\n"
+            + ".db-editor { min-height: 150px; max-height: 260px; font-family: monospace; font-size: var(--font-size-medium); }\n"
+            + ".db-ddl-box { min-height: 130px; font-family: monospace; font-size: var(--font-size-small); }\n"
+            + ".db-ac-panel { padding: 6px 8px; gap: 6px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
+            + ".db-ac-list { gap: 4px; }\n"
+            + ".db-ac-btn { font-size: var(--font-size-small); }\n"
+            + ".db-grid-host { min-height: 220px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); }\n"
+            + ".db-grid { min-height: 210px; }\n"
+            + ".db-status-ok { color: var(--fg-primary); font-size: var(--font-size-small); }\n"
+            + ".db-status-err { color: var(--danger-ink); font-size: var(--font-size-small); }\n"
+            + ".db-modal-body { gap: 10px; min-width: 480px; padding: 4px 0; }\n"
+            + ".db-form-row { gap: 8px; align-items: center; }\n"
+            + ".db-form-label { min-width: 96px; font-size: var(--font-size-small); color: var(--fg-secondary); }\n"
+            + ".db-form-field { min-width: 320px; }\n"
+            + ".db-history-scroll { min-height: 240px; gap: 6px; }\n"
+            + ".db-history-item { padding: 6px 8px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-medium); gap: 6px; }\n";
+    }
+}

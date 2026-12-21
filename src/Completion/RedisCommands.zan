@@ -1,0 +1,72 @@
+using System;
+using System.Collections.Generic;
+
+namespace ZanDBAdmin;
+
+// Redis 完整常用命令词库（带准确语法签名，供 Redis 控制台确定性自动补全）。
+public class RedisCommands {
+    public static List<CompletionItem> All() {
+        List<CompletionItem> cmds = new List<CompletionItem>();
+        // Key / Generic
+        cmds.Add(new CompletionItem("SCAN", "SCAN 0 MATCH * COUNT 100", CompletionItem.KindRedisCmd, "SCAN cursor [MATCH pat] [COUNT n]", 0));
+        cmds.Add(new CompletionItem("KEYS", "KEYS *", CompletionItem.KindRedisCmd, "KEYS pattern（生产慎用）", 0));
+        cmds.Add(new CompletionItem("TYPE", "TYPE ", CompletionItem.KindRedisCmd, "TYPE key", 0));
+        cmds.Add(new CompletionItem("TTL", "TTL ", CompletionItem.KindRedisCmd, "TTL key (秒)", 0));
+        cmds.Add(new CompletionItem("PTTL", "PTTL ", CompletionItem.KindRedisCmd, "PTTL key (毫秒)", 0));
+        cmds.Add(new CompletionItem("EXPIRE", "EXPIRE  60", CompletionItem.KindRedisCmd, "EXPIRE key seconds", 0));
+        cmds.Add(new CompletionItem("PERSIST", "PERSIST ", CompletionItem.KindRedisCmd, "PERSIST key (移除过期时间)", 0));
+        cmds.Add(new CompletionItem("EXISTS", "EXISTS ", CompletionItem.KindRedisCmd, "EXISTS key [key ...]", 0));
+        cmds.Add(new CompletionItem("DEL", "DEL ", CompletionItem.KindRedisCmd, "DEL key [key ...]", 0));
+        cmds.Add(new CompletionItem("UNLINK", "UNLINK ", CompletionItem.KindRedisCmd, "UNLINK key (异步删除)", 0));
+        cmds.Add(new CompletionItem("RENAME", "RENAME ", CompletionItem.KindRedisCmd, "RENAME key newkey", 0));
+
+        // String
+        cmds.Add(new CompletionItem("GET", "GET ", CompletionItem.KindRedisCmd, "GET key", 0));
+        cmds.Add(new CompletionItem("SET", "SET ", CompletionItem.KindRedisCmd, "SET key value [EX sec] [NX|XX]", 0));
+        cmds.Add(new CompletionItem("SETEX", "SETEX  60 ", CompletionItem.KindRedisCmd, "SETEX key seconds value", 0));
+        cmds.Add(new CompletionItem("SETNX", "SETNX ", CompletionItem.KindRedisCmd, "SETNX key value", 0));
+        cmds.Add(new CompletionItem("MGET", "MGET ", CompletionItem.KindRedisCmd, "MGET key [key ...]", 0));
+        cmds.Add(new CompletionItem("MSET", "MSET ", CompletionItem.KindRedisCmd, "MSET key val [key val ...]", 0));
+        cmds.Add(new CompletionItem("INCR", "INCR ", CompletionItem.KindRedisCmd, "INCR key", 0));
+        cmds.Add(new CompletionItem("DECR", "DECR ", CompletionItem.KindRedisCmd, "DECR key", 0));
+        cmds.Add(new CompletionItem("INCRBY", "INCRBY  1", CompletionItem.KindRedisCmd, "INCRBY key increment", 0));
+        cmds.Add(new CompletionItem("STRLEN", "STRLEN ", CompletionItem.KindRedisCmd, "STRLEN key", 0));
+
+        // Hash
+        cmds.Add(new CompletionItem("HGET", "HGET ", CompletionItem.KindRedisCmd, "HGET key field", 0));
+        cmds.Add(new CompletionItem("HSET", "HSET ", CompletionItem.KindRedisCmd, "HSET key field value [...]", 0));
+        cmds.Add(new CompletionItem("HGETALL", "HGETALL ", CompletionItem.KindRedisCmd, "HGETALL key", 0));
+        cmds.Add(new CompletionItem("HKEYS", "HKEYS ", CompletionItem.KindRedisCmd, "HKEYS key", 0));
+        cmds.Add(new CompletionItem("HLEN", "HLEN ", CompletionItem.KindRedisCmd, "HLEN key", 0));
+        cmds.Add(new CompletionItem("HDEL", "HDEL ", CompletionItem.KindRedisCmd, "HDEL key field [...]", 0));
+
+        // List
+        cmds.Add(new CompletionItem("LRANGE", "LRANGE  0 50", CompletionItem.KindRedisCmd, "LRANGE key start stop", 0));
+        cmds.Add(new CompletionItem("LLEN", "LLEN ", CompletionItem.KindRedisCmd, "LLEN key", 0));
+        cmds.Add(new CompletionItem("LPUSH", "LPUSH ", CompletionItem.KindRedisCmd, "LPUSH key element [...]", 0));
+        cmds.Add(new CompletionItem("RPUSH", "RPUSH ", CompletionItem.KindRedisCmd, "RPUSH key element [...]", 0));
+        cmds.Add(new CompletionItem("LPOP", "LPOP ", CompletionItem.KindRedisCmd, "LPOP key [count]", 0));
+        cmds.Add(new CompletionItem("RPOP", "RPOP ", CompletionItem.KindRedisCmd, "RPOP key [count]", 0));
+
+        // Set & Sorted Set
+        cmds.Add(new CompletionItem("SMEMBERS", "SMEMBERS ", CompletionItem.KindRedisCmd, "SMEMBERS key", 0));
+        cmds.Add(new CompletionItem("SCARD", "SCARD ", CompletionItem.KindRedisCmd, "SCARD key", 0));
+        cmds.Add(new CompletionItem("SADD", "SADD ", CompletionItem.KindRedisCmd, "SADD key member [...]", 0));
+        cmds.Add(new CompletionItem("SREM", "SREM ", CompletionItem.KindRedisCmd, "SREM key member [...]", 0));
+        cmds.Add(new CompletionItem("ZRANGE", "ZRANGE  0 50 WITHSCORES", CompletionItem.KindRedisCmd, "ZRANGE key min max [WITHSCORES]", 0));
+        cmds.Add(new CompletionItem("ZCARD", "ZCARD ", CompletionItem.KindRedisCmd, "ZCARD key", 0));
+        cmds.Add(new CompletionItem("ZSCORE", "ZSCORE ", CompletionItem.KindRedisCmd, "ZSCORE key member", 0));
+        cmds.Add(new CompletionItem("ZADD", "ZADD ", CompletionItem.KindRedisCmd, "ZADD key score member [...]", 0));
+
+        // Server / Admin
+        cmds.Add(new CompletionItem("PING", "PING", CompletionItem.KindRedisCmd, "心跳检测", 0));
+        cmds.Add(new CompletionItem("INFO", "INFO", CompletionItem.KindRedisCmd, "INFO [section]", 0));
+        cmds.Add(new CompletionItem("DBSIZE", "DBSIZE", CompletionItem.KindRedisCmd, "当前库键总数", 0));
+        cmds.Add(new CompletionItem("SELECT", "SELECT 0", CompletionItem.KindRedisCmd, "SELECT index", 0));
+        cmds.Add(new CompletionItem("CLIENT LIST", "CLIENT LIST", CompletionItem.KindRedisCmd, "查看活跃客户端", 0));
+        cmds.Add(new CompletionItem("CONFIG GET", "CONFIG GET *", CompletionItem.KindRedisCmd, "CONFIG GET pattern", 0));
+        cmds.Add(new CompletionItem("MEMORY USAGE", "MEMORY USAGE ", CompletionItem.KindRedisCmd, "MEMORY USAGE key", 0));
+        cmds.Add(new CompletionItem("SLOWLOG GET", "SLOWLOG GET 20", CompletionItem.KindRedisCmd, "查看慢查询日志", 0));
+        return cmds;
+    }
+}

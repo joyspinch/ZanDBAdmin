@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 持久化连接配置与 SQL/Redis 执行历史（使用标准 JsonValue 序列化，存放在 ~/.zandbadmin/）。
+public class ConnectionStore {
+    public string baseDir;
+    public string connectionsPath;
+    public string historyPath;
+
+    public ConnectionStore() {
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home.Length == 0) { home = "/tmp"; }
+        this.baseDir = home + "/.zandbadmin";
+        this.connectionsPath = this.baseDir + "/connections.json";
+        this.historyPath = this.baseDir + "/history.json";
+    }
+
+    public ConnectionStore(string customDir) {
+        this.baseDir = customDir != null && customDir.Length > 0 ? customDir : "/tmp/zandbadmin";
+        this.connectionsPath = this.baseDir + "/connections.json";
+        this.historyPath = this.baseDir + "/history.json";
+    }
+
+    void EnsureDir() {
+        if (!Directory.Exists(this.baseDir)) {
+            Directory.CreateDirectoryRecursive(this.baseDir);
+        }
+    }
+
+    public List<ConnectionProfile> LoadConnections() {
+        List<ConnectionProfile> list = new List<ConnectionProfile>();
+        if (!File.Exists(this.connectionsPath)) { return list; }
+        string raw = File.ReadAllText(this.connectionsPath);
+        if (raw == null || raw.Length == 0) { return list; }
+        JsonValue root = JsonValue.Parse(raw);
+        if (root == null) { return list; }
+        JsonValue arr = root.Get("connections");
+        if (arr == null) { return list; }
+        int n = arr.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null) { continue; }
+            ConnectionProfile p = ConnectionStore.FromJson(item);
+            if (p != null) { list.Add(p); }
+        }
+        return list;
+    }
+
+    public void SaveConnections(List<ConnectionProfile> profiles) {
+        this.EnsureDir();
+        JsonValue root = JsonValue.NewObject();
+        JsonValue arr = JsonValue.NewArray();
+        if (profiles != null) {
+            for (int i = 0; i < profiles.Count; i = i + 1) {
+                arr.Append(ConnectionStore.ToJson(profiles[i]));
+            }
+        }
+        root.Put("connections", arr);
+        File.WriteAllText(this.connectionsPath, root.ToJson());
+    }
+
+    public List<string> LoadHistory() {
+        List<string> list = new List<string>();
+        if (!File.Exists(this.historyPath)) { return list; }
+        string raw = File.ReadAllText(this.historyPath);
+        if (raw == null || raw.Length == 0) { return list; }
+        JsonValue root = JsonValue.Parse(raw);
+        if (root == null) { return list; }
+        JsonValue arr = root.Get("items");
+        if (arr == null) { return list; }
+        int n = arr.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item != null) {
+                string s = item.Str();
+                if (s != null && s.Length > 0) { list.Add(s); }
+            }
+        }
+        return list;
+    }
+
+    public void AppendHistory(List<string> history, string sql) {
+        if (sql == null) { return; }
+        string trimmed = sql.Trim();
+        if (trimmed.Length == 0) { return; }
+        if (history.Count == 0 || history[0] != trimmed) {
+            history.Insert(0, trimmed);
+        }
+        while (history.Count > 100) {
+            history.RemoveAt(history.Count - 1);
+        }
+        this.EnsureDir();
+        JsonValue root = JsonValue.NewObject();
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < history.Count; i = i + 1) {
+            arr.Append(JsonValue.NewStr(history[i]));
+        }
+        root.Put("items", arr);
+        File.WriteAllText(this.historyPath, root.ToJson());
+    }
+
+    static JsonValue ToJson(ConnectionProfile p) {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("id", p.id);
+        o.PutStr("name", p.name);
+        o.PutStr("groupName", p.groupName);
+        o.PutStr("engine", EngineKind.KeyOf(p.engine));
+        o.PutStr("host", p.host);
+        o.PutInt("port", p.port);
+        o.PutStr("database", p.database);
+        o.PutStr("user", p.user);
+        o.PutStr("password", p.password);
+        o.PutStr("filePath", p.filePath);
+        o.PutStr("odbcConnStr", p.odbcConnStr);
+        o.PutInt("redisDb", p.redisDb);
+        o.PutBool("useTls", p.useTls);
+        o.PutBool("readOnly", p.readOnly);
+        o.PutStr("colorTag", p.colorTag);
+        return o;
+    }
+
+    static ConnectionProfile FromJson(JsonValue o) {
+        ConnectionProfile p = new ConnectionProfile();
+        JsonValue vId = o.Get("id");
+        if (vId != null) { p.id = vId.Str(); }
+        JsonValue vName = o.Get("name");
+        if (vName != null) { p.name = vName.Str(); }
+        JsonValue vGroup = o.Get("groupName");
+        if (vGroup != null) { p.groupName = vGroup.Str(); }
+        JsonValue vEngine = o.Get("engine");
+        if (vEngine != null) { p.engine = EngineKind.FromKey(vEngine.Str()); }
+        JsonValue vHost = o.Get("host");
+        if (vHost != null) { p.host = vHost.Str(); }
+        JsonValue vPort = o.Get("port");
+        if (vPort != null) { p.port = vPort.Int(); }
+        JsonValue vDb = o.Get("database");
+        if (vDb != null) { p.database = vDb.Str(); }
+        JsonValue vUser = o.Get("user");
+        if (vUser != null) { p.user = vUser.Str(); }
+        JsonValue vPwd = o.Get("password");
+        if (vPwd != null) { p.password = vPwd.Str(); }
+        JsonValue vFile = o.Get("filePath");
+        if (vFile != null) { p.filePath = vFile.Str(); }
+        JsonValue vOdbc = o.Get("odbcConnStr");
+        if (vOdbc != null) { p.odbcConnStr = vOdbc.Str(); }
+        JsonValue vRedisDb = o.Get("redisDb");
+        if (vRedisDb != null) { p.redisDb = vRedisDb.Int(); }
+        JsonValue vTls = o.Get("useTls");
+        if (vTls != null) { p.useTls = vTls.Bool(); }
+        JsonValue vRo = o.Get("readOnly");
+        if (vRo != null) { p.readOnly = vRo.Bool(); }
+        JsonValue vColor = o.Get("colorTag");
+        if (vColor != null) { p.colorTag = vColor.Str(); }
+        if (p.id.Length == 0) {
+            p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        }
+        return p;
+    }
+}

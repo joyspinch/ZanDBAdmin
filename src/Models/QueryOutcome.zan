@@ -1,0 +1,77 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// 统一的查询/命令执行结果（兼容 SQL 结果集、DML 受影响行数与 Redis 命令输出）。
+public class QueryOutcome {
+    public bool ok = false;
+    public string sql = "";
+    public string error = "";
+    public long elapsedMs = 0L;
+    public int affectedRows = 0;
+    public bool hasResultSet = false;
+    public DbResult result = null;
+    public bool isRedis = false;
+    public string redisOutput = "";
+
+    public QueryOutcome() { }
+
+    public static QueryOutcome Fail(string sql, string error, long elapsedMs) {
+        QueryOutcome o = new QueryOutcome();
+        o.ok = false;
+        o.sql = sql != null ? sql : "";
+        o.error = error != null ? error : "unknown error";
+        o.elapsedMs = elapsedMs;
+        return o;
+    }
+
+    public static QueryOutcome Rows(string sql, DbResult res, long elapsedMs) {
+        QueryOutcome o = new QueryOutcome();
+        o.ok = true;
+        o.sql = sql != null ? sql : "";
+        o.result = res != null ? res : DbResult.Empty();
+        o.hasResultSet = true;
+        o.elapsedMs = elapsedMs;
+        return o;
+    }
+
+    public static QueryOutcome Exec(string sql, int affected, long elapsedMs) {
+        QueryOutcome o = new QueryOutcome();
+        o.ok = true;
+        o.sql = sql != null ? sql : "";
+        o.affectedRows = affected;
+        o.hasResultSet = false;
+        o.elapsedMs = elapsedMs;
+        return o;
+    }
+
+    public static QueryOutcome Redis(string cmd, string output, DbResult asTable, long elapsedMs) {
+        QueryOutcome o = new QueryOutcome();
+        o.ok = true;
+        o.isRedis = true;
+        o.sql = cmd != null ? cmd : "";
+        o.redisOutput = output != null ? output : "";
+        o.result = asTable;
+        o.hasResultSet = asTable != null;
+        o.elapsedMs = elapsedMs;
+        return o;
+    }
+
+    public string SummaryText() {
+        if (!this.ok) {
+            return "执行失败 (" + Convert.ToString(this.elapsedMs) + " ms): " + this.error;
+        }
+        if (this.isRedis) {
+            return "Redis 命令成功 (" + Convert.ToString(this.elapsedMs) + " ms)";
+        }
+        if (this.hasResultSet && this.result != null) {
+            return "返回 " + Convert.ToString(this.result.RowCount()) + " 行 × "
+                + Convert.ToString(this.result.ColumnCount()) + " 列 ("
+                + Convert.ToString(this.elapsedMs) + " ms)";
+        }
+        return "影响 " + Convert.ToString(this.affectedRows) + " 行 ("
+            + Convert.ToString(this.elapsedMs) + " ms)";
+    }
+}

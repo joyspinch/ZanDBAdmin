@@ -1,0 +1,42 @@
+using System;
+
+namespace ZanDBAdmin;
+
+// 确定性自动补全候选项（零 AI，完全基于语法上下文 + 实时 Schema + 方言词表）。
+public class CompletionItem {
+    public static int KindKeyword = 1;
+    public static int KindFunction = 2;
+    public static int KindTable = 3;
+    public static int KindView = 4;
+    public static int KindColumn = 5;
+    public static int KindDatabase = 6;
+    public static int KindRedisCmd = 7;
+    public static int KindSnippet = 8;
+
+    public string label = "";
+    public string insertText = "";
+    public int kind = 1;
+    public string detail = "";
+    public int score = 0;
+
+    public CompletionItem() { }
+
+    public CompletionItem(string label, string insertText, int kind, string detail, int score) {
+        this.label = label != null ? label : "";
+        this.insertText = insertText != null ? insertText : this.label;
+        this.kind = kind;
+        this.detail = detail != null ? detail : "";
+        this.score = score;
+    }
+
+    public string KindBadge() {
+        if (this.kind == CompletionItem.KindTable) { return "TBL"; }
+        if (this.kind == CompletionItem.KindView) { return "VIEW"; }
+        if (this.kind == CompletionItem.KindColumn) { return "COL"; }
+        if (this.kind == CompletionItem.KindDatabase) { return "DB"; }
+        if (this.kind == CompletionItem.KindFunction) { return "FN"; }
+        if (this.kind == CompletionItem.KindRedisCmd) { return "CMD"; }
+        if (this.kind == CompletionItem.KindSnippet) { return "SNIP"; }
+        return "KW";
+    }
+}

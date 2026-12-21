@@ -1,0 +1,272 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Tasks;
+using Zan.Gui.Theme;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 主工作台窗口（对标 Navicat + Sequel Ace）：
+// - 顶部工具栏：新建连接 / 刷新结构 / 切换皮肤 / 只读徽章 / 当前连接状态
+// - 左侧对象树：连接列表 -> 表 / 视图 / Redis Key（支持实时搜索过滤）
+// - 右侧多页签：数据浏览（DataTable 虚拟滚动 + WHERE 过滤 + 分页 + 导出）/ 表结构与索引与 DDL / SQL & Redis 查询编辑器（确定性自动补全）/ 执行历史
+// - 底部状态栏：连接引擎、服务器版本、最近查询耗时与行数
+public partial class MainWindow {
+    Form form;
+    App app;
+    UiWorkQueue workQueue = new UiWorkQueue();
+    ConnectionStore store = new ConnectionStore();
+
+    List<ConnectionProfile> profiles = new List<ConnectionProfile>();
+    List<string> queryHistory = new List<string>();
+    DbSession activeSession = null;
+    string activeTableName = "";
+
+    // 顶部栏与状态栏
+    Label connBadge;
+    Label serverInfoLabel;
+    Button btnNewConn;
+    Button btnEditConn;
+    Button btnRefresh;
+    Button btnDisconnect;
+    StatusBar statusBar;
+
+    // 左侧对象浏览器
+    Input treeSearch;
+    TreeView objectTree;
+    List<TreeNode> treeNodes = new List<TreeNode>();
+
+    // 右侧主工作区 Tabs
+    Tabs workspaceTabs;
+    Panel paneData;
+    Panel paneStructure;
+    Panel paneQuery;
+    Panel paneHistory;
+
+    // 数据浏览页
+    Label dataTableTitle;
+    Input whereInput;
+    Button btnBrowseRun;
+    Button btnPrevPage;
+    Button btnNextPage;
+    Label pageInfoLabel;
+    Panel dataGridHost;
+    DataTableControl dataGrid;
+    DbResult lastBrowseResult = null;
+    int browsePage = 0;
+    int browsePageSize = 200;
+
+    // 表结构 / 索引 / DDL 页
+    Label structTitle;
+    Panel structColsHost;
+    Panel structIdxHost;
+    TextArea ddlViewer;
+
+    // SQL / Redis 查询与确定性自动补全页
+    TextArea sqlEditor;
+    Button btnRunQuery;
+    Button btnApplyCompletion;
+    Button btnFormatSql;
+    Button btnExportCsv;
+    Button btnExportJson;
+    Button btnExportSql;
+    Label queryStatusLabel;
+    Label acHeaderLabel;
+    Panel acListHost;
+    Panel queryGridHost;
+    DbResult lastQueryResult = null;
+    List<CompletionItem> currentCompletions = new List<CompletionItem>();
+    int acReplaceStart = 0;
+    int acReplaceEnd = 0;
+
+    // 执行历史页
+    ScrollColumn historyScroll;
+
+    public MainWindow() { }
+
+    public void Run() {
+        this.profiles = this.store.LoadConnections();
+        this.queryHistory = this.store.LoadHistory();
+        if (this.profiles.Count == 0) {
+            this.profiles.Add(SampleDatabase.CreateDefaultProfile(this.store.baseDir));
+            this.store.SaveConnections(this.profiles);
+        }
+
+        this.form = Form.Create("ZanDBAdmin · 多引擎数据库工作台", 1360, 860);
+        this.app = this.form.GetApp();
+        ThemeSettings.Enable(this.app);
+        this.app.Backdrop.SetStaticSkinFx();
+        this.app.SetMaxFps(60.0);
+
+        Panel shell = Panel.Column();
+        shell.AddClass("db-shell");
+        shell.Grow();
+
+        shell.Add(this.BuildToolbar());
+
+        SplitPanel split = new SplitPanel(0, 290);
+        split.Grow();
+        split.First().Add(this.BuildSidebar());
+        split.Second().Add(this.BuildWorkspace());
+        shell.Add(split);
+
+        this.statusBar = new StatusBar();
+        this.statusBar.AddLeft("就绪 · 支持 SQLite / MySQL / PostgreSQL / SQL Server / Redis / Firebird / TDengine / ODBC");
+        this.statusBar.AddRight("确定性自动补全（零 AI）");
+        this.statusBar.AddRight("");
+        shell.Add(this.statusBar);
+
+        this.form.Add(shell);
+        this.app.ApplySkinName(Skin.DefaultName());
+        this.app.UseAppCss(WorkbenchCss.Build());
+
+        this.RebuildObjectTree();
+        this.RebuildHistoryView();
+        this.ShowWorkspaceTab(2); // 默认先停在查询与补全页，自动连接首个示例库
+        this.ConnectProfile(this.profiles[0]);
+
+        this.form.Run();
+        if (this.activeSession != null) {
+            this.activeSession.Close();
+        }
+    }
+
+    Control BuildToolbar() {
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-toolbar");
+
+        Flex left = Flex.Row().AlignCenter();
+        left.AddClass("db-bar");
+        Label brand = new Label("ZanDBAdmin");
+        brand.AddClass("db-brand");
+        this.connBadge = new Label("未连接");
+        this.connBadge.AddClass("db-badge");
+        this.serverInfoLabel = new Label("");
+        this.serverInfoLabel.AddClass("db-muted");
+        left.Add(brand);
+        left.Add(this.connBadge);
+        left.Add(this.serverInfoLabel);
+
+        Flex right = Flex.Row().AlignCenter();
+        right.AddClass("db-bar");
+
+        this.btnNewConn = new Button("新建连接").Primary().Small();
+        this.btnNewConn.Icon = "plus";
+        this.btnNewConn.Click.Add(() => { this.OpenNewConnectionDialog(); });
+
+        this.btnEditConn = new Button("编辑连接").Ghost().Small();
+        this.btnEditConn.Click.Add(() => { this.OpenEditActiveConnectionDialog(); });
+
+        this.btnRefresh = new Button("刷新元数据").Ghost().Small();
+        this.btnRefresh.Icon = "refresh";
+        this.btnRefresh.Click.Add(() => { this.RefreshActiveSchema(); });
+
+        this.btnDisconnect = new Button("断开").Ghost().Small();
+        this.btnDisconnect.Click.Add(() => { this.DisconnectActive(); });
+
+        Button themeBtn = new Button("外观").Ghost().Small();
+        themeBtn.Icon = "palette";
+        themeBtn.Click.Add(() => { ThemeSettings.Toggle(this.app); });
+
+        right.Add(this.btnNewConn);
+        right.Add(this.btnEditConn);
+        right.Add(this.btnRefresh);
+        right.Add(this.btnDisconnect);
+        right.Add(themeBtn);
+
+        bar.Add(left);
+        bar.Add(right);
+        return bar;
+    }
+
+    Control BuildSidebar() {
+        Panel side = Panel.Column();
+        side.AddClass("db-sidebar");
+        side.Grow();
+
+        Flex head = Flex.Row().Between().AlignCenter();
+        head.AddClass("db-side-header");
+        Label title = new Label("连接与对象浏览器");
+        title.AddClass("db-side-title");
+        head.Add(title);
+        side.Add(head);
+
+        this.treeSearch = new Input("过滤连接 / 表 / 视图 / Key...");
+        this.treeSearch.Clearable = true;
+        this.treeSearch.Change.Add(() => { this.RebuildObjectTree(); });
+        side.Add(this.treeSearch);
+
+        this.objectTree = new TreeView();
+        this.objectTree.AddClass("db-tree");
+        this.objectTree.Grow();
+        this.objectTree.OnSelect(() => { this.OnTreeSelected(); });
+        side.Add(this.objectTree);
+
+        return side;
+    }
+
+    Control BuildWorkspace() {
+        Panel main = Panel.Column();
+        main.AddClass("db-main");
+        main.Grow();
+
+        this.workspaceTabs = new Tabs(Tabs.Line());
+        this.workspaceTabs.OptionsSource = "数据浏览|结构与 DDL|SQL / Redis 查询|执行历史";
+        this.workspaceTabs.TabChanged.Add(() => { this.ShowWorkspaceTab(this.workspaceTabs.Active()); });
+        main.Add(this.workspaceTabs);
+
+        this.paneData = this.BuildDataBrowserPane();
+        this.paneStructure = this.BuildStructurePane();
+        this.paneQuery = this.BuildQueryPane();
+        this.paneHistory = this.BuildHistoryPane();
+
+        main.Add(this.paneData);
+        main.Add(this.paneStructure);
+        main.Add(this.paneQuery);
+        main.Add(this.paneHistory);
+
+        return main;
+    }
+
+    void ShowWorkspaceTab(int idx) {
+        this.workspaceTabs.ActiveIndex.Set(idx);
+        this.paneData.SetShown(idx == 0);
+        this.paneStructure.SetShown(idx == 1);
+        this.paneQuery.SetShown(idx == 2);
+        this.paneHistory.SetShown(idx == 3);
+        this.app.RequestRedraw();
+    }
+
+    void SetStatus(string msg) {
+        if (this.statusBar != null) {
+            this.statusBar.SetText(0, msg);
+        }
+    }
+
+    void ClearHost(Control host) {
+        if (host != null) {
+            host.RemoveChildren(host.SnapshotChildren(), null);
+        }
+    }
+
+    void MountGrid(Panel host, DbResult res) {
+        this.ClearHost(host);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 30;
+        st.showRowNum = true;
+        st.striped = true;
+        st.showStatusBar = true;
+        st.ScaleDefaultWidths = true;
+        DataTableControl tbl = new DataTableControl(DbResultRowSource.BuildColumns(res), src, st);
+        tbl.RowHeightPx = 28;
+        tbl.AddClass("db-grid");
+        tbl.Grow();
+        host.Add(tbl);
+        this.dataGrid = tbl;
+    }
+}

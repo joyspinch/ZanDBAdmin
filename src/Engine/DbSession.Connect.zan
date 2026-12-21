@@ -1,0 +1,150 @@
+using System;
+using Zan.Data;
+using Zan.Data.Sqlite;
+using Zan.Data.MySql;
+using Zan.Data.Postgres;
+using Zan.Data.SqlServer;
+using Zan.Data.Redis;
+using Zan.Data.Firebird;
+using Zan.Data.TDengine;
+#if ENABLE_ODBC
+using Zan.Data.Odbc;
+#endif
+
+namespace ZanDBAdmin;
+
+// DbSession 多引擎连接工厂分片：对接 Zan.Data 全部原生驱动 + ODBC。
+public partial class DbSession {
+    public async bool ConnectAsync() {
+        this.Close();
+        this.lastError = "";
+        int kind = this.profile.engine;
+        string host = this.profile.host.Length > 0 ? this.profile.host : "127.0.0.1";
+        int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
+
+        try {
+            if (kind == EngineKind.SQLite) {
+                string path = this.profile.filePath.Length > 0 ? this.profile.filePath : ":memory:";
+                SqliteConnection c = SqliteConnection.Open(path);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "无法打开 SQLite 文件: " + path;
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
+                MySqlConnection c = this.profile.useTls
+                    ? await MySqlConnection.OpenSecureParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
+                    : await MySqlConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password, false);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "MySQL/MariaDB 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (EngineKind.IsPgFamily(kind)) {
+                PgConnection c = await PgConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "PostgreSQL/PG 族连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.SqlServer) {
+                SqlServerConnection c = this.profile.useTls
+                    ? await SqlServerConnection.OpenSecureAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
+                    : await SqlServerConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "SQL Server 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.Redis) {
+                RedisOptions opt = new RedisOptions();
+                opt.host = host;
+                opt.port = port;
+                opt.user = this.profile.user;
+                opt.password = this.profile.password;
+                opt.database = this.profile.redisDb;
+                opt.ssl = this.profile.useTls;
+                opt.connectTimeoutMs = 4000;
+                RedisClient rc = await RedisClient.ConnectAsync(opt);
+                if (rc == null) {
+                    this.lastError = "Redis 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                bool pong = await rc.PingAsync();
+                if (!pong) {
+                    rc.Close();
+                    this.lastError = "Redis PING 握手失败";
+                    return false;
+                }
+                this.redisClient = rc;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.Firebird) {
+                FirebirdConnection c = await FirebirdConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "Firebird 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.TDengine) {
+                TDengineConnection c = TDengineConnection.Open(host, port, this.profile.user, this.profile.password);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "TDengine 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+            }
+
+            if (kind == EngineKind.ODBC) {
+#if ENABLE_ODBC
+                if (this.profile.odbcConnStr.Length == 0) {
+                    this.lastError = "请填写 ODBC 连接字符串（DSN=... 或 Driver=...）";
+                    return false;
+                }
+                DbConnection c = DbConnection.OpenODBC(this.profile.odbcConnStr);
+                if (c == null || !c.IsConnected()) {
+                    this.lastError = "ODBC 连接失败";
+                    return false;
+                }
+                this.sqlConn = c;
+                this.connected = true;
+                return true;
+#else
+                this.lastError = "当前构建未链接 unixODBC（安装 unixodbc 后以 -D ENABLE_ODBC 编译即可启用）";
+                return false;
+#endif
+            }
+
+            this.lastError = "不支持的数据库引擎类型";
+            return false;
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            this.Close();
+            return false;
+        }
+    }
+}
