@@ -28,12 +28,7 @@ public partial class MainWindow {
         pane.AddClass("db-pane");
         pane.Grow();
 
-        Panel cfgCard = Panel.Column();
-        cfgCard.AddClass("db-ac-panel");
-
-        Label title = new Label("跨库数据迁移与整库 SQL Dump（支持同时保持多个不同引擎连接）");
-        title.AddClass("db-side-title");
-        cfgCard.Add(title);
+        Card cfgCard = new Card("跨库数据迁移与整库 SQL Dump");
 
         Flex row1 = Flex.Row().AlignCenter();
         row1.AddClass("db-bar");

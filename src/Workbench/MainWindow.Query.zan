@@ -7,28 +7,25 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow SQL/Redis 编辑器、实时确定性自动补全条、EXPLAIN 执行计划、结果导出与执行历史分片。
+// MainWindow SQL/Redis 编辑器、紧凑确定性自动补全条、EXPLAIN 执行计划、结果导出与执行历史分片。
 public partial class MainWindow {
     Panel BuildQueryPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
-        // 顶部查询操作栏
+        // 左执行，右导出
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-bar");
 
         Flex left = Flex.Row().AlignCenter();
-        left.AddClass("db-bar");
-        this.btnRunQuery = new Button("运行查询").Primary().Small();
+        left.AddClass("db-subbar");
+        this.btnRunQuery = new Button("运行").Primary().Small();
         this.btnRunQuery.Icon = "play";
         this.btnRunQuery.Click.Add(() => { this.ExecuteEditorQuery(); });
 
-        this.btnExplainQuery = new Button("EXPLAIN 执行计划").Ghost().Small();
+        this.btnExplainQuery = new Button("EXPLAIN").Ghost().Small();
         this.btnExplainQuery.Click.Add(() => { this.ExplainEditorQuery(); });
-
-        this.btnApplyCompletion = new Button("采纳首项补全").Ghost().Small();
-        this.btnApplyCompletion.Click.Add(() => { this.AcceptCompletion(0); });
 
         this.btnFormatSql = new Button("清空").Ghost().Small();
         this.btnFormatSql.Click.Add(() => {
@@ -37,16 +34,15 @@ public partial class MainWindow {
         });
         left.Add(this.btnRunQuery);
         left.Add(this.btnExplainQuery);
-        left.Add(this.btnApplyCompletion);
         left.Add(this.btnFormatSql);
 
         Flex right = Flex.Row().AlignCenter();
-        right.AddClass("db-bar");
+        right.AddClass("db-subbar");
         this.btnExportCsv = new Button("导出 CSV").Ghost().Small();
         this.btnExportCsv.Click.Add(() => { this.ExportResult("csv", this.lastQueryResult, "query_result"); });
-        this.btnExportJson = new Button("导出 JSON").Ghost().Small();
+        this.btnExportJson = new Button("JSON").Ghost().Small();
         this.btnExportJson.Click.Add(() => { this.ExportResult("json", this.lastQueryResult, "query_result"); });
-        this.btnExportSql = new Button("导出 SQL").Ghost().Small();
+        this.btnExportSql = new Button("SQL").Ghost().Small();
         this.btnExportSql.Click.Add(() => { this.ExportResult("sql", this.lastQueryResult, "query_result"); });
         right.Add(this.btnExportCsv);
         right.Add(this.btnExportJson);
@@ -57,26 +53,25 @@ public partial class MainWindow {
         pane.Add(bar);
 
         // SQL / Redis 编辑框
-        this.sqlEditor = new TextArea("输入 SQL（如 SELECT o.order_no, u.username FROM orders o JOIN users u ON o.user_id = u.id;）或 Redis 命令");
+        this.sqlEditor = new TextArea("输入 SQL 或 Redis 命令...");
         this.sqlEditor.AddClass("db-editor");
         this.sqlEditor.SetText("SELECT o.order_no, u.username, u.city, o.status, o.total_cents\nFROM orders o\nJOIN users u ON o.user_id = u.id\nORDER BY o.id DESC\nLIMIT 50;");
         this.sqlEditor.Change.Add(() => { this.RefreshCompletions(); });
         pane.Add(this.sqlEditor);
 
-        // 确定性自动补全面板（实时响应输入，点击候选直接替换光标词元，支持别名点号补全）
-        Panel acPanel = Panel.Column();
-        acPanel.AddClass("db-ac-panel");
-        this.acHeaderLabel = new Label("智能补全（确定性词法 + 实时 Schema + 别名解析，零 AI）");
+        // 紧凑型确定性自动补全条（最多 6 项，避免横向溢出）
+        Flex acStrip = Flex.Row().AlignCenter();
+        acStrip.AddClass("db-ac-strip");
+        this.acHeaderLabel = new Label("补全");
         this.acHeaderLabel.AddClass("db-muted");
-        acPanel.Add(this.acHeaderLabel);
-
         this.acListHost = Panel.Row();
         this.acListHost.AddClass("db-ac-list");
-        acPanel.Add(this.acListHost);
-        pane.Add(acPanel);
+        this.acListHost.Grow();
+        acStrip.Add(this.acHeaderLabel);
+        acStrip.Add(this.acListHost);
+        pane.Add(acStrip);
 
-        // 执行状态与结果表
-        this.queryStatusLabel = new Label("点击“运行查询”执行当前语句，或点击“EXPLAIN 执行计划”查看索引命中情况。");
+        this.queryStatusLabel = new Label("就绪");
         this.queryStatusLabel.AddClass("db-status-ok");
         pane.Add(this.queryStatusLabel);
 
@@ -92,10 +87,6 @@ public partial class MainWindow {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
-
-        Label title = new Label("最近执行历史（点击回填到查询编辑器）");
-        title.AddClass("db-side-title");
-        pane.Add(title);
 
         this.historyScroll = new ScrollColumn();
         this.historyScroll.AddClass("db-history-scroll");
@@ -129,13 +120,12 @@ public partial class MainWindow {
         this.acReplaceEnd = repEnd;
 
         this.ClearHost(this.acListHost);
-        int showCount = items.Count < 8 ? items.Count : 8;
-        this.acHeaderLabel.Text = "自动补全 · " + EngineKind.DisplayName(engine)
-            + " · 命中 " + Convert.ToString(items.Count) + " 项（点击插入）";
+        int showCount = items.Count < 6 ? items.Count : 6;
+        this.acHeaderLabel.Text = "补全 (" + Convert.ToString(items.Count) + ")";
 
         for (int i = 0; i < showCount; i = i + 1) {
             CompletionItem item = items[i];
-            string cap = "[" + item.KindBadge() + "] " + item.label;
+            string cap = item.KindBadge() + " " + item.label;
             Button btn = new Button(cap).Ghost().Small();
             btn.AddClass("db-ac-btn");
             btn.Tip = item.detail;
@@ -180,7 +170,7 @@ public partial class MainWindow {
         }
 
         this.btnRunQuery.Disabled.Set(true);
-        this.queryStatusLabel.Text = "正在后台执行...";
+        this.queryStatusLabel.Text = "执行中...";
         this.SetStatus("正在执行语句...");
         this.app.RequestRedraw();
 
@@ -236,7 +226,7 @@ public partial class MainWindow {
             if (ex != null) {
                 this.queryStatusLabel.Text = "EXPLAIN 异常: " + ex.Message;
             } else if (outcome != null && outcome.ok && outcome.result != null) {
-                this.queryStatusLabel.Text = "EXPLAIN 执行计划 · " + outcome.SummaryText();
+                this.queryStatusLabel.Text = "EXPLAIN · " + outcome.SummaryText();
                 this.MountGrid(this.queryGridHost, outcome.result, false);
             } else if (outcome != null) {
                 this.queryStatusLabel.Text = outcome.SummaryText();

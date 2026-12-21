@@ -6,7 +6,7 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 可视化表设计器弹窗：支持新建表（动态列定义 + 实时跨方言 DDL 预览）、添加字段与创建索引。
+// 可视化表设计器弹窗：支持新建表（动态增删列 + 实时跨方言 DDL 预览）、添加字段与创建索引（FormGroup 对齐）。
 public class TableDesignerDialog {
     App app;
     UiWorkQueue workQueue;
@@ -16,10 +16,12 @@ public class TableDesignerDialog {
     Modal modal;
     Input tableNameInput;
     Panel colsHost;
+    List<Flex> colRows = new List<Flex>();
     List<Input> colNameInputs = new List<Input>();
     List<Input> colTypeInputs = new List<Input>();
     List<Checkbox> colPkChecks = new List<Checkbox>();
     List<Checkbox> colNotNullChecks = new List<Checkbox>();
+    List<bool> colActive = new List<bool>();
     TextArea ddlPreview;
     Label statusLabel;
     Button execBtn;
@@ -32,19 +34,21 @@ public class TableDesignerDialog {
     }
 
     public void OpenCreateTable() {
+        this.colRows.Clear();
         this.colNameInputs.Clear();
         this.colTypeInputs.Clear();
         this.colPkChecks.Clear();
         this.colNotNullChecks.Clear();
+        this.colActive.Clear();
 
-        this.modal = new Modal("可视化建表 · " + EngineKind.DisplayName(this.session.profile.engine));
+        this.modal = new Modal("新建表 · " + EngineKind.DisplayName(this.session.profile.engine));
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
         Flex nameRow = Flex.Row().AlignCenter();
         nameRow.AddClass("db-form-row");
         Label nameLbl = new Label("新表名称");
-        nameLbl.AddClass("db-form-label");
+        nameLbl.AddClass("db-muted");
         this.tableNameInput = new Input("例如：audit_logs");
         this.tableNameInput.SetText("new_table");
         this.tableNameInput.Grow();
@@ -66,12 +70,11 @@ public class TableDesignerDialog {
         colScroll.Add(this.colsHost);
         body.Add(colScroll);
 
-        // 预设 3 个常用起始列，开箱即用
         this.AddColumnRow("id", "INTEGER", true, true);
         this.AddColumnRow("name", "VARCHAR(120)", false, true);
         this.AddColumnRow("created_at", "TIMESTAMP", false, false);
 
-        Label prevLbl = new Label("实时跨方言 DDL 预览");
+        Label prevLbl = new Label("跨方言 DDL 预览");
         prevLbl.AddClass("db-muted");
         body.Add(prevLbl);
 
@@ -83,7 +86,8 @@ public class TableDesignerDialog {
         this.statusLabel.AddClass("db-muted");
         body.Add(this.statusLabel);
 
-        Flex footer = Flex.Row().Between().AlignCenter();
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
         cancelBtn.Click.Add(() => { this.modal.Hide(); });
         this.execBtn = new Button("执行建表").Primary();
@@ -102,22 +106,28 @@ public class TableDesignerDialog {
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.LabelWidth(0);
+
         Input colName = new Input("字段名（例如：remark）");
-        Input colType = new Input("类型（例如：VARCHAR(200) / INTEGER / TEXT）");
+        Input colType = new Input("例如：VARCHAR(200) / INTEGER / TEXT");
         colType.SetText("TEXT");
-        Input colDef = new Input("默认值（可选，如 '' 或 0）");
+        Input colDef = new Input("可选，如 '' 或 0");
         Checkbox chkNotNull = new Checkbox("NOT NULL");
 
-        body.Add(this.MakeSimpleRow("字段名", colName));
-        body.Add(this.MakeSimpleRow("数据类型", colType));
-        body.Add(this.MakeSimpleRow("默认值", colDef));
-        body.Add(this.MakeSimpleRow("约束", chkNotNull));
+        fg.Add("字段名", colName);
+        fg.Add("数据类型", colType);
+        fg.Add("默认值", colDef);
+        fg.Add("约束", chkNotNull);
+        body.Add(fg);
 
         Label st = new Label("将自动按当前方言生成 ALTER TABLE ADD COLUMN 语句。");
         st.AddClass("db-muted");
         body.Add(st);
 
-        Flex footer = Flex.Row().Between().AlignCenter();
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
         cancelBtn.Click.Add(() => { this.modal.Hide(); });
         Button okBtn = new Button("执行添加").Primary();
@@ -145,20 +155,26 @@ public class TableDesignerDialog {
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
-        Input idxName = new Input("索引名（例如：idx_" + tableName + "_col）");
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.LabelWidth(0);
+
+        Input idxName = new Input("索引名");
         idxName.SetText("idx_" + tableName + "_1");
-        Input idxCols = new Input("索引列（多列用英文逗号分隔，如 user_id, status）");
+        Input idxCols = new Input("多列用英文逗号分隔，如 user_id, status");
         Checkbox chkUnique = new Checkbox("唯一索引 (UNIQUE)");
 
-        body.Add(this.MakeSimpleRow("索引名称", idxName));
-        body.Add(this.MakeSimpleRow("索引列", idxCols));
-        body.Add(this.MakeSimpleRow("唯一约束", chkUnique));
+        fg.Add("索引名称", idxName);
+        fg.Add("索引列", idxCols);
+        fg.Add("唯一约束", chkUnique);
+        body.Add(fg);
 
         Label st = new Label("将按当前方言生成 CREATE INDEX 语句。");
         st.AddClass("db-muted");
         body.Add(st);
 
-        Flex footer = Flex.Row().Between().AlignCenter();
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
         cancelBtn.Click.Add(() => { this.modal.Hide(); });
         Button okBtn = new Button("创建索引").Primary();
@@ -181,19 +197,8 @@ public class TableDesignerDialog {
         this.modal.Show(this.app);
     }
 
-    Flex MakeSimpleRow(string labelText, Control field) {
-        Flex row = Flex.Row().AlignCenter();
-        row.AddClass("db-form-row");
-        Label lbl = new Label(labelText);
-        lbl.AddClass("db-form-label");
-        field.AddClass("db-form-field");
-        field.Grow();
-        row.Add(lbl);
-        row.Add(field);
-        return row;
-    }
-
     void AddColumnRow(string name, string dataType, bool pk, bool notNull) {
+        int slot = this.colRows.Count;
         Flex row = Flex.Row().AlignCenter();
         row.AddClass("db-form-row");
 
@@ -215,15 +220,26 @@ public class TableDesignerDialog {
         nnChk.SetChecked(notNull);
         nnChk.Change.Add(() => { this.RefreshDdlPreview(); });
 
+        Button rmBtn = new Button("移除").Ghost().Small();
+        int captured = slot;
+        rmBtn.Click.Add(() => {
+            this.colActive[captured] = false;
+            this.colRows[captured].SetShown(false);
+            this.RefreshDdlPreview();
+        });
+
+        this.colRows.Add(row);
         this.colNameInputs.Add(nInp);
         this.colTypeInputs.Add(tInp);
         this.colPkChecks.Add(pkChk);
         this.colNotNullChecks.Add(nnChk);
+        this.colActive.Add(true);
 
         row.Add(nInp);
         row.Add(tInp);
         row.Add(pkChk);
         row.Add(nnChk);
+        row.Add(rmBtn);
         this.colsHost.Add(row);
     }
 
@@ -231,6 +247,7 @@ public class TableDesignerDialog {
         string tname = this.tableNameInput.GetText().Trim();
         List<ColumnMeta> cols = new List<ColumnMeta>();
         for (int i = 0; i < this.colNameInputs.Count; i = i + 1) {
+            if (!this.colActive[i]) { continue; }
             string cn = this.colNameInputs[i].GetText().Trim();
             if (cn.Length == 0) { continue; }
             string dt = this.colTypeInputs[i].GetText().Trim();

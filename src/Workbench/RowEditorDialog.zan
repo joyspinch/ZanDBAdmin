@@ -119,10 +119,17 @@ public class RowEditorDialog {
             string ph = this.isInsert && this.colIsPk[i] ? "留空由数据库自增" : "输入值";
             Input inp = new Input(ph);
             inp.SetText(this.origValues[i]);
+            inp.Disabled.Set(this.origNulls[i]);
             inp.Grow();
 
             Checkbox chkNull = new Checkbox("NULL");
             chkNull.SetChecked(this.origNulls[i]);
+            Input capturedInp = inp;
+            Checkbox capturedChk = chkNull;
+            chkNull.Change.Add(() => {
+                capturedInp.Disabled.Set(capturedChk.IsChecked());
+                this.app.RequestRedraw();
+            });
 
             this.valueInputs.Add(inp);
             this.nullChecks.Add(chkNull);
@@ -139,7 +146,8 @@ public class RowEditorDialog {
         this.statusLabel.wrap = true;
         body.Add(this.statusLabel);
 
-        Flex footer = Flex.Row().Between().AlignCenter();
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
         cancelBtn.Click.Add(() => { this.modal.Hide(); });
         this.submitBtn = new Button(this.isInsert ? "确认插入" : "保存修改").Primary();

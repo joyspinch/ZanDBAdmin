@@ -7,8 +7,8 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // MainWindow 性能监测与查询剖析面板分片：
-// - 实时采集当前活动引擎的关键指标（SQLite PRAGMA + 表行数 / MySQL Buffer Pool + Processlist / PG pg_stat_database + pg_stat_activity / SQL Server / Redis INFO）
-// - 展示本地查询剖析统计（总查询数、平均耗时、P95、最大耗时、慢查询数）与明细表
+// - 顶部 Grid.Of(3) 标准 Card 指标网格（Eyebrow + Huge 核心数）
+// - 下方二级 Tabs 切换 3 张 DataTable，彻底消除外层 ScrollColumn 与内层表格的嵌套滚动冲突
 public partial class MainWindow {
     Label monSummaryLabel;
     Label kpiConnsVal;
@@ -18,6 +18,7 @@ public partial class MainWindow {
     Label kpiLatencyVal;
     Label kpiSlowVal;
     Button btnMonRefresh;
+    Tabs monSubTabs;
     Panel monMetricsHost;
     Panel monSessionsHost;
     Panel monSlowHost;
@@ -30,81 +31,81 @@ public partial class MainWindow {
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-bar");
 
-        this.monSummaryLabel = new Label("点击“立即采集”获取实时数据库性能指标。");
-        this.monSummaryLabel.AddClass("db-side-title");
+        this.monSummaryLabel = new Label("点击“采集指标”刷新当前数据库运行状态");
+        this.monSummaryLabel.AddClass("db-muted");
 
         Flex right = Flex.Row().AlignCenter();
-        right.AddClass("db-bar");
-        this.btnMonRefresh = new Button("立即采集").Primary().Small();
-        this.btnMonRefresh.Icon = "refresh";
-        this.btnMonRefresh.Click.Add(() => { this.RefreshPerfMonitor(); });
-
-        Button btnClearLog = new Button("清空本地剖析").Ghost().Small();
+        right.AddClass("db-subbar");
+        Button btnClearLog = new Button("清空剖析").Ghost().Small();
         btnClearLog.Click.Add(() => {
             this.perfMonitor.entries.Clear();
             this.RefreshPerfMonitor();
         });
-        right.Add(this.btnMonRefresh);
+        this.btnMonRefresh = new Button("采集指标").Primary().Small();
+        this.btnMonRefresh.Icon = "refresh";
+        this.btnMonRefresh.Click.Add(() => { this.RefreshPerfMonitor(); });
         right.Add(btnClearLog);
+        right.Add(this.btnMonRefresh);
 
         bar.Add(this.monSummaryLabel);
         bar.Add(right);
         pane.Add(bar);
 
-        // KPI 卡片行
-        Flex kpiRow = Flex.Row();
-        kpiRow.AddClass("db-kpi-row");
-        this.kpiConnsVal = this.AddKpiCard(kpiRow, "活跃连接");
-        this.kpiMemVal = this.AddKpiCard(kpiRow, "内存 / 库体积");
-        this.kpiHitVal = this.AddKpiCard(kpiRow, "缓存命中率");
-        this.kpiTpsVal = this.AddKpiCard(kpiRow, "吞吐 / 模式");
-        this.kpiLatencyVal = this.AddKpiCard(kpiRow, "本地均值 / P95");
-        this.kpiSlowVal = this.AddKpiCard(kpiRow, "慢查询 (>=100ms)");
-        pane.Add(kpiRow);
+        // 2x3 商业级 KPI 指标卡网格（标准 Card，自动跟随 12 套皮肤材质）
+        Grid kpiGrid = Grid.Of(3);
+        kpiGrid.MinColumn(190);
+        kpiGrid.AddClass("db-kpi-grid");
+        this.kpiConnsVal = this.AddKpiCard(kpiGrid, "活跃连接");
+        this.kpiMemVal = this.AddKpiCard(kpiGrid, "内存 / 库体积");
+        this.kpiHitVal = this.AddKpiCard(kpiGrid, "缓存命中率");
+        this.kpiTpsVal = this.AddKpiCard(kpiGrid, "吞吐 / 模式");
+        this.kpiLatencyVal = this.AddKpiCard(kpiGrid, "本地均值 / P95");
+        this.kpiSlowVal = this.AddKpiCard(kpiGrid, "慢查询 (>=100ms)");
+        pane.Add(kpiGrid);
 
-        // 下方指标与剖析表格区
-        ScrollColumn body = new ScrollColumn();
-        body.AddClass("db-mon-scroll");
-        body.Grow();
+        // 二级 Tabs：每张表独占全部剩余高度，无双层滚动冲突
+        this.monSubTabs = new Tabs(Tabs.Line());
+        this.monSubTabs.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志";
+        this.monSubTabs.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs.Active()); });
+        pane.Add(this.monSubTabs);
 
-        Label l1 = new Label("服务端运行指标（PRAGMA / SHOW STATUS / pg_stat / Redis INFO）");
-        l1.AddClass("db-muted");
-        body.Add(l1);
         this.monMetricsHost = Panel.Column();
         this.monMetricsHost.AddClass("db-grid-host");
-        body.Add(this.monMetricsHost);
+        this.monMetricsHost.Grow();
+        pane.Add(this.monMetricsHost);
 
-        Label l2 = new Label("活跃会话 / Processlist / 表行数统计");
-        l2.AddClass("db-muted");
-        body.Add(l2);
         this.monSessionsHost = Panel.Column();
         this.monSessionsHost.AddClass("db-grid-host");
-        body.Add(this.monSessionsHost);
+        this.monSessionsHost.Grow();
+        pane.Add(this.monSessionsHost);
 
-        Label l3 = new Label("本地查询延迟剖析日志");
-        l3.AddClass("db-muted");
-        body.Add(l3);
         this.monSlowHost = Panel.Column();
         this.monSlowHost.AddClass("db-grid-host");
-        body.Add(this.monSlowHost);
+        this.monSlowHost.Grow();
+        pane.Add(this.monSlowHost);
 
-        pane.Add(body);
+        this.ShowMonitorSubTab(0);
         return pane;
     }
 
-    Label AddKpiCard(Flex parent, string title) {
-        Panel card = Panel.Column();
-        card.AddClass("db-kpi-card");
-        card.Grow();
+    void ShowMonitorSubTab(int idx) {
+        if (this.monSubTabs == null) { return; }
+        this.monSubTabs.ActiveIndex.Set(idx);
+        this.monMetricsHost.SetShown(idx == 0);
+        this.monSessionsHost.SetShown(idx == 1);
+        this.monSlowHost.SetShown(idx == 2);
+        this.app.RequestRedraw();
+    }
 
+    Label AddKpiCard(Grid grid, string title) {
+        Card card = new Card();
         Label t = new Label(title);
-        t.AddClass("db-muted");
+        t.AddClass("db-eyebrow");
         Label v = new Label("-");
-        v.AddClass("db-kpi-value");
-
+        v.AddClass("db-kpi-val");
         card.Add(t);
         card.Add(v);
-        parent.Add(card);
+        grid.Add(card);
         return v;
     }
 

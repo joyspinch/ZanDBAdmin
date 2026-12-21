@@ -6,7 +6,7 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 新建/编辑数据库连接对话框（支持全部 11 种引擎动态切换字段 + 后台异步测试连接）。
+// 新建/编辑数据库连接对话框（FormGroup 自动对齐 + 密码掩码 + 11 种引擎动态字段 + 异步测试连接）。
 public class ConnectionDialog {
     App app;
     UiWorkQueue workQueue;
@@ -31,15 +31,15 @@ public class ConnectionDialog {
     Button testBtn;
     Button saveBtn;
 
-    Flex rowHost;
-    Flex rowPort;
-    Flex rowDb;
-    Flex rowUser;
-    Flex rowPass;
-    Flex rowFile;
-    Flex rowOdbc;
-    Flex rowRedisDb;
-    Flex rowTls;
+    FormRow rowHost;
+    FormRow rowPort;
+    FormRow rowDb;
+    FormRow rowUser;
+    FormRow rowPass;
+    FormRow rowFile;
+    FormRow rowOdbc;
+    FormRow rowRedisDb;
+    FormRow rowTls;
 
     List<int> engineIds;
 
@@ -64,78 +64,74 @@ public class ConnectionDialog {
 
     public void OpenEdit(ConnectionProfile profile) {
         this.editing = profile != null ? profile.Clone() : new ConnectionProfile();
-        this.modal = new Modal("连接配置 · Navicat 多引擎");
+        this.modal = new Modal("连接配置");
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
-        // 引擎选择
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.LabelWidth(0);
+
         List<string> engineNames = EngineKind.AllDisplayNames();
         this.engineSelect = SelectBox.FromOptions(engineNames, "选择数据库引擎");
-        int selIdx = this.IndexOfEngine(this.editing.engine);
-        this.engineSelect.SetIndex(selIdx);
+        this.engineSelect.SetIndex(this.IndexOfEngine(this.editing.engine));
         this.engineSelect.Change.Add(() => { this.OnEngineChanged(); });
-        body.Add(this.MakeRow("数据库引擎", this.engineSelect));
+        fg.Add("数据库引擎", this.engineSelect);
 
-        this.nameInput = new Input("连接名称（例如：生产 MySQL 只读）");
+        this.nameInput = new Input("例如：生产 MySQL 只读");
         this.nameInput.SetText(this.editing.name);
-        body.Add(this.MakeRow("连接名称", this.nameInput));
+        fg.Add("连接名称", this.nameInput);
 
         this.groupInput = new Input("分组名称");
         this.groupInput.SetText(this.editing.groupName);
-        body.Add(this.MakeRow("所属分组", this.groupInput));
+        fg.Add("所属分组", this.groupInput);
 
         this.fileInput = new Input("/path/to/database.db 或 :memory:");
         this.fileInput.SetText(this.editing.filePath);
-        this.rowFile = this.MakeRow("SQLite 文件", this.fileInput);
-        body.Add(this.rowFile);
+        this.rowFile = fg.Add("SQLite 文件", this.fileInput);
 
-        this.odbcInput = new Input("Driver={...};Server=...;Database=...;Uid=...;Pwd=...;");
+        this.odbcInput = new Input("Driver={...};Server=...;Database=...;");
         this.odbcInput.SetText(this.editing.odbcConnStr);
-        this.rowOdbc = this.MakeRow("ODBC 连接串", this.odbcInput);
-        body.Add(this.rowOdbc);
+        this.rowOdbc = fg.Add("ODBC 连接串", this.odbcInput);
 
         this.hostInput = new Input("127.0.0.1");
         this.hostInput.SetText(this.editing.host);
-        this.rowHost = this.MakeRow("主机地址", this.hostInput);
-        body.Add(this.rowHost);
+        this.rowHost = fg.Add("主机地址", this.hostInput);
 
         this.portInput = new Input("端口");
         int initPort = this.editing.port > 0 ? this.editing.port : EngineKind.DefaultPort(this.editing.engine);
         this.portInput.SetText(initPort > 0 ? Convert.ToString(initPort) : "");
-        this.rowPort = this.MakeRow("端口", this.portInput);
-        body.Add(this.rowPort);
+        this.rowPort = fg.Add("端口", this.portInput);
 
         this.dbInput = new Input("默认数据库 / Schema（可选）");
         this.dbInput.SetText(this.editing.database);
-        this.rowDb = this.MakeRow("数据库名", this.dbInput);
-        body.Add(this.rowDb);
+        this.rowDb = fg.Add("数据库名", this.dbInput);
 
         this.redisDbInput = new Input("0");
         this.redisDbInput.SetText(Convert.ToString(this.editing.redisDb));
-        this.rowRedisDb = this.MakeRow("Redis DB 号", this.redisDbInput);
-        body.Add(this.rowRedisDb);
+        this.rowRedisDb = fg.Add("Redis DB 号", this.redisDbInput);
 
         this.userInput = new Input("用户名");
         this.userInput.SetText(this.editing.user);
-        this.rowUser = this.MakeRow("用户名", this.userInput);
-        body.Add(this.rowUser);
+        this.rowUser = fg.Add("用户名", this.userInput);
 
         this.passInput = new Input("密码");
+        this.passInput.password = true;
         this.passInput.SetText(this.editing.password);
-        this.rowPass = this.MakeRow("密码", this.passInput);
-        body.Add(this.rowPass);
+        this.rowPass = fg.Add("密码", this.passInput);
 
-        this.tlsCheck = new Checkbox("启用 TLS / 加密传输");
+        this.tlsCheck = new Checkbox("启用 TLS 加密传输");
         this.tlsCheck.SetChecked(this.editing.useTls);
-        this.rowTls = this.MakeRow("安全传输", this.tlsCheck);
-        body.Add(this.rowTls);
+        this.rowTls = fg.Add("安全传输", this.tlsCheck);
 
-        this.readOnlyCheck = new Checkbox("只读保护模式（拦截写操作）");
+        this.readOnlyCheck = new Checkbox("只读保护模式（拦截所有写入语句）");
         this.readOnlyCheck.SetChecked(this.editing.readOnly);
-        body.Add(this.MakeRow("写入保护", this.readOnlyCheck));
+        fg.Add("写入保护", this.readOnlyCheck);
 
-        this.testStatus = new Label("提示：选择引擎后可点击“测试连接”验证连通性。");
+        body.Add(fg);
+
+        this.testStatus = new Label("点击“测试连接”验证连通性。");
         this.testStatus.AddClass("db-muted");
         this.testStatus.wrap = true;
         body.Add(this.testStatus);
@@ -160,18 +156,6 @@ public class ConnectionDialog {
         this.modal.Add(body);
         this.SyncFieldVisibility(this.editing.engine);
         this.modal.Show(this.app);
-    }
-
-    Flex MakeRow(string labelText, Control field) {
-        Flex row = Flex.Row().AlignCenter();
-        row.AddClass("db-form-row");
-        Label lbl = new Label(labelText);
-        lbl.AddClass("db-form-label");
-        field.AddClass("db-form-field");
-        field.Grow();
-        row.Add(lbl);
-        row.Add(field);
-        return row;
     }
 
     int IndexOfEngine(int kind) {

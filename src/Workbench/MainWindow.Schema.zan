@@ -6,44 +6,55 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 左侧多连接对象树、并发会话切换、表数据浏览 + 行级 CRUD 与表结构设计分片。
+// MainWindow 左侧多连接对象树、数据浏览（两行清晰布局 + CRUD + 危险确认）与表结构（二级 Tabs 独占视口）分片。
 public partial class MainWindow {
     Panel BuildDataBrowserPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
-        Flex bar = Flex.Row().Between().AlignCenter();
-        bar.AddClass("db-bar");
-
-        Flex left = Flex.Row().AlignCenter();
-        left.AddClass("db-bar");
-        this.dataTableTitle = new Label("请在左侧选择表或视图");
+        // 第 1 行：表名 + WHERE 筛选 + 导出
+        Flex row1 = Flex.Row().AlignCenter();
+        row1.AddClass("db-bar");
+        this.dataTableTitle = new Label("未选择表");
         this.dataTableTitle.AddClass("db-side-title");
-        this.whereInput = new Input("WHERE 过滤条件（如 status = 'paid'）");
+        this.whereInput = new Input("WHERE 过滤条件（例如：status = 'paid'）");
         this.whereInput.AddClass("db-filter-input");
         this.whereInput.Clearable = true;
-        this.btnBrowseRun = new Button("筛选").Primary().Small();
+        this.whereInput.Grow();
+        this.btnBrowseRun = new Button("筛选").Ghost().Small();
         this.btnBrowseRun.Click.Add(() => {
             this.browsePage = 0;
             this.LoadActiveTableRows();
         });
-        left.Add(this.dataTableTitle);
-        left.Add(this.whereInput);
-        left.Add(this.btnBrowseRun);
+        Button btnExpCsv = new Button("导出 CSV").Ghost().Small();
+        btnExpCsv.Click.Add(() => { this.ExportResult("csv", this.lastBrowseResult, this.activeTableName); });
 
-        Flex right = Flex.Row().AlignCenter();
-        right.AddClass("db-bar");
+        row1.Add(this.dataTableTitle);
+        row1.Add(this.whereInput);
+        row1.Add(this.btnBrowseRun);
+        row1.Add(btnExpCsv);
+        pane.Add(row1);
 
+        // 第 2 行：左 CRUD 动作，右分页
+        Flex row2 = Flex.Row().Between().AlignCenter();
+        row2.AddClass("db-bar");
+
+        Flex crudGroup = Flex.Row().AlignCenter();
+        crudGroup.AddClass("db-subbar");
         this.btnAddRow = new Button("新增行").Primary().Small();
+        this.btnAddRow.Icon = "plus";
         this.btnAddRow.Click.Add(() => { this.OpenAddRowDialog(); });
-
-        this.btnEditRow = new Button("编辑行").Ghost().Small();
+        this.btnEditRow = new Button("编辑选中").Ghost().Small();
         this.btnEditRow.Click.Add(() => { this.OpenEditSelectedRowDialog(); });
+        this.btnDeleteRow = new Button("删除选中").Ghost().Small();
+        this.btnDeleteRow.Click.Add(() => { this.PromptDeleteSelectedRow(); });
+        crudGroup.Add(this.btnAddRow);
+        crudGroup.Add(this.btnEditRow);
+        crudGroup.Add(this.btnDeleteRow);
 
-        this.btnDeleteRow = new Button("删除行").Ghost().Small();
-        this.btnDeleteRow.Click.Add(() => { this.DeleteSelectedRow(); });
-
+        Flex pageGroup = Flex.Row().AlignCenter();
+        pageGroup.AddClass("db-subbar");
         this.btnPrevPage = new Button("上一页").Ghost().Small();
         this.btnPrevPage.Click.Add(() => {
             if (this.browsePage > 0) {
@@ -58,20 +69,13 @@ public partial class MainWindow {
             this.browsePage = this.browsePage + 1;
             this.LoadActiveTableRows();
         });
-        Button btnExpCsv = new Button("导出 CSV").Ghost().Small();
-        btnExpCsv.Click.Add(() => { this.ExportResult("csv", this.lastBrowseResult, this.activeTableName); });
+        pageGroup.Add(this.btnPrevPage);
+        pageGroup.Add(this.pageInfoLabel);
+        pageGroup.Add(this.btnNextPage);
 
-        right.Add(this.btnAddRow);
-        right.Add(this.btnEditRow);
-        right.Add(this.btnDeleteRow);
-        right.Add(this.btnPrevPage);
-        right.Add(this.pageInfoLabel);
-        right.Add(this.btnNextPage);
-        right.Add(btnExpCsv);
-
-        bar.Add(left);
-        bar.Add(right);
-        pane.Add(bar);
+        row2.Add(crudGroup);
+        row2.Add(pageGroup);
+        pane.Add(row2);
 
         this.dataGridHost = Panel.Column();
         this.dataGridHost.AddClass("db-grid-host");
@@ -88,51 +92,64 @@ public partial class MainWindow {
 
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-bar");
-        this.structTitle = new Label("表结构、索引与 DDL（选择左侧表查看）");
+        this.structTitle = new Label("选择左侧表查看结构");
         this.structTitle.AddClass("db-side-title");
 
         Flex actions = Flex.Row().AlignCenter();
-        actions.AddClass("db-bar");
-        Button btnNewTbl = new Button("新建表").Primary().Small();
-        btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
+        actions.AddClass("db-subbar");
         Button btnAddCol = new Button("添加字段").Ghost().Small();
         btnAddCol.Click.Add(() => { this.OpenAddColumnDialog(); });
         Button btnAddIdx = new Button("新建索引").Ghost().Small();
         btnAddIdx.Click.Add(() => { this.OpenCreateIndexDialog(); });
-        Button btnDropTbl = new Button("删除当前表").Ghost().Small();
-        btnDropTbl.Click.Add(() => { this.DropActiveTable(); });
-        actions.Add(btnNewTbl);
+        Button btnDropTbl = new Button("删除表").Ghost().Small();
+        btnDropTbl.Click.Add(() => { this.PromptDropActiveTable(); });
+        Button btnNewTbl = new Button("新建表").Primary().Small();
+        btnNewTbl.Icon = "plus";
+        btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
         actions.Add(btnAddCol);
         actions.Add(btnAddIdx);
         actions.Add(btnDropTbl);
+        actions.Add(btnNewTbl);
 
         bar.Add(this.structTitle);
         bar.Add(actions);
         pane.Add(bar);
 
-        Label lCols = new Label("字段定义");
-        lCols.AddClass("db-muted");
-        pane.Add(lCols);
+        // 二级 Tabs：字段 / 索引 / DDL 各自独占全部高度，告别三段挤压
+        this.structSubTabs = new Tabs(Tabs.Line());
+        this.structSubTabs.OptionsSource = "字段定义|索引列表|CREATE DDL";
+        this.structSubTabs.TabChanged.Add(() => { this.ShowStructSubTab(this.structSubTabs.Active()); });
+        pane.Add(this.structSubTabs);
+
         this.structColsHost = Panel.Column();
         this.structColsHost.AddClass("db-grid-host");
         this.structColsHost.Grow();
         pane.Add(this.structColsHost);
 
-        Label lIdx = new Label("索引列表");
-        lIdx.AddClass("db-muted");
-        pane.Add(lIdx);
         this.structIdxHost = Panel.Column();
         this.structIdxHost.AddClass("db-grid-host");
+        this.structIdxHost.Grow();
         pane.Add(this.structIdxHost);
 
-        Label lDdl = new Label("CREATE DDL");
-        lDdl.AddClass("db-muted");
-        pane.Add(lDdl);
+        this.structDdlPane = Panel.Column();
+        this.structDdlPane.Grow();
         this.ddlViewer = new TextArea("DDL 将在此展示...");
         this.ddlViewer.AddClass("db-ddl-box");
-        pane.Add(this.ddlViewer);
+        this.ddlViewer.Grow();
+        this.structDdlPane.Add(this.ddlViewer);
+        pane.Add(this.structDdlPane);
 
+        this.ShowStructSubTab(0);
         return pane;
+    }
+
+    void ShowStructSubTab(int idx) {
+        if (this.structSubTabs == null) { return; }
+        this.structSubTabs.ActiveIndex.Set(idx);
+        this.structColsHost.SetShown(idx == 0);
+        this.structIdxHost.SetShown(idx == 1);
+        this.structDdlPane.SetShown(idx == 2);
+        this.app.RequestRedraw();
     }
 
     void OpenNewConnectionDialog() {
@@ -220,8 +237,7 @@ public partial class MainWindow {
             this.SyncActiveSessionHeader();
             this.SetStatus("已连接 " + profile.name + " · 表 "
                 + Convert.ToString(opened.catalog.tables.Count) + " / 视图 "
-                + Convert.ToString(opened.catalog.views.Count)
-                + " · 活跃连接 " + Convert.ToString(this.sessionMgr.ConnectedCount()) + " 个");
+                + Convert.ToString(opened.catalog.views.Count));
             this.RebuildObjectTree();
             this.RefreshMigrateSessionOptions();
             this.UpdateEditorDefaultHint();
@@ -261,7 +277,7 @@ public partial class MainWindow {
             bool isConnected = sess != null && sess.IsConnected();
             bool isActive = isConnected && this.sessionMgr.activeId == p.id;
 
-            string suffix = isActive ? " ★ 活动中" : (isConnected ? " (已连接)" : "");
+            string suffix = isActive ? " · 活动中" : (isConnected ? " · 已连接" : "");
             string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + p.name + suffix;
             TreeNode connNode = TreeNode.Dir(label, 0, isConnected);
             connNode.payload = "conn:" + p.id;
@@ -364,7 +380,7 @@ public partial class MainWindow {
         this.activeTableName = tableName;
         this.browsePage = 0;
         this.dataTableTitle.Text = tableName;
-        this.structTitle.Text = "对象结构 · " + tableName;
+        this.structTitle.Text = tableName;
         this.ShowWorkspaceTab(0);
         this.LoadActiveTableRows();
         this.LoadActiveTableStructure();
@@ -462,7 +478,7 @@ public partial class MainWindow {
         });
     }
 
-    // ---- 行级 CRUD 操作 ----
+    // ---- 行级 CRUD 操作（删除前强制二次确认） ----
 
     void OpenAddRowDialog() {
         DbSession sess = this.ActiveSession();
@@ -490,7 +506,7 @@ public partial class MainWindow {
         }
         int rowIdx = this.dataGridState != null ? this.dataGridState.HitRow() : -1;
         if (rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
-            this.SetStatus("请先在数据表格中点击选中要编辑的行");
+            this.SetStatus("请先在表格中点击选中要编辑的行");
             return;
         }
         TableMeta meta = sess.catalog.FindObject(this.activeTableName);
@@ -501,7 +517,7 @@ public partial class MainWindow {
         dlg.OpenEdit(this.lastBrowseResult, rowIdx);
     }
 
-    void DeleteSelectedRow() {
+    void PromptDeleteSelectedRow() {
         DbSession sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0 || this.lastBrowseResult == null) {
             this.SetStatus("请先加载表数据并点击选择一行");
@@ -509,7 +525,23 @@ public partial class MainWindow {
         }
         int rowIdx = this.dataGridState != null ? this.dataGridState.HitRow() : -1;
         if (rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
-            this.SetStatus("请先在数据表格中点击选中要删除的行");
+            this.SetStatus("请先在表格中点击选中要删除的行");
+            return;
+        }
+        string preview = this.lastBrowseResult.ColumnCount() > 0
+            ? (this.lastBrowseResult.GetColumnName(0) + " = " + this.lastBrowseResult.GetString(rowIdx, 0))
+            : ("第 " + Convert.ToString(rowIdx + 1) + " 行");
+        this.ConfirmDanger(
+            "确认删除数据行",
+            "即将从表「" + this.activeTableName + "」永久删除记录（" + preview + "），此操作不可撤销。",
+            "确认删除",
+            () => { this.DeleteRowAt(rowIdx); }
+        );
+    }
+
+    void DeleteRowAt(int rowIdx) {
+        DbSession sess = this.ActiveSession();
+        if (sess == null || this.lastBrowseResult == null || rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
             return;
         }
         TableMeta meta = sess.catalog.FindObject(this.activeTableName);
@@ -543,7 +575,7 @@ public partial class MainWindow {
         });
     }
 
-    // ---- 表结构 DDL 操作 ----
+    // ---- 表结构 DDL 操作（删表前强制二次确认） ----
 
     void OpenCreateTableDialog() {
         DbSession sess = this.ActiveSession();
@@ -588,13 +620,24 @@ public partial class MainWindow {
         dlg.OpenCreateIndex(this.activeTableName);
     }
 
-    void DropActiveTable() {
+    void PromptDropActiveTable() {
         DbSession sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0) {
             this.SetStatus("请先选择要删除的表");
             return;
         }
         string tbl = this.activeTableName;
+        this.ConfirmDanger(
+            "确认删除数据表",
+            "即将执行 DROP TABLE 删除表「" + tbl + "」及其全部数据，此操作不可撤销。",
+            "确认删除表",
+            () => { this.DropTableByName(tbl); }
+        );
+    }
+
+    void DropTableByName(string tbl) {
+        DbSession sess = this.ActiveSession();
+        if (sess == null || tbl.Length == 0) { return; }
         string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), tbl);
         this.SetStatus("正在删除表 " + tbl + " ...");
         QueryOutcome outcome = null;
