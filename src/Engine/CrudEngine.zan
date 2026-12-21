@@ -6,8 +6,8 @@ using Zan.Data.Orm;
 
 namespace ZanDBAdmin;
 
-// 强安全参数化 CRUD 引擎：全部写入操作统一走 DbParams + ? 占位符与 Dialect.QuoteIdentifier，
-// 杜绝 SQL 注入，内置只读连接守卫与主键精准定位。
+// 强安全参数化 CRUD 引擎 + Sequel Ace 风格可视化条件筛选构建器：
+// 全部写入统一走 DbParams + ? 占位符与 Dialect.QuoteIdentifier，内置只读连接守卫与主键精准定位。
 public class CrudEngine {
     public static async long CountRowsAsync(DbSession sess, string tableName, string whereClause) {
         if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
@@ -29,7 +29,142 @@ public class CrudEngine {
         return await CrudEngine.CountRowsAsync(sess, tableName, whereClause);
     }
 
-    // 参数化插入单行（跳过空字符串的自增主键占位）。
+    // Sequel Ace 风格可视化筛选条 SQL WHERE 构建（标识符走 Dialect.QuoteIdentifier，字面量严格单引号双写转义）。
+    public static string BuildVisualFilterClause(int providerId, string colName, string op, string rawVal) {
+        string val = rawVal != null ? rawVal.Trim() : "";
+        if (colName == null || colName.Length == 0 || colName == "__RAW__") {
+            return val;
+        }
+        string qCol = Dialect.QuoteIdentifier(providerId, colName);
+        string uOp = op != null ? op.Trim().ToUpper() : "=";
+        if (uOp == "IS NULL") { return qCol + " IS NULL"; }
+        if (uOp == "IS NOT NULL") { return qCol + " IS NOT NULL"; }
+        if (val.Length == 0) { return ""; }
+
+        if (uOp == "CONTAINS" || uOp == "包含") {
+            return qCol + " LIKE " + CrudEngine.QuoteSqlLiteral("%" + val + "%");
+        }
+        if (uOp == "STARTS WITH" || uOp == "开头为") {
+            return qCol + " LIKE " + CrudEngine.QuoteSqlLiteral(val + "%");
+        }
+        if (uOp == "ENDS WITH" || uOp == "结尾为") {
+            return qCol + " LIKE " + CrudEngine.QuoteSqlLiteral("%" + val);
+        }
+        if (uOp == "IN") {
+            List<string> items = val.Split(",");
+            StringBuilder sb = new StringBuilder();
+            int added = 0;
+            for (int i = 0; i < items.Count; i = i + 1) {
+                string it = items[i].Trim();
+                if (it.Length == 0) { continue; }
+                if (added > 0) { sb.Append(", "); }
+                sb.Append(CrudEngine.FormatScalarOrLiteral(it));
+                added = added + 1;
+            }
+            return added > 0 ? (qCol + " IN (" + sb.ToString() + ")") : "";
+        }
+        string sqlOp = "=";
+        if (uOp == "!=" || uOp == "<>" || uOp == ">" || uOp == ">=" || uOp == "<" || uOp == "<=") {
+            sqlOp = uOp;
+        }
+        return qCol + " " + sqlOp + " " + CrudEngine.FormatScalarOrLiteral(val);
+    }
+
+    static string FormatScalarOrLiteral(string v) {
+        if (CrudEngine.IsPureNumber(v)) { return v; }
+        return CrudEngine.QuoteSqlLiteral(v);
+    }
+
+    static bool IsPureNumber(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        int i = 0;
+        if (s[0] == (byte)'-' || s[0] == (byte)'+') { i = 1; }
+        if (i >= s.Length) { return false; }
+        bool seenDot = false;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                if (seenDot) { return false; }
+                seenDot = true;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public static string QuoteSqlLiteral(string s) {
+        if (s == null) { return "''"; }
+        return "'" + s.Replace("'", "''") + "'";
+    }
+
+    // 原地单元格直改（DataTable 双击改值回车即落库，或右键一键设为 NULL）。
+    public static async QueryOutcome UpdateSingleCellAsync(
+            DbSession sess, TableMeta table,
+            List<string> colNames, List<string> origValues, List<bool> origNulls,
+            int targetColIdx, string newValue, bool newIsNull) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (sess == null || !sess.IsConnected()) {
+            return QueryOutcome.Fail("", "未连接数据库", 0L);
+        }
+        if (sess.profile.readOnly) {
+            return QueryOutcome.Fail("", "当前连接为只读模式，已拦截单元格修改", 0L);
+        }
+        if (table == null || colNames == null || targetColIdx < 0 || targetColIdx >= colNames.Count) {
+            return QueryOutcome.Fail("", "无效的目标列", 0L);
+        }
+
+        int p = sess.ProviderId();
+        DbParams prms = new DbParams();
+        if (newIsNull) { prms.AddNull(); }
+        else { prms.Add(newValue != null ? newValue : ""); }
+
+        string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origValues, origNulls, prms);
+        if (whereSql.Length == 0) {
+            return QueryOutcome.Fail("", "无法构建安全的行定位 WHERE 条件", 0L);
+        }
+        string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.name)
+            + " SET " + Dialect.QuoteIdentifier(p, colNames[targetColIdx]) + " = ?"
+            + " WHERE " + whereSql;
+        try {
+            int affected = await sess.sqlConn.ExecuteAsync(sql, prms);
+            return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public static QueryOutcome UpdateSingleCellSync(
+            DbSession sess, TableMeta table,
+            List<string> colNames, List<string> origValues, List<bool> origNulls,
+            int targetColIdx, string newValue, bool newIsNull) {
+        return await CrudEngine.UpdateSingleCellAsync(sess, table, colNames, origValues, origNulls, targetColIdx, newValue, newIsNull);
+    }
+
+    // 清空整表数据（带只读守卫）。
+    public static async QueryOutcome ClearTableAsync(DbSession sess, string tableName) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (sess == null || !sess.IsConnected()) {
+            return QueryOutcome.Fail("", "未连接数据库", 0L);
+        }
+        if (sess.profile.readOnly) {
+            return QueryOutcome.Fail("", "当前连接为只读模式，已拦截清空表操作", 0L);
+        }
+        string sql = "DELETE FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
+        try {
+            int affected = await sess.sqlConn.ExecuteAsync(sql);
+            return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public static QueryOutcome ClearTableSync(DbSession sess, string tableName) {
+        return await CrudEngine.ClearTableAsync(sess, tableName);
+    }
+
+    // 参数化插入单行。
     public static async QueryOutcome InsertRowAsync(
             DbSession sess, TableMeta table, List<string> colNames,
             List<string> values, List<bool> isNullFlags) {
@@ -180,7 +315,6 @@ public class CrudEngine {
             int providerId, TableMeta table,
             List<string> colNames, List<string> origValues, List<bool> origNulls,
             DbParams prms) {
-        // 先找主键列索引
         List<int> keyIndices = new List<int>();
         if (table != null) {
             for (int i = 0; i < colNames.Count; i = i + 1) {
@@ -193,7 +327,6 @@ public class CrudEngine {
                 }
             }
         }
-        // 无显式主键时使用全列原值匹配
         if (keyIndices.Count == 0) {
             for (int i = 0; i < colNames.Count; i = i + 1) {
                 keyIndices.Add(i);

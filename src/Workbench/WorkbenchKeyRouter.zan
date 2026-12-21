@@ -12,6 +12,7 @@ namespace ZanDBAdmin;
 // - Cmd/Ctrl + T           新建独立查询 Tab
 // - Cmd/Ctrl + R           刷新当前表数据 / 元数据
 // - Tab（编辑器聚焦且有候选） 直接采纳首项确定性自动补全
+[ThreadSafe]
 public class WorkbenchKeyRouter : IKeyRouter {
     MainWindow win;
 

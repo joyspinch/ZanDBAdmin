@@ -7,7 +7,8 @@ using Zan.Data.Redis;
 
 namespace ZanDBAdmin;
 
-// 活跃数据库会话：统一管理 SQL (IDbConnection) 与 Redis (RedisClient) 的连接、执行与释放。
+// 活跃数据库会话：统一管理 SQL (IDbConnection) 与 Redis (RedisClient) 的连接、执行与多类型键值检视。
+[ThreadSafe]
 public partial class DbSession {
     public ConnectionProfile profile;
     public IDbConnection sqlConn = null;
@@ -45,11 +46,14 @@ public partial class DbSession {
         }
     }
 
-    // 供后台工作线程（UiWorkQueue）调用的同步包装。
+    // 供后台串行工作线程（UiWorkQueue）调用的同步包装。
     public bool ConnectSync() { return await this.ConnectAsync(); }
     public QueryOutcome RunCommandSync(string text) { return await this.RunCommandAsync(text); }
     public QueryOutcome BrowseTableSync(string tableName, string whereClause, int limit, int offset) {
         return await this.BrowseTableAsync(tableName, whereClause, limit, offset);
+    }
+    public QueryOutcome InspectRedisKeySync(string key) {
+        return await this.InspectRedisKeyAsync(key);
     }
 
     // 统一执行入口：自动识别 Redis 命令 vs SQL 查询/DML/DDL，带只读保护与毫秒计时。
@@ -92,7 +96,7 @@ public partial class DbSession {
         if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
             return QueryOutcome.Fail("", "当前会话不支持 SQL 表浏览", 0L);
         }
-        if (limit <= 0) { limit = 200; }
+        if (limit <= 0) { limit = 100; }
         if (offset < 0) { offset = 0; }
         int p = this.ProviderId();
         string qTable = Dialect.QuoteIdentifier(p, tableName);
@@ -118,6 +122,69 @@ public partial class DbSession {
         } catch (Exception ex) {
             long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Fail(sql, ex.Message, dtErr);
+        }
+    }
+
+    // Redis 智能多类型键值检视器（自动探测 TYPE 与 TTL，杜绝盲发 GET 触发 WRONGTYPE）。
+    public async QueryOutcome InspectRedisKeyAsync(string key) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine) || key == null || key.Length == 0) {
+            return QueryOutcome.Fail("", "Redis 未连接或 Key 为空", 0L);
+        }
+        try {
+            RedisReply typeRep = await this.redisClient.CommandAsync("TYPE", key);
+            string ktype = typeRep != null ? typeRep.AsString().ToLower() : "string";
+            RedisReply ttlRep = await this.redisClient.CommandAsync("TTL", key);
+            long ttl = ttlRep != null ? ttlRep.integer64 : -1L;
+            string ttlText = ttl < 0L ? "永不过期" : (Convert.ToString(ttl) + "s");
+
+            if (ktype == "hash") {
+                RedisReply hrep = await this.redisClient.CommandAsync("HGETALL", key);
+                DbResult tbl = DbSession.RedisReplyToTable("HGETALL", hrep);
+                return QueryOutcome.Redis("HGETALL " + key + "  [hash · TTL: " + ttlText + "]",
+                    DbSession.FormatRedisReply(hrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (ktype == "list") {
+                RedisReply lrep = await this.redisClient.CommandAsync("LRANGE", key, "0", "199");
+                DbResult tbl = DbSession.RedisReplyToTable("LRANGE", lrep);
+                return QueryOutcome.Redis("LRANGE " + key + " 0 199  [list · TTL: " + ttlText + "]",
+                    DbSession.FormatRedisReply(lrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (ktype == "set") {
+                RedisReply srep = await this.redisClient.CommandAsync("SMEMBERS", key);
+                DbResult tbl = DbSession.RedisReplyToTable("SMEMBERS", srep);
+                return QueryOutcome.Redis("SMEMBERS " + key + "  [set · TTL: " + ttlText + "]",
+                    DbSession.FormatRedisReply(srep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (ktype == "zset") {
+                List<string> zargs = new List<string>();
+                zargs.Add("ZRANGE");
+                zargs.Add(key);
+                zargs.Add("0");
+                zargs.Add("199");
+                zargs.Add("WITHSCORES");
+                RedisReply zrep = await this.redisClient.CommandAsync(zargs);
+                DbResult tbl = DbSession.RedisReplyToTable("HGETALL", zrep);
+                return QueryOutcome.Redis("ZRANGE " + key + " 0 199 WITHSCORES  [zset · TTL: " + ttlText + "]",
+                    DbSession.FormatRedisReply(zrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            RedisReply grep = await this.redisClient.CommandAsync("GET", key);
+            DbResult gtbl = new DbResult();
+            gtbl.SetColumnCount(4);
+            gtbl.AddColumnName("Key");
+            gtbl.AddColumnName("Type");
+            gtbl.AddColumnName("TTL");
+            gtbl.AddColumnName("Value");
+            List<string> grow = new List<string>();
+            grow.Add(key);
+            grow.Add(ktype);
+            grow.Add(ttlText);
+            grow.Add(grep != null && !grep.IsNil() ? grep.AsString() : "(nil)");
+            gtbl.AddRow(grow);
+            return QueryOutcome.Redis("GET " + key, DbSession.FormatRedisReply(grep, 0), gtbl,
+                DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("INSPECT " + key, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 
@@ -199,7 +266,6 @@ public partial class DbSession {
         return sql.Substring(start, i - start).ToUpper();
     }
 
-    // 支持带双引号/单引号的 Redis CLI 参数切分。
     public static List<string> TokenizeRedisCommand(string line) {
         List<string> args = new List<string>();
         if (line == null) { return args; }
@@ -263,8 +329,8 @@ public partial class DbSession {
         string u = cmdName.ToUpper();
         if (r.kind == RedisReply.ARRAY && (u == "HGETALL" || u == "CONFIG")) {
             res.SetColumnCount(2);
-            res.AddColumnName("Field");
-            res.AddColumnName("Value");
+            res.AddColumnName("Field / Member");
+            res.AddColumnName("Value / Score");
             int n = r.Count();
             for (int i = 0; i + 1 < n; i = i + 2) {
                 List<string> row = new List<string>();

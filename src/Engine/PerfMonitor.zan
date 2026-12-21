@@ -8,19 +8,34 @@ using Zan.Data.Redis;
 namespace ZanDBAdmin;
 
 // 跨引擎实时性能监测与本地查询剖析器（SQLite / MySQL / PG / SQL Server / Redis + EXPLAIN 执行计划）。
+[ThreadSafe]
 public class PerfMonitor {
     public List<QueryProfileEntry> entries = new List<QueryProfileEntry>();
     public long slowThresholdMs = 100L;
 
     public PerfMonitor() { }
 
+    public void ClearEntries() {
+        lock (this) {
+            this.entries.Clear();
+        }
+    }
+
     public void Record(string engineName, string sql, long elapsedMs, int rowCount, bool ok) {
-        string clean = sql != null ? sql.Trim() : "";
-        if (clean.Length > 240) { clean = clean.Substring(0, 240) + "..."; }
-        this.entries.Insert(0, new QueryProfileEntry(
-            DateTime.GetCurrentUnixMilliseconds(), engineName, clean, elapsedMs, rowCount, ok));
-        while (this.entries.Count > 500) {
-            this.entries.RemoveAt(this.entries.Count - 1);
+        string clean = sql != null ? sql.Replace("\r", " ").Replace("\n", " ").Trim() : "";
+        if (clean.Length > 220) { clean = clean.Substring(0, 220) + "..."; }
+        QueryProfileEntry entry = new QueryProfileEntry(
+            DateTime.GetCurrentUnixMilliseconds(),
+            engineName != null ? engineName : "",
+            clean,
+            elapsedMs,
+            rowCount,
+            ok);
+        lock (this) {
+            this.entries.Insert(0, entry);
+            while (this.entries.Count > 500) {
+                this.entries.RemoveAt(this.entries.Count - 1);
+            }
         }
     }
 
@@ -95,7 +110,13 @@ public class PerfMonitor {
     }
 
     void FillLocalProfilerStats(PerfSnapshot snap) {
-        int n = this.entries.Count;
+        List<QueryProfileEntry> snapshot = new List<QueryProfileEntry>();
+        lock (this) {
+            for (int i = 0; i < this.entries.Count; i = i + 1) {
+                snapshot.Add(this.entries[i]);
+            }
+        }
+        int n = snapshot.Count;
         snap.totalQueriesLocal = (long)n;
         long sum = 0L;
         long maxMs = 0L;
@@ -111,7 +132,7 @@ public class PerfMonitor {
         logTbl.AddColumnName("SQL / 命令");
 
         for (int i = 0; i < n; i = i + 1) {
-            QueryProfileEntry e = this.entries[i];
+            QueryProfileEntry e = snapshot[i];
             sum = sum + e.elapsedMs;
             if (e.elapsedMs > maxMs) { maxMs = e.elapsedMs; }
             if (e.elapsedMs >= this.slowThresholdMs) { slowCnt = slowCnt + 1L; }
@@ -121,8 +142,8 @@ public class PerfMonitor {
             row.Add(e.ok ? (e.elapsedMs >= this.slowThresholdMs ? "SLOW" : "OK") : "ERR");
             row.Add(Convert.ToString(e.elapsedMs));
             row.Add(Convert.ToString(e.rowCount));
-            row.Add(e.engineName);
-            row.Add(e.sql);
+            row.Add(e.engineName != null ? e.engineName : "");
+            row.Add(e.sql != null ? e.sql : "");
             logTbl.AddRow(row);
         }
 
@@ -136,7 +157,6 @@ public class PerfMonitor {
     static long ComputeP95(List<long> vals) {
         int n = vals.Count;
         if (n == 0) { return 0L; }
-        // 插入排序
         for (int i = 1; i < n; i = i + 1) {
             long cur = vals[i];
             int j = i - 1;
@@ -151,14 +171,14 @@ public class PerfMonitor {
         return vals[idx];
     }
 
-    static async void CollectSqliteAsync(DbSession sess, PerfSnapshot snap) {
+    static async bool CollectSqliteAsync(DbSession sess, PerfSnapshot snap) {
         snap.activeConnections = 1;
         long pageCount = 0L;
         long pageSize = 4096L;
         long freelist = 0L;
         string journal = "delete";
-        string cacheSize = "";
-        string syncMode = "";
+        string cacheSize = "-2000";
+        string syncMode = "2";
 
         try {
             DbResult r1 = await sess.sqlConn.QueryAsync("PRAGMA page_count");
@@ -172,13 +192,26 @@ public class PerfMonitor {
             DbResult r3 = await sess.sqlConn.QueryAsync("PRAGMA freelist_count");
             if (r3 != null && r3.RowCount() > 0) { freelist = r3.GetLong(0, 0); }
         } catch (Exception e) { }
-        try { journal = await sess.sqlConn.ExecuteScalarAsync("PRAGMA journal_mode"); } catch (Exception e) { }
-        try { cacheSize = await sess.sqlConn.ExecuteScalarAsync("PRAGMA cache_size"); } catch (Exception e) { }
-        try { syncMode = await sess.sqlConn.ExecuteScalarAsync("PRAGMA synchronous"); } catch (Exception e) { }
+        try {
+            DbResult r4 = await sess.sqlConn.QueryAsync("PRAGMA journal_mode");
+            if (r4 != null && r4.RowCount() > 0) { journal = r4.GetString(0, 0); }
+        } catch (Exception e) { }
+        try {
+            DbResult r5 = await sess.sqlConn.QueryAsync("PRAGMA cache_size");
+            if (r5 != null && r5.RowCount() > 0) { cacheSize = r5.GetString(0, 0); }
+        } catch (Exception e) { }
+        try {
+            DbResult r6 = await sess.sqlConn.QueryAsync("PRAGMA synchronous");
+            if (r6 != null && r6.RowCount() > 0) { syncMode = r6.GetString(0, 0); }
+        } catch (Exception e) { }
+
+        if (journal == null || journal.Length == 0) { journal = "delete"; }
+        if (cacheSize == null) { cacheSize = ""; }
+        if (syncMode == null) { syncMode = ""; }
 
         long totalBytes = pageCount * pageSize;
         snap.memoryOrSize = PerfMonitor.FormatBytes(totalBytes);
-        snap.throughputText = "Journal: " + journal + " · Page: " + Convert.ToString(pageSize) + "B";
+        snap.throughputText = "Journal: " + journal + " · " + Convert.ToString(pageSize) + "B";
         snap.statusSummary = "SQLite 健康 · 文件 " + snap.memoryOrSize + " · 空闲页 " + Convert.ToString(freelist);
 
         DbResult kv = new DbResult();
@@ -194,7 +227,6 @@ public class PerfMonitor {
         PerfMonitor.AddKv(kv, "同步级别 (synchronous)", syncMode);
         snap.metricsTable = kv;
 
-        // 统计每张表的实时行数作为对象热力表
         DbResult tblStats = new DbResult();
         tblStats.SetColumnCount(4);
         tblStats.AddColumnName("表名");
@@ -214,9 +246,10 @@ public class PerfMonitor {
             }
         }
         snap.sessionsTable = tblStats;
+        return true;
     }
 
-    static async void CollectMySqlAsync(DbSession sess, PerfSnapshot snap) {
+    static async bool CollectMySqlAsync(DbSession sess, PerfSnapshot snap) {
         Dictionary<string, string> st = new Dictionary<string, string>();
         try {
             DbResult r = await sess.sqlConn.QueryAsync(
@@ -267,9 +300,10 @@ public class PerfMonitor {
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
         }
+        return true;
     }
 
-    static async void CollectPgAsync(DbSession sess, PerfSnapshot snap) {
+    static async bool CollectPgAsync(DbSession sess, PerfSnapshot snap) {
         try {
             DbResult r = await sess.sqlConn.QueryAsync(
                 "SELECT numbackends, xact_commit, xact_rollback, blks_read, blks_hit, deadlocks FROM pg_stat_database WHERE datname = current_database()");
@@ -308,9 +342,10 @@ public class PerfMonitor {
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
         }
+        return true;
     }
 
-    static async void CollectSqlServerAsync(DbSession sess, PerfSnapshot snap) {
+    static async bool CollectSqlServerAsync(DbSession sess, PerfSnapshot snap) {
         try {
             DbResult r = await sess.sqlConn.QueryAsync(
                 "SELECT session_id, login_name, status, cpu_time, reads, writes FROM sys.dm_exec_sessions WHERE is_user_process = 1");
@@ -321,9 +356,10 @@ public class PerfMonitor {
             snap.sessionsTable = DbResult.Empty();
         }
         snap.metricsTable = PerfMonitor.BuildSingleKv("Active User Sessions", Convert.ToString(snap.activeConnections));
+        return true;
     }
 
-    static async void CollectRedisAsync(DbSession sess, PerfSnapshot snap) {
+    static async bool CollectRedisAsync(DbSession sess, PerfSnapshot snap) {
         Dictionary<string, string> info = new Dictionary<string, string>();
         try {
             RedisReply rep = await sess.redisClient.CommandAsync("INFO");
@@ -368,6 +404,7 @@ public class PerfMonitor {
         PerfMonitor.AddKv(kv, "uptime_in_seconds", PerfMonitor.DictGet(info, "uptime_in_seconds", "0"));
         snap.metricsTable = kv;
         snap.sessionsTable = DbResult.Empty();
+        return true;
     }
 
     static DbResult BuildSingleKv(string k, string v) {
@@ -381,7 +418,7 @@ public class PerfMonitor {
 
     static void AddKv(DbResult kv, string k, string v) {
         List<string> r = new List<string>();
-        r.Add(k);
+        r.Add(k != null ? k : "");
         r.Add(v != null ? v : "");
         kv.AddRow(r);
     }

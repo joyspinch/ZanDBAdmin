@@ -7,9 +7,10 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // 可视化表设计器弹窗：支持新建表（动态增删列 + 实时跨方言 DDL 预览）、添加字段与创建索引（FormGroup 对齐）。
+[ThreadSafe]
 public class TableDesignerDialog {
     App app;
-    UiWorkQueue workQueue;
+    WorkbenchTaskQueue workQueue;
     DbSession session;
     Action<string> onDone;
 
@@ -26,7 +27,7 @@ public class TableDesignerDialog {
     Label statusLabel;
     Button execBtn;
 
-    public TableDesignerDialog(App app, UiWorkQueue workQueue, DbSession session, Action<string> onDone) {
+    public TableDesignerDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, Action<string> onDone) {
         this.app = app;
         this.workQueue = workQueue;
         this.session = session;

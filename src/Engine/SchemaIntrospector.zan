@@ -87,8 +87,17 @@ public class SchemaIntrospector {
             string ddl = r.GetString(i, 2);
             TableMeta t = new TableMeta(name, tp == "VIEW" ? "VIEW" : "TABLE");
             t.ddl = ddl;
-            // 预加载 SQLite 列结构（本地零网络开销，让自动补全开箱即全表列感知）
+            // 预加载 SQLite 列结构与实时行数（本地微秒级，让对象树显示表行数、补全开箱全表感知）
             await SchemaIntrospector.LoadSqliteTableDetailAsync(session, t);
+            if (t.kind == "TABLE") {
+                try {
+                    string qTbl = Dialect.QuoteIdentifier(DbProvider.SQLite, name);
+                    DbResult cntRes = await session.sqlConn.QueryAsync("SELECT COUNT(*) FROM " + qTbl);
+                    if (cntRes != null && cntRes.RowCount() > 0) {
+                        t.rowCountEstimate = cntRes.GetLong(0, 0);
+                    }
+                } catch (Exception ce) { }
+            }
             t.detailLoaded = true;
             cat.AddTable(t);
         }

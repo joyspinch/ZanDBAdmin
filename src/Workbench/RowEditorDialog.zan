@@ -8,9 +8,10 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // 行级数据新增 / 编辑弹窗（参数化 CrudEngine 写入，支持逐列 NULL 标记与只读保护）。
+[ThreadSafe]
 public class RowEditorDialog {
     App app;
-    UiWorkQueue workQueue;
+    WorkbenchTaskQueue workQueue;
     DbSession session;
     TableMeta tableMeta;
     Action<QueryOutcome> onDone;
@@ -26,7 +27,7 @@ public class RowEditorDialog {
     Label statusLabel;
     Button submitBtn;
 
-    public RowEditorDialog(App app, UiWorkQueue workQueue, DbSession session, TableMeta tableMeta, Action<QueryOutcome> onDone) {
+    public RowEditorDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, TableMeta tableMeta, Action<QueryOutcome> onDone) {
         this.app = app;
         this.workQueue = workQueue;
         this.session = session;

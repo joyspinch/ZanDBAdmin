@@ -1,0 +1,49 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关与每页行数）。
+[ThreadSafe]
+public class UiPrefsStore {
+    public string skinName = "obsidian";
+    public bool inspectorOpen = true;
+    public int pageSize = 100;
+
+    public UiPrefsStore() { }
+
+    public static UiPrefsStore Load(string baseDir) {
+        UiPrefsStore p = new UiPrefsStore();
+        if (baseDir == null || baseDir.Length == 0) { return p; }
+        string path = baseDir + "/ui_prefs.json";
+        if (!File.Exists(path)) { return p; }
+        try {
+            JsonValue doc = JsonValue.Parse(File.ReadAllText(path));
+            if (doc != null && doc.IsObject()) {
+                string s = doc.Str("skinName", "obsidian");
+                if (s != null && s.Length > 0) { p.skinName = s; }
+                p.inspectorOpen = doc.Bool("inspectorOpen", true);
+                int ps = doc.Int("pageSize", 100);
+                if (ps == 50 || ps == 100 || ps == 200 || ps == 500) {
+                    p.pageSize = ps;
+                }
+            }
+        } catch (Exception e) { }
+        return p;
+    }
+
+    public void Save(string baseDir) {
+        if (baseDir == null || baseDir.Length == 0) { return; }
+        try {
+            if (!Directory.Exists(baseDir)) {
+                Directory.CreateDirectoryRecursive(baseDir);
+            }
+            JsonValue doc = JsonValue.NewObject();
+            doc.PutStr("skinName", this.skinName != null && this.skinName.Length > 0 ? this.skinName : "obsidian");
+            doc.PutBool("inspectorOpen", this.inspectorOpen);
+            doc.PutInt("pageSize", this.pageSize > 0 ? this.pageSize : 100);
+            File.WriteAllText(baseDir + "/ui_prefs.json", JsonSerializer.SerializePretty(doc));
+        } catch (Exception e) { }
+    }
+}

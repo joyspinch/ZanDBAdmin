@@ -4,6 +4,7 @@ using Zan.Data;
 namespace ZanDBAdmin;
 
 // 单个独立 SQL / Redis 查询页签的状态快照（支持多查询标签页无缝切换不丢失文本与结果集）。
+[ThreadSafe]
 public class QueryTabModel {
     public string title = "查询 1";
     public string sql = "";

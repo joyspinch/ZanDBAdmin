@@ -1,0 +1,38 @@
+using System;
+using Zan.Gui;
+
+namespace ZanDBAdmin;
+
+// 主线程帧间确定性调度队列：
+// 先让当前帧完成“执行中 / 连接中”状态绘制，再在下一事件循环节拍于主线程执行数据库 I/O 与界面更新，
+// 从根源上杜绝后台工作线程与 60FPS UI 渲染线程并发 retain/release 非原子引用计数对象（App、闭包捕获盒、string、DbResult）。
+public class WorkbenchTaskQueue {
+    public WorkbenchTaskQueue() { }
+
+    public void Submit(App owner, Action work, Action<Exception> completed) {
+        if (work == null) { return; }
+        if (owner != null) {
+            bool posted = owner.TryPost(() => {
+                Exception failure = null;
+                try {
+                    work();
+                } catch (Exception ex) {
+                    failure = ex;
+                }
+                if (completed != null) {
+                    completed(failure);
+                }
+            });
+            if (posted) { return; }
+        }
+        Exception err = null;
+        try {
+            work();
+        } catch (Exception ex) {
+            err = ex;
+        }
+        if (completed != null) {
+            completed(err);
+        }
+    }
+}

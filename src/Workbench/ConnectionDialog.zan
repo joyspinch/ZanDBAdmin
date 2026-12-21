@@ -7,9 +7,10 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // 新建/编辑数据库连接对话框（FormGroup 自动对齐 + 密码掩码 + 11 种引擎动态字段 + 异步测试连接）。
+[ThreadSafe]
 public class ConnectionDialog {
     App app;
-    UiWorkQueue workQueue;
+    WorkbenchTaskQueue workQueue;
     Action<ConnectionProfile> onSave;
     ConnectionProfile editing;
     Modal modal;
@@ -43,7 +44,7 @@ public class ConnectionDialog {
 
     List<int> engineIds;
 
-    public ConnectionDialog(App app, UiWorkQueue workQueue, Action<ConnectionProfile> onSave) {
+    public ConnectionDialog(App app, WorkbenchTaskQueue workQueue, Action<ConnectionProfile> onSave) {
         this.app = app;
         this.workQueue = workQueue;
         this.onSave = onSave;

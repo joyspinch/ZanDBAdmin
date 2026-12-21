@@ -7,8 +7,8 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // MainWindow 性能监测与查询剖析面板分片：
-// - 顶部 Grid.Of(3) 标准 Card 指标网格（Eyebrow + Huge 核心数）
-// - 下方二级 Tabs 切换 3 张 DataTable，彻底消除外层 ScrollColumn 与内层表格的嵌套滚动冲突
+// - 顶部双行三列等宽商业级标准 Card 指标栏（Eyebrow + Huge 核心指标）
+// - 下方二级 Tabs 驱动单一可见 DataTable 宿主，避免向隐藏容器同时挂载多张表格
 public partial class MainWindow {
     Label monSummaryLabel;
     Label kpiConnsVal;
@@ -19,9 +19,8 @@ public partial class MainWindow {
     Label kpiSlowVal;
     Button btnMonRefresh;
     Tabs monSubTabs;
-    Panel monMetricsHost;
-    Panel monSessionsHost;
-    Panel monSlowHost;
+    Panel monGridHost;
+    PerfSnapshot lastPerfSnapshot = null;
 
     Panel BuildMonitorPane() {
         Panel pane = Panel.Column();
@@ -38,7 +37,7 @@ public partial class MainWindow {
         right.AddClass("db-subbar");
         Button btnClearLog = new Button("清空剖析").Ghost().Small();
         btnClearLog.Click.Add(() => {
-            this.perfMonitor.entries.Clear();
+            this.perfMonitor.ClearEntries();
             this.RefreshPerfMonitor();
         });
         this.btnMonRefresh = new Button("采集指标").Primary().Small();
@@ -51,61 +50,64 @@ public partial class MainWindow {
         bar.Add(right);
         pane.Add(bar);
 
-        // 2x3 商业级 KPI 指标卡网格（标准 Card，自动跟随 12 套皮肤材质）
-        Grid kpiGrid = Grid.Of(3);
-        kpiGrid.MinColumn(190);
-        kpiGrid.AddClass("db-kpi-grid");
-        this.kpiConnsVal = this.AddKpiCard(kpiGrid, "活跃连接");
-        this.kpiMemVal = this.AddKpiCard(kpiGrid, "内存 / 库体积");
-        this.kpiHitVal = this.AddKpiCard(kpiGrid, "缓存命中率");
-        this.kpiTpsVal = this.AddKpiCard(kpiGrid, "吞吐 / 模式");
-        this.kpiLatencyVal = this.AddKpiCard(kpiGrid, "本地均值 / P95");
-        this.kpiSlowVal = this.AddKpiCard(kpiGrid, "慢查询 (>=100ms)");
-        pane.Add(kpiGrid);
+        // 2x3 商业级等宽 KPI 指标卡（标准 Card，自动跟随 12 套皮肤材质）
+        Flex kpiRow1 = Flex.Row();
+        kpiRow1.AddClass("db-kpi-grid");
+        this.kpiConnsVal = this.AddKpiCard(kpiRow1, "活跃连接");
+        this.kpiMemVal = this.AddKpiCard(kpiRow1, "内存 / 库体积");
+        this.kpiHitVal = this.AddKpiCard(kpiRow1, "缓存命中率");
+        pane.Add(kpiRow1);
 
-        // 二级 Tabs：每张表独占全部剩余高度，无双层滚动冲突
+        Flex kpiRow2 = Flex.Row();
+        kpiRow2.AddClass("db-kpi-grid");
+        this.kpiTpsVal = this.AddKpiCard(kpiRow2, "吞吐 / 模式");
+        this.kpiLatencyVal = this.AddKpiCard(kpiRow2, "本地均值 / P95");
+        this.kpiSlowVal = this.AddKpiCard(kpiRow2, "慢查询 (>=100ms)");
+        pane.Add(kpiRow2);
+
         this.monSubTabs = new Tabs(Tabs.Line());
         this.monSubTabs.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志";
         this.monSubTabs.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs.Active()); });
         pane.Add(this.monSubTabs);
 
-        this.monMetricsHost = Panel.Column();
-        this.monMetricsHost.AddClass("db-grid-host");
-        this.monMetricsHost.Grow();
-        pane.Add(this.monMetricsHost);
+        this.monGridHost = Panel.Column();
+        this.monGridHost.AddClass("db-grid-host");
+        this.monGridHost.Grow();
+        pane.Add(this.monGridHost);
 
-        this.monSessionsHost = Panel.Column();
-        this.monSessionsHost.AddClass("db-grid-host");
-        this.monSessionsHost.Grow();
-        pane.Add(this.monSessionsHost);
-
-        this.monSlowHost = Panel.Column();
-        this.monSlowHost.AddClass("db-grid-host");
-        this.monSlowHost.Grow();
-        pane.Add(this.monSlowHost);
-
-        this.ShowMonitorSubTab(0);
         return pane;
     }
 
     void ShowMonitorSubTab(int idx) {
         if (this.monSubTabs == null) { return; }
         this.monSubTabs.ActiveIndex.Set(idx);
-        this.monMetricsHost.SetShown(idx == 0);
-        this.monSessionsHost.SetShown(idx == 1);
-        this.monSlowHost.SetShown(idx == 2);
+        this.MountCurrentMonitorGrid(idx);
         this.app.RequestRedraw();
     }
 
-    Label AddKpiCard(Grid grid, string title) {
+    void MountCurrentMonitorGrid(int idx) {
+        if (this.lastPerfSnapshot == null || this.monGridHost == null) { return; }
+        DbResult target = null;
+        if (idx == 0) { target = this.lastPerfSnapshot.metricsTable; }
+        else if (idx == 1) { target = this.lastPerfSnapshot.sessionsTable; }
+        else { target = this.lastPerfSnapshot.slowLogTable; }
+        if (target != null) {
+            this.MountGrid(this.monGridHost, target, false);
+        } else {
+            this.ClearHost(this.monGridHost);
+        }
+    }
+
+    Label AddKpiCard(Control rowHost, string title) {
         Card card = new Card();
+        card.Grow();
         Label t = new Label(title);
         t.AddClass("db-eyebrow");
         Label v = new Label("-");
         v.AddClass("db-kpi-val");
         card.Add(t);
         card.Add(v);
-        grid.Add(card);
+        rowHost.Add(card);
         return v;
     }
 
@@ -126,27 +128,22 @@ public partial class MainWindow {
                 return;
             }
             if (snap == null) { return; }
-            this.monSummaryLabel.Text = snap.engineLabel + " · " + snap.statusSummary;
+            this.lastPerfSnapshot = snap;
+            this.monSummaryLabel.Text = (snap.engineLabel != null ? snap.engineLabel : "")
+                + " · " + (snap.statusSummary != null ? snap.statusSummary : "");
             this.kpiConnsVal.Text = Convert.ToString(snap.activeConnections);
-            this.kpiMemVal.Text = snap.memoryOrSize;
+            this.kpiMemVal.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
             this.kpiHitVal.Text = snap.CacheHitText();
-            this.kpiTpsVal.Text = snap.throughputText;
+            this.kpiTpsVal.Text = (snap.throughputText != null && snap.throughputText.Length > 0) ? snap.throughputText : "-";
 
             long avgTenths = (long)(snap.avgLatencyMs * 10.0 + 0.5);
             string avgStr = Convert.ToString(avgTenths / 10L) + "." + Convert.ToString(avgTenths % 10L) + "ms";
             this.kpiLatencyVal.Text = avgStr + " / " + Convert.ToString(snap.p95LatencyMs) + "ms";
             this.kpiSlowVal.Text = Convert.ToString(snap.slowQueryCount) + " / " + Convert.ToString(snap.totalQueriesLocal);
 
-            if (snap.metricsTable != null) {
-                this.MountGrid(this.monMetricsHost, snap.metricsTable, false);
-            }
-            if (snap.sessionsTable != null) {
-                this.MountGrid(this.monSessionsHost, snap.sessionsTable, false);
-            }
-            if (snap.slowLogTable != null) {
-                this.MountGrid(this.monSlowHost, snap.slowLogTable, false);
-            }
-            this.SetStatus("性能采集完成 · " + snap.statusSummary);
+            int activeSub = this.monSubTabs != null ? this.monSubTabs.Active() : 0;
+            this.MountCurrentMonitorGrid(activeSub);
+            this.SetStatus("性能采集完成 · " + (snap.statusSummary != null ? snap.statusSummary : ""));
             this.app.RequestRedraw();
         });
     }

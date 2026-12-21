@@ -5,9 +5,16 @@ using Zan.Gui.DataTable;
 
 namespace ZanDBAdmin;
 
-// 将 Zan.Data.DbResult 零拷贝桥接到 Zan.Gui.DataTable 的虚拟数据源（支持百万级虚拟滚动、排序、筛选与 NULL 标记）。
-public class DbResultRowSource : BackgroundVirtualSource {
+// 商业级同步内存表数据源（直接继承 DataSource，零后台线程字符串争用）：
+// - 支持数值列自动识别与右对齐排序；
+// - 支持 DataTable 双击单元格原地内联编辑（SetCell 乐观更新本地覆盖层并异步落库，失败可回滚）；
+// - 清晰区分 SQL NULL 与空字符串。
+[ThreadSafe]
+public class DbResultRowSource : DataSource {
     public DbResult data;
+    public Action<int, int, string> onInlineEdit = null;
+    Dictionary<string, string> cellOverrides = new Dictionary<string, string>();
+    Dictionary<string, bool> nullOverrides = new Dictionary<string, bool>();
 
     public DbResultRowSource(DbResult data) {
         this.data = data != null ? data : DbResult.Empty();
@@ -15,10 +22,49 @@ public class DbResultRowSource : BackgroundVirtualSource {
 
     public void SetData(DbResult next) {
         this.data = next != null ? next : DbResult.Empty();
+        this.cellOverrides.Clear();
+        this.nullOverrides.Clear();
     }
 
-    protected override DataSource CreateOrderReader() {
-        return new DbResultRowSource(this.data);
+    static string KeyOf(int row, int col) {
+        return Convert.ToString(row) + ":" + Convert.ToString(col);
+    }
+
+    public bool IsCellNull(int row, int col) {
+        string k = DbResultRowSource.KeyOf(row, col);
+        bool ovNull = false;
+        if (this.nullOverrides.TryGetValue(k, out ovNull)) {
+            return ovNull;
+        }
+        if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
+            return false;
+        }
+        return this.data.IsNull(row, col);
+    }
+
+    public string RawValue(int row, int col) {
+        if (this.IsCellNull(row, col)) { return ""; }
+        string k = DbResultRowSource.KeyOf(row, col);
+        string ov = "";
+        if (this.cellOverrides.TryGetValue(k, out ov)) {
+            return ov;
+        }
+        if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
+            return "";
+        }
+        return this.data.GetString(row, col);
+    }
+
+    public void ApplyLocalOverride(int row, int col, string val, bool isNull) {
+        string k = DbResultRowSource.KeyOf(row, col);
+        this.nullOverrides[k] = isNull;
+        this.cellOverrides[k] = isNull ? "" : (val != null ? val : "");
+    }
+
+    public void ClearOverride(int row, int col) {
+        string k = DbResultRowSource.KeyOf(row, col);
+        if (this.nullOverrides.ContainsKey(k)) { this.nullOverrides.Remove(k); }
+        if (this.cellOverrides.ContainsKey(k)) { this.cellOverrides.Remove(k); }
     }
 
     public override int RowCount() {
@@ -30,31 +76,111 @@ public class DbResultRowSource : BackgroundVirtualSource {
     }
 
     public override string CellText(int row, int col) {
-        if (this.data == null) { return ""; }
-        if (row < 0 || row >= this.data.RowCount()) { return ""; }
-        if (col < 0 || col >= this.data.ColumnCount()) { return ""; }
-        if (this.data.IsNull(row, col)) { return "NULL"; }
-        return this.data.GetString(row, col);
+        if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
+            return "";
+        }
+        if (this.IsCellNull(row, col)) { return "NULL"; }
+        return this.RawValue(row, col);
     }
 
-    public static List<DataColumn> BuildColumns(DbResult res) {
+    public override string CellEditText(int row, int col) {
+        if (this.IsCellNull(row, col)) { return ""; }
+        return this.RawValue(row, col);
+    }
+
+    public override void SetCell(int row, int col, string v) {
+        if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
+            return;
+        }
+        string nextVal = v != null ? v : "";
+        bool makeNull = nextVal == "NULL";
+        string prevRaw = this.RawValue(row, col);
+        bool prevNull = this.IsCellNull(row, col);
+        if (makeNull && prevNull) { return; }
+        if (!makeNull && !prevNull && nextVal == prevRaw) { return; }
+
+        this.ApplyLocalOverride(row, col, nextVal, makeNull);
+        if (this.onInlineEdit != null) {
+            this.onInlineEdit(row, col, nextVal);
+        }
+    }
+
+    public static List<DataColumn> BuildColumns(DbResult res, bool allowEdit) {
         List<DataColumn> cols = new List<DataColumn>();
         if (res == null || res.ColumnCount() == 0) {
             cols.Add(DataColumn.Field(new DataColumn("结果", 220), "col_0"));
             return cols;
         }
         int n = res.ColumnCount();
+        int sampleRows = res.RowCount() < 24 ? res.RowCount() : 24;
+
         for (int i = 0; i < n; i = i + 1) {
             string name = res.GetColumnName(i);
             if (name == null || name.Length == 0) {
                 name = "col_" + Convert.ToString(i);
             }
-            int w = 130;
-            if (name == "id" || name == "#" || name == "pk") { w = 76; }
-            else if (name.Length > 12) { w = 176; }
-            DataColumn col = DataColumn.Field(new DataColumn(name, w), "c_" + Convert.ToString(i));
+            string low = name.ToLower();
+            bool isNum = DbResultRowSource.DetectNumericColumn(res, i, sampleRows);
+
+            int w = 136;
+            if (low == "id" || low == "#" || low == "pk") { w = 78; }
+            else if (isNum) { w = 112; }
+            else if (low.EndsWith("_at") || low.EndsWith("_time") || low == "created" || low == "updated") { w = 164; }
+            else if (name.Length > 12) { w = 184; }
+
+            // 计算前若干行的最大字符宽度，自动舒展长文本列，减少截断
+            int maxLen = name.Length;
+            for (int r = 0; r < sampleRows; r = r + 1) {
+                if (!res.IsNull(r, i)) {
+                    int sl = res.GetString(r, i).Length;
+                    if (sl > maxLen) { maxLen = sl; }
+                }
+            }
+            if (!isNum && maxLen > 22 && w < 220) { w = 220; }
+            if (!isNum && maxLen > 42 && w < 280) { w = 280; }
+
+            DataColumn col = isNum ? DataColumn.Numeric(name, w) : DataColumn.Text(name, w);
+            DataColumn.Field(col, "c_" + Convert.ToString(i));
+            if (allowEdit) {
+                col.editable = true;
+            }
             cols.Add(col);
         }
         return cols;
+    }
+
+    static bool DetectNumericColumn(DbResult res, int colIdx, int sampleRows) {
+        if (sampleRows <= 0) { return false; }
+        int nonNull = 0;
+        for (int r = 0; r < sampleRows; r = r + 1) {
+            if (res.IsNull(r, colIdx)) { continue; }
+            string s = res.GetString(r, colIdx).Trim();
+            if (s.Length == 0) { return false; }
+            if (!DbResultRowSource.LooksNumeric(s)) { return false; }
+            nonNull = nonNull + 1;
+        }
+        return nonNull > 0;
+    }
+
+    static bool LooksNumeric(string s) {
+        int i = 0;
+        if ((s[0] & 255) == 45 || (s[0] & 255) == 43) { i = 1; }
+        if (i >= s.Length) { return false; }
+        // 避免把前导 0 编号（如 0012）当数值截断
+        if (s.Length - i > 1 && (s[i] & 255) == 48 && (s[i + 1] & 255) != 46) {
+            return false;
+        }
+        bool seenDot = false;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                if (seenDot) { return false; }
+                seenDot = true;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
     }
 }

@@ -103,22 +103,23 @@ public class CompletionEngine {
         // ctx: 1 = ExpectTable (FROM/JOIN/INTO/UPDATE/TABLE), 2 = ExpectColumn (SELECT/WHERE/ON/SET/GROUP/ORDER), 0 = General
 
         if (catalog != null) {
-            // 1) 表与视图
-            int tableBase = ctx == 1 ? 1050 : 620;
+            // 1) 表与视图（FROM/JOIN 子句最高权重；空光标通用位置也高于零散关键字）
+            int tableBase = ctx == 1 ? 1100 : (prefixLower.Length == 0 ? 860 : 680);
             List<TableMeta> objs = catalog.AllObjects();
             for (int i = 0; i < objs.Count; i = i + 1) {
                 TableMeta obj = objs[i];
                 int m = CompletionEngine.MatchScore(obj.name, prefixLower);
                 if (m < 0) { continue; }
                 int k = obj.kind == "VIEW" ? CompletionItem.KindView : CompletionItem.KindTable;
-                string detail = obj.kind + " (" + Convert.ToString(obj.columns.Count) + " 列)";
+                string rowHint = obj.rowCountEstimate >= 0L ? (" · " + Convert.ToString(obj.rowCountEstimate) + " 行") : "";
+                string detail = obj.kind + " (" + Convert.ToString(obj.columns.Count) + " 列" + rowHint + ")";
                 CompletionEngine.AddUnique(results, seen,
                     new CompletionItem(obj.name, obj.name, k, detail, tableBase + m));
             }
 
             // 2) 当前查询已引用表的列（SELECT/WHERE/ON/ORDER BY 最高优先级）
             if (ctx != 1) {
-                int refColBase = ctx == 2 ? 1000 : 750;
+                int refColBase = ctx == 2 ? 1120 : 820;
                 for (int r = 0; r < referencedTables.Count; r = r + 1) {
                     TableMeta rt = catalog.FindObject(referencedTables[r]);
                     if (rt == null) { continue; }
@@ -132,7 +133,7 @@ public class CompletionEngine {
                     }
                 }
 
-                // 若尚未写 FROM，也允许按前缀匹配全库列名（较低权重）
+                // 若尚未写 FROM，在用户输入前缀时按前缀匹配全库列名
                 if (referencedTables.Count == 0 && prefixLower.Length >= 1) {
                     for (int i = 0; i < objs.Count; i = i + 1) {
                         TableMeta obj = objs[i];
@@ -142,7 +143,7 @@ public class CompletionEngine {
                             if (m < 0) { continue; }
                             string detail = obj.name + " · " + col.dataType;
                             CompletionEngine.AddUnique(results, seen,
-                                new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, 660 + m));
+                                new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, 700 + m));
                         }
                     }
                 }
@@ -160,9 +161,22 @@ public class CompletionEngine {
             }
         }
 
-        // 4) 方言函数
-        if (ctx != 1) {
-            int fnBase = ctx == 2 ? 780 : 520;
+        // 4) 语句模板片段（在空光标或句首优先呈现高频查询骨架，消除冷僻关键字噪音）
+        if (ctx == 0) {
+            int snipBase = prefixLower.Length == 0 ? 940 : 720;
+            List<CompletionItem> snips = SqlKeywords.Snippets(engine);
+            for (int i = 0; i < snips.Count; i = i + 1) {
+                CompletionItem sn = snips[i];
+                int m = CompletionEngine.MatchScore(sn.label, prefixLower);
+                if (m < 0) { continue; }
+                CompletionEngine.AddUnique(results, seen,
+                    new CompletionItem(sn.label, sn.insertText, sn.kind, sn.detail, snipBase + m));
+            }
+        }
+
+        // 5) 方言函数（SELECT/WHERE 子句或已有输入前缀时推荐）
+        if (ctx != 1 && (prefixLower.Length > 0 || ctx == 2)) {
+            int fnBase = ctx == 2 ? 780 : 560;
             List<CompletionItem> fns = SqlKeywords.DialectFunctions(engine);
             for (int i = 0; i < fns.Count; i = i + 1) {
                 CompletionItem fn = fns[i];
@@ -173,35 +187,25 @@ public class CompletionEngine {
             }
         }
 
-        // 5) 方言专属关键字 & ANSI SQL 关键字
-        int kwBase = ctx == 0 ? 740 : 500;
-        List<string> dkw = SqlKeywords.DialectKeywords(engine);
-        for (int i = 0; i < dkw.Count; i = i + 1) {
-            string w = dkw[i];
-            int m = CompletionEngine.MatchScore(w, prefixLower);
-            if (m < 0) { continue; }
-            CompletionEngine.AddUnique(results, seen,
-                new CompletionItem(w, w, CompletionItem.KindKeyword, EngineKind.ShortBadge(engine) + " 关键字", kwBase + 40 + m));
-        }
-
-        List<string> akw = SqlKeywords.AnsiKeywords();
-        for (int i = 0; i < akw.Count; i = i + 1) {
-            string w = akw[i];
-            int m = CompletionEngine.MatchScore(w, prefixLower);
-            if (m < 0) { continue; }
-            CompletionEngine.AddUnique(results, seen,
-                new CompletionItem(w, w, CompletionItem.KindKeyword, "SQL 关键字", kwBase + m));
-        }
-
-        // 6) 语句片段（仅在句首或通用位置出现）
-        if (ctx == 0) {
-            List<CompletionItem> snips = SqlKeywords.Snippets(engine);
-            for (int i = 0; i < snips.Count; i = i + 1) {
-                CompletionItem sn = snips[i];
-                int m = CompletionEngine.MatchScore(sn.label, prefixLower);
+        // 6) 方言专属关键字 & ANSI SQL 关键字（仅当用户开始键入字母前缀时展开，避免空光标弹出 PRAGMA/AUTOINCREMENT 噪音）
+        if (prefixLower.Length > 0) {
+            int kwBase = ctx == 0 ? 740 : 520;
+            List<string> dkw = SqlKeywords.DialectKeywords(engine);
+            for (int i = 0; i < dkw.Count; i = i + 1) {
+                string w = dkw[i];
+                int m = CompletionEngine.MatchScore(w, prefixLower);
                 if (m < 0) { continue; }
                 CompletionEngine.AddUnique(results, seen,
-                    new CompletionItem(sn.label, sn.insertText, sn.kind, sn.detail, 700 + m));
+                    new CompletionItem(w, w, CompletionItem.KindKeyword, EngineKind.ShortBadge(engine) + " 关键字", kwBase + 30 + m));
+            }
+
+            List<string> akw = SqlKeywords.AnsiKeywords();
+            for (int i = 0; i < akw.Count; i = i + 1) {
+                string w = akw[i];
+                int m = CompletionEngine.MatchScore(w, prefixLower);
+                if (m < 0) { continue; }
+                CompletionEngine.AddUnique(results, seen,
+                    new CompletionItem(w, w, CompletionItem.KindKeyword, "SQL 关键字", kwBase + m));
             }
         }
 

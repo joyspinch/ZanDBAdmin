@@ -5,6 +5,7 @@ using Zan.Data;
 namespace ZanDBAdmin;
 
 // 单次查询延迟记录（本地查询性能剖析器条目）。
+[ThreadSafe]
 public class QueryProfileEntry {
     public long timestampMs = 0L;
     public string engineName = "";
@@ -26,6 +27,7 @@ public class QueryProfileEntry {
 }
 
 // 跨引擎实时性能监测快照（供监控面板与诊断报告消费）。
+[ThreadSafe]
 public class PerfSnapshot {
     public long collectedAtMs = 0L;
     public string engineLabel = "";

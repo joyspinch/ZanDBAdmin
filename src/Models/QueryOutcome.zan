@@ -5,6 +5,7 @@ using Zan.Data;
 namespace ZanDBAdmin;
 
 // 统一的查询/命令执行结果（兼容 SQL 结果集、DML 受影响行数与 Redis 命令输出）。
+[ThreadSafe]
 public class QueryOutcome {
     public bool ok = false;
     public string sql = "";

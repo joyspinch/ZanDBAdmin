@@ -3,6 +3,7 @@ using System;
 namespace ZanDBAdmin;
 
 // 确定性自动补全候选项（零 AI，完全基于语法上下文 + 实时 Schema + 方言词表）。
+[ThreadSafe]
 public class CompletionItem {
     public static int KindKeyword = 1;
     public static int KindFunction = 2;

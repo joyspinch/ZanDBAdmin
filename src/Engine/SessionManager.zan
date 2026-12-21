@@ -7,6 +7,7 @@ namespace ZanDBAdmin;
 
 // 多数据库并发会话管理器：同时保持多个不同引擎的活跃连接，支持无缝切换当前活动库、
 // 库内切换 Schema/Database（MySQL USE / PG search_path / Redis SELECT）与统一释放。
+[ThreadSafe]
 public class SessionManager {
     public Dictionary<string, DbSession> sessions = new Dictionary<string, DbSession>();
     public string activeId = "";

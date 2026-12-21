@@ -3,6 +3,7 @@ using System;
 namespace ZanDBAdmin;
 
 // 保存的数据库连接配置实体。
+[ThreadSafe]
 public class ConnectionProfile {
     public string id = "";
     public string name = "";

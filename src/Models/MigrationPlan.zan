@@ -4,6 +4,7 @@ using System.Collections.Generic;
 namespace ZanDBAdmin;
 
 // 单表迁移统计与校验结果。
+[ThreadSafe]
 public class TableMigrationStat {
     public string tableName = "";
     public long sourceRows = 0L;
@@ -21,6 +22,7 @@ public class TableMigrationStat {
 }
 
 // 跨库数据迁移任务配置与执行报告。
+[ThreadSafe]
 public class MigrationPlan {
     public static int ModeCreateAndCopy = 1;   // 目标不存在则建表，然后迁移数据
     public static int ModeDropRecreate = 2;    // 删除并重建目标表，再迁移数据
@@ -36,6 +38,7 @@ public class MigrationPlan {
     public MigrationPlan() { }
 }
 
+[ThreadSafe]
 public class MigrationReport {
     public bool ok = true;
     public long totalRowsTransferred = 0L;

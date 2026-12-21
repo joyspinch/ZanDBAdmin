@@ -8,52 +8,48 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 多标签页 SQL/Redis 编辑器、可拖拽垂直分隔、SQL 格式化、光标单句执行、Tab 确定性补全与历史回填分片。
+// MainWindow 商业级多标签页 SQL/Redis 编辑器、智能多类型 Redis Key 检视、SQL 格式化、Tab 首项高亮补全与历史回填分片。
 public partial class MainWindow {
     Panel BuildQueryPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
-        // 多查询标签页栏（支持同时打开多个独立 SQL 查询窗口）
-        Flex tabBar = Flex.Row().Between().AlignCenter();
-        tabBar.AddClass("db-bar");
+        // 紧凑一体式查询页头：左多标签页（查询 1 | 查询 2 + ×），右执行 / EXPLAIN / 格式化 / 导出
+        Flex headerRow = Flex.Row().Between().AlignCenter();
+        headerRow.AddClass("db-bar");
+
+        Flex tabGroup = Flex.Row().AlignCenter();
+        tabGroup.AddClass("db-subbar");
+        tabGroup.Grow();
 
         this.querySubTabs = new Tabs(Tabs.Line());
-        this.querySubTabs.Grow();
         this.querySubTabs.TabChanged.Add(() => {
             if (!this.suppressQueryTabSwitch) {
                 this.SwitchQueryTab(this.querySubTabs.Active());
             }
         });
-
-        Flex tabBtns = Flex.Row().AlignCenter();
-        tabBtns.AddClass("db-subbar");
-        Button btnNewTab = new Button("+ 新查询").Ghost().Small();
+        Button btnNewTab = new Button("+").Ghost().Small();
         btnNewTab.Tip = "Cmd/Ctrl+T 新建查询标签页";
         btnNewTab.Click.Add(() => { this.AddNewQueryTab(""); });
-        Button btnCloseTab = new Button("关闭").Ghost().Small();
+        Button btnCloseTab = new Button("×").Ghost().Small();
+        btnCloseTab.Tip = "关闭当前查询标签页";
         btnCloseTab.Click.Add(() => { this.CloseCurrentQueryTab(); });
-        tabBtns.Add(btnNewTab);
-        tabBtns.Add(btnCloseTab);
 
-        tabBar.Add(this.querySubTabs);
-        tabBar.Add(tabBtns);
-        pane.Add(tabBar);
+        tabGroup.Add(this.querySubTabs);
+        tabGroup.Add(btnNewTab);
+        tabGroup.Add(btnCloseTab);
 
-        // 查询操作条：左执行与格式化，右导出
-        Flex bar = Flex.Row().Between().AlignCenter();
-        bar.AddClass("db-bar");
+        Flex actGroup = Flex.Row().AlignCenter();
+        actGroup.AddClass("db-subbar");
 
-        Flex left = Flex.Row().AlignCenter();
-        left.AddClass("db-subbar");
         this.btnRunQuery = new Button("运行当前").Primary().Small();
         this.btnRunQuery.Icon = "play";
         this.btnRunQuery.Tip = "Cmd/Ctrl+Enter 执行光标所在语句";
         this.btnRunQuery.Click.Add(() => { this.ExecuteEditorQuery(false); });
 
         this.btnRunAllQuery = new Button("运行全部").Ghost().Small();
-        this.btnRunAllQuery.Tip = "Cmd/Ctrl+Shift+Enter 执行编辑器全部语句";
+        this.btnRunAllQuery.Tip = "Cmd/Ctrl+Shift+Enter 执行全部语句";
         this.btnRunAllQuery.Click.Add(() => { this.ExecuteEditorQuery(true); });
 
         this.btnExplainQuery = new Button("EXPLAIN").Ghost().Small();
@@ -64,36 +60,34 @@ public partial class MainWindow {
         this.btnFormatSql.Tip = "Cmd/Ctrl+Shift+F 格式化 SQL";
         this.btnFormatSql.Click.Add(() => { this.FormatEditorSql(); });
 
-        left.Add(this.btnRunQuery);
-        left.Add(this.btnRunAllQuery);
-        left.Add(this.btnExplainQuery);
-        left.Add(this.btnFormatSql);
-
-        Flex right = Flex.Row().AlignCenter();
-        right.AddClass("db-subbar");
         this.btnExportCsv = new Button("导出 CSV").Ghost().Small();
         this.btnExportCsv.Click.Add(() => { this.ExportResult("csv", this.lastQueryResult, "query_result"); });
         this.btnExportJson = new Button("JSON").Ghost().Small();
         this.btnExportJson.Click.Add(() => { this.ExportResult("json", this.lastQueryResult, "query_result"); });
         this.btnExportSql = new Button("SQL").Ghost().Small();
         this.btnExportSql.Click.Add(() => { this.ExportResult("sql", this.lastQueryResult, "query_result"); });
-        right.Add(this.btnExportCsv);
-        right.Add(this.btnExportJson);
-        right.Add(this.btnExportSql);
 
-        bar.Add(left);
-        bar.Add(right);
-        pane.Add(bar);
+        actGroup.Add(this.btnRunQuery);
+        actGroup.Add(this.btnRunAllQuery);
+        actGroup.Add(this.btnExplainQuery);
+        actGroup.Add(this.btnFormatSql);
+        actGroup.Add(this.btnExportCsv);
+        actGroup.Add(this.btnExportJson);
+        actGroup.Add(this.btnExportSql);
 
-        // 垂直可拖拽 SplitPanel：上区编辑与自动补全，下区状态与结果集表格
-        SplitPanel vSplit = new SplitPanel(1, 230);
+        headerRow.Add(tabGroup);
+        headerRow.Add(actGroup);
+        pane.Add(headerRow);
+
+        // 垂直可拖拽 SplitPanel：上区编辑与确定性自动补全条，下区状态与结果集表格
+        SplitPanel vSplit = new SplitPanel(1, 224);
         vSplit.Grow();
 
         Panel topBox = Panel.Column();
         topBox.AddClass("db-pane");
         topBox.Grow();
 
-        this.sqlEditor = new TextArea("输入 SQL 或 Redis 命令（Cmd/Ctrl+Enter 运行，Tab 采纳补全）...");
+        this.sqlEditor = new TextArea("输入 SQL 或 Redis 命令（Cmd/Ctrl+Enter 运行，Tab 采纳高亮候选）...");
         this.sqlEditor.AddClass("db-editor");
         this.sqlEditor.Grow();
         this.sqlEditor.Change.Add(() => {
@@ -104,8 +98,8 @@ public partial class MainWindow {
 
         Flex acStrip = Flex.Row().AlignCenter();
         acStrip.AddClass("db-ac-strip");
-        this.acHeaderLabel = new Label("补全 (Tab)");
-        this.acHeaderLabel.AddClass("db-muted");
+        this.acHeaderLabel = new Label("智能补全");
+        this.acHeaderLabel.AddClass("db-eyebrow");
         this.acListHost = Panel.Row();
         this.acListHost.AddClass("db-ac-list");
         this.acListHost.Grow();
@@ -234,6 +228,69 @@ public partial class MainWindow {
         }
     }
 
+    // 智能多类型 Redis Key 检视（自动识别 string/hash/list/set/zset + TTL，彻底告别对非 string key 执行 GET 的 WRONGTYPE 报错）
+    void InspectRedisKeyInWorkspace(string connId, string key) {
+        this.ActivateConnectionSilent(connId);
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            return;
+        }
+        this.ShowWorkspaceTab(2);
+        this.queryStatusLabel.Text = "正在检视 Redis Key: " + key + " ...";
+        this.SetStatus("正在检视 Redis Key: " + key);
+        this.app.RequestRedraw();
+
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            outcome = sess.InspectRedisKeySync(key);
+        }, (Exception ex) => {
+            if (ex != null) {
+                this.queryStatusLabel.Text = "检视异常: " + ex.Message;
+            } else if (outcome != null) {
+                if (outcome.sql != null && outcome.sql.Length > 0) {
+                    this.sqlEditor.SetText(outcome.sql);
+                    this.SaveCurrentQueryTabState();
+                }
+                this.queryStatusLabel.Text = outcome.SummaryText();
+                this.SetStatus(outcome.SummaryText());
+                if (outcome.ok && outcome.result != null) {
+                    this.lastQueryResult = outcome.result;
+                    if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
+                        this.queryTabs[this.activeQueryTabIdx].lastResult = outcome.result;
+                        this.queryTabs[this.activeQueryTabIdx].statusText = outcome.SummaryText();
+                    }
+                    this.MountGrid(this.queryGridHost, outcome.result, false);
+                }
+                this.RefreshCompletions();
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void DeleteRedisKey(string connId, string key) {
+        this.ActivateConnectionSilent(connId);
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) { return; }
+        QueryOutcome outcome = null;
+        this.workQueue.Submit(this.app, () => {
+            outcome = sess.RunCommandSync("DEL " + key);
+            if (outcome != null && outcome.ok) {
+                SchemaIntrospector.RefreshCatalogSync(sess);
+            }
+        }, (Exception ex) => {
+            if (ex != null) {
+                Toast.Show(this.app, "删除失败: " + ex.Message);
+            } else if (outcome != null && outcome.ok) {
+                Toast.Show(this.app, "已删除 Key: " + key);
+                this.SyncActiveSessionHeader();
+                this.RebuildObjectTree();
+            } else if (outcome != null) {
+                Toast.Show(this.app, outcome.error);
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
     public void FormatEditorSql() {
         if (this.sqlEditor == null) { return; }
         DbSession sess = this.ActiveSession();
@@ -242,6 +299,7 @@ public partial class MainWindow {
         if (formatted.Length > 0) {
             this.sqlEditor.SetText(formatted);
             this.SaveCurrentQueryTabState();
+            Toast.Show(this.app, "已格式化 SQL");
             this.SetStatus("已格式化 SQL");
             this.RefreshCompletions();
         }
@@ -264,12 +322,12 @@ public partial class MainWindow {
 
         this.ClearHost(this.acListHost);
         int showCount = items.Count < 6 ? items.Count : 6;
-        this.acHeaderLabel.Text = "补全 (" + Convert.ToString(items.Count) + " · Tab)";
+        this.acHeaderLabel.Text = "补全 (" + Convert.ToString(items.Count) + ")";
 
         for (int i = 0; i < showCount; i = i + 1) {
             CompletionItem item = items[i];
-            string cap = item.KindBadge() + " " + item.label;
-            Button btn = new Button(cap).Ghost().Small();
+            string cap = (i == 0 ? "[Tab] " : "") + item.KindBadge() + " " + item.label;
+            Button btn = i == 0 ? new Button(cap).Secondary().Small() : new Button(cap).Ghost().Small();
             btn.AddClass("db-ac-btn");
             btn.Tip = item.detail;
             int captured = i;
@@ -357,6 +415,8 @@ public partial class MainWindow {
                             this.MountGrid(this.queryGridHost, outcome.result, false);
                         }
                     }
+                } else {
+                    Toast.Show(this.app, outcome.error);
                 }
             }
             this.app.RequestRedraw();
@@ -400,6 +460,7 @@ public partial class MainWindow {
 
     void ExportResult(string fmt, DbResult res, string baseName) {
         if (res == null || res.RowCount() == 0) {
+            Toast.Show(this.app, "没有可导出的结果数据");
             this.SetStatus("没有可导出的结果数据");
             return;
         }
@@ -422,8 +483,10 @@ public partial class MainWindow {
             payload = DataExporter.ToSqlInserts(res, safeName, prov);
         }
         File.WriteAllText(path, payload);
-        this.SetStatus("已导出 " + Convert.ToString(res.RowCount()) + " 行 -> " + path);
-        this.queryStatusLabel.Text = "导出完成: " + path;
+        string doneMsg = "已导出 " + Convert.ToString(res.RowCount()) + " 行 -> " + path;
+        Toast.Show(this.app, "已导出 " + Convert.ToString(res.RowCount()) + " 行 (" + fmt.ToUpper() + ")");
+        this.SetStatus(doneMsg);
+        this.queryStatusLabel.Text = doneMsg;
         this.app.RequestRedraw();
     }
 
