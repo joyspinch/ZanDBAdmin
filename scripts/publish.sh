@@ -8,6 +8,7 @@ PKG_DIR="${ZAN_PKG_DIR:-$ROOT/../zan-packages-split}"
 PIPELINE="$ZAN_LANG_DIR/scripts/zan_release_pipeline.py"
 VERSION="${VERSION:-0.2.0}"
 DIST="$ROOT/dist"
+OPT_FLAG="${OPT_FLAG:--Oz}"
 
 if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
   LLVM_LIB=""
@@ -68,7 +69,7 @@ build_macos_arm64() {
     --target macos-arm64 \
     --auto-stdlib \
     --pkg-dir "$PKG_DIR" \
-    -O2 \
+    "$OPT_FLAG" \
     --strip \
     -o "$app_dir/Contents/MacOS/ZanDBAdmin"
 
@@ -139,7 +140,7 @@ build_win_x64() {
     --link-obj "$shim_obj" \
     --auto-stdlib \
     --pkg-dir "$PKG_DIR" \
-    -O2 \
+    "$OPT_FLAG" \
     --strip \
     -o "$out_dir/ZanDBAdmin.exe"
 
