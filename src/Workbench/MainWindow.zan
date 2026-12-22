@@ -250,6 +250,7 @@ public partial class MainWindow {
 
         this.profiles = this.store.LoadConnections();
         this.historyEntries = this.store.LoadHistoryEntries();
+        DbAdminDiagnostics.MarkHealthy();
         if (this.profiles.Count == 0) {
             this.profiles.Add(SampleDatabase.CreateDefaultProfile(this.store.baseDir));
             this.store.SaveConnections(this.profiles);

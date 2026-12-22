@@ -128,12 +128,54 @@ public class DbAdminSecurityCommercialTest {
             AppUpdater.SetTrustedSigner("", "");
         }
 
+        // 5. DbAdminDiagnostics: CrashGuard stack sampling + connections.json / history.json redaction + .db/.key exclusion
+        string diagRoot = root + "/dbadmin_diag";
+        Directory.CreateDirectoryRecursive(diagRoot);
+        File.WriteAllText(diagRoot + "/connections.json",
+            "{\"connections\":[{\"id\":\"pg-1\",\"name\":\"ProdPG\",\"host\":\"pg.local\",\"password\":\"DbPlainLeak701\",\"dsn\":\"pg-dsn-secret-702\",\"filePath\":\"/Users/DbDbaName/prod.db\"}]}");
+        File.WriteAllText(diagRoot + "/history.json",
+            "{\"entries\":[{\"sql\":\"SELECT * FROM orders\",\"token\":\"DbHistTok703\",\"connName\":\"ProdPG\"}]}");
+        File.WriteAllText(diagRoot + "/zandbadmin.log",
+            "2026-12-22 connect user=/Users/DbDbaName/work password=DbLogPass704\n");
+        string rawSqlite = diagRoot + "/local_sample.db";
+        File.WriteAllText(rawSqlite, "DBADMIN_RAW_SQLITE_705");
+
+        DbAdminDiagnostics.Bootstrap(diagRoot);
+        Zan.Diagnostics.CrashGuard.RegisterConfigFile(rawSqlite);
+        string dbCrash = DbAdminDiagnostics.RecordException("query_runner", new Exception("TLS error Bearer sk-DbBearer706"), true);
+        Check(dbCrash.Length > 0 && File.Exists(dbCrash), "DbAdmin crash report written");
+        string dbCrashJson = File.ReadAllText(dbCrash);
+        Check(dbCrashJson.IndexOf("0x") >= 0 && dbCrashJson.IndexOf("DbBearer706") < 0, "DbAdmin stack sampled & bearer redacted");
+
+        string dbOutJson = root + "/dbadmin_bundle.json";
+        string dbDiagErr = "";
+        Check(DbAdminDiagnostics.ExportDiagnostics(dbOutJson, out dbDiagErr), "DbAdmin export JSON diagnostic bundle: " + dbDiagErr);
+        string dbBundleText = File.ReadAllText(dbOutJson);
+        Check(dbBundleText.IndexOf("ProdPG") >= 0, "DbAdmin non-sensitive connection name preserved");
+        Check(dbBundleText.IndexOf("DbPlainLeak701") < 0
+            && dbBundleText.IndexOf("pg-dsn-secret-702") < 0
+            && dbBundleText.IndexOf("DbDbaName") < 0
+            && dbBundleText.IndexOf("DbHistTok703") < 0
+            && dbBundleText.IndexOf("DbLogPass704") < 0
+            && dbBundleText.IndexOf("DBADMIN_RAW_SQLITE_705") < 0,
+            "DbAdmin diagnostic bundle scrubs credentials/paths & excludes .db");
+
+        string dbOutZip = root + "/dbadmin_bundle.zip";
+        string[] dbCliArgs = new string[2];
+        dbCliArgs[0] = "--export-diagnostics";
+        dbCliArgs[1] = dbOutZip;
+        int dbCliExit = 99;
+        Check(DbAdminDiagnostics.TryHandleCliArgs(dbCliArgs, out dbCliExit) && dbCliExit == 0 && File.Exists(dbOutZip),
+            "DbAdmin CLI --export-diagnostics .zip");
+        DbAdminDiagnostics.MarkHealthy();
+        DbAdminDiagnostics.Shutdown();
+
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));
             return 1;
         }
-        Console.WriteLine("[ZanDBAdmin] All Keychain, zero-.vault.key, Commercial RS256 & AppUpdate tests passed with zero leaks.");
+        Console.WriteLine("[ZanDBAdmin] All Keychain, zero-.vault.key, Commercial RS256, AppUpdate & CrashDiagnostics tests passed with zero leaks.");
         return 0;
     }
 }

@@ -12,15 +12,32 @@ namespace ZanDBAdmin;
 // - 传入 `--smoke` 时执行商业级全链路无头自检（AES-256-GCM 凭据加密与零明文落盘 + 高危 SQL 词法预拦截 + 页签独立连接事务隔离与 sqlite3_interrupt 并发中断 + TablePlus 多格草稿预览/单事务原子提交/无主键重复行拦截 + 外键跳转推导 + 多库并发连接 + 导入导出 + 迁移冲突预检/跳过/覆盖 + 确定性补全 + ★ 收藏夹历史持久化）。
 public class Program {
     static void Main(string[] args) {
+        DbAdminDiagnostics.Bootstrap();
+        int diagCode = 0;
+        if (DbAdminDiagnostics.TryHandleCliArgs(args, out diagCode)) {
+            DbAdminDiagnostics.Shutdown();
+            if (diagCode != 0) {
+                Environment.Exit(diagCode);
+            }
+            return;
+        }
         if (args != null && args.Length > 0 && args[0] == "--smoke") {
             int code = Program.RunSmokeCheck();
+            DbAdminDiagnostics.Shutdown();
             if (code != 0) {
                 Environment.Exit(code);
             }
             return;
         }
-        MainWindow win = new MainWindow();
-        win.Run();
+        try {
+            MainWindow win = new MainWindow();
+            win.Run();
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("main_window", ex, true);
+            throw ex;
+        } finally {
+            DbAdminDiagnostics.Shutdown();
+        }
     }
 
     static int RunSmokeCheck() {
