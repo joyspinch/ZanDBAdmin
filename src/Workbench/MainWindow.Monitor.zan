@@ -130,8 +130,13 @@ public partial class MainWindow {
             }
             if (snap == null) { return; }
             this.lastPerfSnapshot = snap;
-            this.monSummaryLabel.Text = (snap.engineLabel != null ? snap.engineLabel : "")
-                + " · " + (snap.statusSummary != null ? snap.statusSummary : "");
+            string engineTitle = (snap.serverVersion != null && snap.serverVersion.Length > 0)
+                ? snap.serverVersion
+                : (snap.engineLabel != null ? snap.engineLabel : "");
+            string sumText = snap.statusSummary != null ? snap.statusSummary : "";
+            this.monSummaryLabel.Text = (engineTitle.Length > 0 && sumText.Length > 0)
+                ? (engineTitle + " · " + sumText)
+                : (engineTitle + sumText);
             this.kpiConnsVal.Text = Convert.ToString(snap.activeConnections);
             this.kpiMemVal.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
             this.kpiHitVal.Text = snap.CacheHitText();

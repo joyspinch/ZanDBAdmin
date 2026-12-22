@@ -100,14 +100,14 @@ public class SessionManager {
             }
             if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
                 string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
-                await sess.sqlConn.ExecuteAsync("USE " + q);
+                await sess.sqlConn.ExecuteAsync("USE " + q, new DbParams());
                 sess.profile.database = dbName;
                 await SchemaIntrospector.RefreshCatalogAsync(sess);
                 return true;
             }
             if (EngineKind.IsPgFamily(kind)) {
                 string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
-                await sess.sqlConn.ExecuteAsync("SET search_path TO " + q);
+                await sess.sqlConn.ExecuteAsync("SET search_path TO " + q, new DbParams());
                 sess.profile.database = dbName;
                 await SchemaIntrospector.RefreshCatalogAsync(sess);
                 return true;

@@ -1,16 +1,25 @@
 using System;
+using System.Collections.Generic;
 using Zan.Data;
 
 namespace ZanDBAdmin;
 
-// 单个独立 SQL / Redis 查询页签的状态快照（支持多查询标签页无缝切换不丢失文本与结果集）。
+// 单个独立 SQL / Redis 查询页签的状态快照：
+// - 独立绑定所属连接（connId / connName），切换查询标签页自动同步目标执行连接；
+// - 独立保存多语句批量执行产生的全部结果集（resultSets / resultTitles），支持多结果集标签页切换。
 [ThreadSafe]
 public class QueryTabModel {
     public string title = "查询 1";
+    public string connId = "";
+    public string connName = "";
     public string sql = "";
     public int cursorPos = 0;
-    public string statusText = "就绪 · Cmd/Ctrl+Enter 运行当前语句";
+    public string statusText = "就绪 · Cmd/Ctrl+Enter 运行当前或选中语句";
     public DbResult lastResult = null;
+    public List<string> resultTitles = new List<string>();
+    public List<DbResult> resultSets = new List<DbResult>();
+    public int activeResultIdx = 0;
+    public string savedFilePath = "";
 
     public QueryTabModel() { }
 
@@ -18,4 +27,32 @@ public class QueryTabModel {
         this.title = title != null ? title : "查询";
         this.sql = sql != null ? sql : "";
     }
+
+    public string DisplayTitle(bool showConnTag) {
+        if (!showConnTag || this.connName == null || this.connName.Length == 0) {
+            return this.title;
+        }
+        string shortTag = this.connName.Trim();
+        int dot = shortTag.IndexOf(" · ", 0);
+        if (dot > 0) { shortTag = shortTag.Substring(0, dot).Trim(); }
+        int paren = shortTag.IndexOf(" (", 0);
+        if (paren > 0) { shortTag = shortTag.Substring(0, paren).Trim(); }
+        if (shortTag.Length > 12) { shortTag = shortTag.Substring(0, 12) + "…"; }
+        return this.title + " @" + shortTag;
+    }
+}
+
+// 多语句批量执行聚合结果（用于“运行全部”按分号逐条执行并保留每一个 SELECT 结果集与汇总表）。
+[ThreadSafe]
+public class BatchQueryOutcome {
+    public bool ok = true;
+    public int totalStatements = 0;
+    public int succeededStatements = 0;
+    public long totalElapsedMs = 0L;
+    public string summary = "";
+    public string firstError = "";
+    public List<string> statementSqls = new List<string>();
+    public List<QueryOutcome> outcomes = new List<QueryOutcome>();
+    public List<string> resultTabTitles = new List<string>();
+    public List<DbResult> resultTables = new List<DbResult>();
 }

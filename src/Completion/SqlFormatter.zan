@@ -73,6 +73,92 @@ public class SqlFormatter {
         return lastNonEmpty;
     }
 
+    // 安全切分多条 SQL 语句（忽略单引号/双引号/反引号字符串与 -- 单行注释、/* */ 块注释内的分号）。
+    public static List<string> SplitStatements(string text) {
+        List<string> list = new List<string>();
+        if (text == null) { return list; }
+        int n = text.Length;
+        bool inSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        int segStart = 0;
+
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = text[i] & 255;
+            if (inLineComment) {
+                if (ch == 10) { inLineComment = false; }
+                continue;
+            }
+            if (inBlockComment) {
+                if (ch == 42 && i + 1 < n && (text[i + 1] & 255) == 47) {
+                    inBlockComment = false;
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (!inSingle && !inDouble && !inBacktick) {
+                if (ch == 45 && i + 1 < n && (text[i + 1] & 255) == 45) {
+                    inLineComment = true;
+                    i = i + 1;
+                    continue;
+                }
+                if (ch == 47 && i + 1 < n && (text[i + 1] & 255) == 42) {
+                    inBlockComment = true;
+                    i = i + 1;
+                    continue;
+                }
+            }
+            if (!inDouble && !inBacktick && ch == 39) {
+                if (inSingle && i + 1 < n && (text[i + 1] & 255) == 39) {
+                    i = i + 1;
+                    continue;
+                }
+                inSingle = !inSingle;
+                continue;
+            }
+            if (!inSingle && !inBacktick && ch == 34) {
+                inDouble = !inDouble;
+                continue;
+            }
+            if (!inSingle && !inDouble && ch == 96) {
+                inBacktick = !inBacktick;
+                continue;
+            }
+            if (!inSingle && !inDouble && !inBacktick && ch == 59) {
+                string seg = SqlFormatter.StripPureCommentSegment(text.Substring(segStart, i - segStart));
+                if (seg.Length > 0) {
+                    list.Add(seg);
+                }
+                segStart = i + 1;
+            }
+        }
+        if (segStart < n) {
+            string tail = SqlFormatter.StripPureCommentSegment(text.Substring(segStart, n - segStart));
+            if (tail.Length > 0) {
+                list.Add(tail);
+            }
+        }
+        return list;
+    }
+
+    static string StripPureCommentSegment(string raw) {
+        if (raw == null) { return ""; }
+        string t = raw.Trim();
+        if (t.Length == 0) { return ""; }
+        List<string> lines = t.Split("\n");
+        bool hasCode = false;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (ln.Length > 0 && !ln.StartsWith("--")) {
+                hasCode = true;
+                break;
+            }
+        }
+        return hasCode ? t : "";
+    }
+
     public static string Format(string sql) {
         if (sql == null) { return ""; }
         string raw = sql.Trim();

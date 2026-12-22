@@ -10,15 +10,28 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 连接分组管理、精准目标连接上下文、三级扁平对象树与右键菜单：
-// - 分组目录展开态记忆、分组/连接/表/Redis Key 右键菜单与多表标签页路由加载。
+// MainWindow 连接分组管理、精准目标连接上下文、三级扁平对象树与多数据表加载路由：
+// - 分组目录展开态记忆、自动剥离重复引擎后缀防侧栏截断、分组/连接/表/Redis Key 右键菜单与多表标签页加载。
 public partial class MainWindow {
-    // ---- 连接分组、展开态记忆与精准目标连接解析 ----
-
     static string NormalizeGroupName(string raw) {
         if (raw == null) { return "默认分组"; }
         string t = raw.Trim();
         return t.Length > 0 ? t : "默认分组";
+    }
+
+    public static string CleanProfileDisplayName(ConnectionProfile p) {
+        if (p == null || p.name == null) { return ""; }
+        string s = p.name.Trim();
+        string badge = EngineKind.ShortBadge(p.engine);
+        string disp = EngineKind.DisplayName(p.engine);
+        string sfx1 = " (" + disp + ")";
+        string sfx2 = " (" + badge + ")";
+        if (s.EndsWith(sfx1) && s.Length > sfx1.Length) {
+            s = s.Substring(0, s.Length - sfx1.Length).Trim();
+        } else if (s.EndsWith(sfx2) && s.Length > sfx2.Length) {
+            s = s.Substring(0, s.Length - sfx2.Length).Trim();
+        }
+        return s;
     }
 
     static string ExtractConnIdFromPayload(string payload) {
@@ -274,6 +287,7 @@ public partial class MainWindow {
         this.RebuildObjectTree();
         this.RefreshMigrateSessionOptions();
         this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
         Toast.Show(this.app, "已断开分组「" + groupName + "」内 " + Convert.ToString(closed) + " 个连接");
     }
 
@@ -341,6 +355,7 @@ public partial class MainWindow {
         this.RebuildObjectTree();
         this.RefreshMigrateSessionOptions();
         this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
         this.SetStatus("已删除连接配置");
         this.app.RequestRedraw();
     }
@@ -364,6 +379,7 @@ public partial class MainWindow {
     void SyncActiveSessionHeader() {
         ConnectionProfile target = this.ResolveTargetProfile();
         this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
         if (target == null) {
             this.connBadge.Text = "无连接配置";
             this.roBadge.SetShown(false);
@@ -378,7 +394,7 @@ public partial class MainWindow {
         DbSession sess = this.sessionMgr.GetById(target.id);
         bool isConn = sess != null && sess.IsConnected();
 
-        this.connBadge.Text = EngineKind.ShortBadge(target.engine) + " · " + target.name;
+        this.connBadge.Text = EngineKind.ShortBadge(target.engine) + " · " + MainWindow.CleanProfileDisplayName(target);
         this.roBadge.SetShown(target.readOnly);
         this.btnSideEditConn.SetShown(true);
         this.btnSideConnect.SetShown(!isConn);
@@ -468,7 +484,7 @@ public partial class MainWindow {
     void ConnectProfile(ConnectionProfile profile) {
         if (profile == null) { return; }
         this.selectedProfileId = profile.id;
-        this.connBadge.Text = "连接中 · " + profile.name;
+        this.connBadge.Text = "连接中 · " + MainWindow.CleanProfileDisplayName(profile);
         this.SetStatus("正在连接 " + profile.name + " (" + profile.EndpointSummary() + ") ...");
         this.app.RequestRedraw();
 
@@ -489,14 +505,19 @@ public partial class MainWindow {
             this.selectedProfileId = profile.id;
             this.treeExpandedState["grp:" + MainWindow.NormalizeGroupName(profile.groupName)] = true;
             this.treeExpandedState["conn:" + profile.id] = true;
+            this.BindCurrentQueryTabIfUnbound(profile);
             this.SyncActiveSessionHeader();
-            this.SetStatus("已连接 " + profile.name + " · 表 "
+            this.RebuildQueryTabOptions();
+            this.SetStatus("已连接 " + MainWindow.CleanProfileDisplayName(profile) + " · 表 "
                 + Convert.ToString(opened.catalog.tables.Count) + " / 视图 "
                 + Convert.ToString(opened.catalog.views.Count));
             this.RebuildObjectTree();
             this.RefreshMigrateSessionOptions();
             this.UpdateEditorDefaultHint();
             this.RefreshCompletions();
+            if (this.currentWorkspaceTab == 1 && this.activeTableName.Length == 0) {
+                this.EnsureDefaultStructureTableLoaded();
+            }
 
             if (!this.autoRanInitialSample && !EngineKind.IsRedis(profile.engine)) {
                 this.autoRanInitialSample = true;
@@ -608,8 +629,8 @@ public partial class MainWindow {
 
                 string connPayload = "conn:" + p.id;
                 bool connExp = q.Length > 0 ? true : (isConnected && this.ResolveNodeExpanded(connPayload, true));
-                string suffix = isActive ? " · 活动中" : (isConnected ? " · 已连接" : "");
-                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + p.name + suffix;
+                string suffix = isActive ? " · 活动" : (isConnected ? " · 在线" : "");
+                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + MainWindow.CleanProfileDisplayName(p) + suffix;
                 TreeNode connNode = isConnected
                     ? TreeNode.Dir(label, 1, connExp)
                     : TreeNode.FileIcon(label, 1, "database");
@@ -698,6 +719,13 @@ public partial class MainWindow {
             cm.AddItem(isConn ? "设为活动连接" : "打开连接", () => { this.ConnectOrActivateById(connId); });
             cm.AddItem("编辑连接属性...", () => { this.OpenEditConnectionById(connId); });
             cm.AddItem("克隆此连接配置...", () => { this.OpenCloneConnectionById(connId); });
+            cm.AddItem("复制连接 URL", () => {
+                ConnectionProfile cp = this.FindProfileById(connId);
+                if (cp != null) {
+                    NativeClipboard.SetText(ConnectionUriParser.ToUri(cp, false));
+                    Toast.Show(this.app, "已复制连接 URL（不含密码）");
+                }
+            });
             cm.AddItem("移动到其他分组...", () => { this.OpenMoveProfileGroupDialog(connId); });
             if (isConn) {
                 cm.AddSeparator();
@@ -744,17 +772,12 @@ public partial class MainWindow {
             cm.AddItem("查看结构与 DDL", () => {
                 this.OpenOrActivateTableTab(connId, tblName, isView, 1);
             });
+            cm.AddItem("生成 SQL 模板 (SELECT/INSERT/UPDATE)...", () => {
+                this.ActivateConnectionSilent(connId);
+                this.OpenGenerateSqlModal(tblName);
+            });
             cm.AddItem("插入表名到当前 SQL", () => {
                 this.InsertIdentifierIntoSqlEditor(connId, tblName);
-            });
-            cm.AddItem("生成 SELECT 前 100 行", () => {
-                this.ActivateConnectionSilent(connId);
-                DbSession s = this.ActiveSession();
-                int prov = s != null ? s.ProviderId() : DbProvider.SQLite;
-                string qTbl = Dialect.QuoteIdentifier(prov, tblName);
-                this.ShowWorkspaceTab(2);
-                this.AddNewQueryTab("SELECT *\nFROM " + qTbl + "\nLIMIT 100;");
-                this.ExecuteEditorQuery(false);
             });
             cm.AddItem("统计总行数 (COUNT)", () => {
                 this.ActivateConnectionSilent(connId);
@@ -774,6 +797,10 @@ public partial class MainWindow {
             });
             if (!isView) {
                 cm.AddSeparator();
+                cm.AddItem("重命名数据表...", () => {
+                    this.ActivateConnectionSilent(connId);
+                    this.OpenRenameTableDialog(tblName);
+                });
                 cm.AddItem("添加字段...", () => {
                     this.ActivateConnectionSilent(connId);
                     this.activeTableName = tblName;
@@ -845,6 +872,7 @@ public partial class MainWindow {
         this.sqlEditor.ClampCursor();
         this.suppressEditorChangeCompletion = false;
         this.SaveCurrentQueryTabState();
+        this.UpdateQueryCaretAndSelectionUi();
         this.sqlEditor.Focus();
         this.app.RequestRedraw();
     }
@@ -967,13 +995,12 @@ public partial class MainWindow {
         }
     }
 
-    // 在多数据表标签栏中打开或激活指定 (连接, 表/视图) 标签页（已打开则无损切换，未打开则新增页签！）
     void OpenOrActivateTableTab(string connId, string tableName, bool isView, int targetWorkspaceTab) {
         this.SaveCurrentBrowseTabUiState();
         this.ActivateConnectionSilent(connId);
 
         ConnectionProfile prof = this.FindProfileById(connId);
-        string connName = prof != null ? prof.name : "";
+        string connName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
         string wantKey = connId + "|" + (isView ? "V:" : "T:") + tableName;
 
         int existingIdx = -1;
@@ -1009,6 +1036,8 @@ public partial class MainWindow {
         string tbl = this.activeTableName;
         TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(tbl) : null;
         string whereText = this.BuildEffectiveBrowseWhere(sess);
+        string sortCol = this.BuildEffectiveBrowseSortColumn();
+        bool sortDesc = this.browseSortDesc;
         int page = this.browsePage;
         int limit = this.browsePageSize;
         int offset = page * limit;
@@ -1020,7 +1049,7 @@ public partial class MainWindow {
             if (meta != null && !meta.detailLoaded) {
                 SchemaIntrospector.LoadTableDetailSync(sess, meta);
             }
-            outcome = sess.BrowseTableSync(tbl, whereText, limit, offset);
+            outcome = sess.BrowseTableSortedSync(tbl, whereText, sortCol, sortDesc, limit, offset);
             total = CrudEngine.CountRowsSync(sess, tbl, whereText);
             if (meta != null && whereText.Length == 0) {
                 meta.rowCountEstimate = total;
@@ -1056,8 +1085,9 @@ public partial class MainWindow {
                     this.SyncPagerTotals(total, page + 1);
                     this.SelectBrowseRowForInspector(0);
                     this.UpdateBrowseSelectionActionLabels();
-                    this.SetStatus(targetTab.TabTitle() + " · " + outcome.SummaryText()
-                        + (this.activeObjectIsView ? "（视图只读）" : "（支持行复选框多选一键克隆 · 双击改值 · Cmd/Ctrl+I 开关检视器）"));
+                    string sortBadge = sortCol.Length > 0 ? (" · 排序 " + sortCol + (sortDesc ? " DESC" : " ASC")) : "";
+                    this.SetStatus(targetTab.TabTitle() + sortBadge + " · " + outcome.SummaryText()
+                        + (this.activeObjectIsView ? "（视图只读）" : "（支持复选框多选一键克隆 · 双击改值 · 右键服务端排序）"));
                 }
                 this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), outcome.sql, outcome.elapsedMs, outcome.result.RowCount(), true);
             } else if (outcome != null) {
@@ -1072,49 +1102,4 @@ public partial class MainWindow {
     public void LoadActiveTableRows() {
         this.LoadSelectedTableBundle(false);
     }
-
-    void MountStructureGridsFromMeta(TableMeta meta) {
-        if (meta == null) { return; }
-        DbResult colRes = new DbResult();
-        colRes.SetColumnCount(6);
-        colRes.AddColumnName("列名");
-        colRes.AddColumnName("类型");
-        colRes.AddColumnName("主键");
-        colRes.AddColumnName("可空");
-        colRes.AddColumnName("默认值");
-        colRes.AddColumnName("备注");
-        for (int i = 0; i < meta.columns.Count; i = i + 1) {
-            ColumnMeta c = meta.columns[i];
-            List<string> r = new List<string>();
-            r.Add(c.name);
-            r.Add(c.dataType);
-            r.Add(c.primaryKey ? "PK" : "");
-            r.Add(c.nullable ? "YES" : "NO");
-            r.Add(c.defaultValue);
-            r.Add(c.comment);
-            colRes.AddRow(r);
-        }
-        this.MountGrid(this.structColsHost, colRes, false);
-
-        DbResult idxRes = new DbResult();
-        idxRes.SetColumnCount(4);
-        idxRes.AddColumnName("索引名");
-        idxRes.AddColumnName("唯一");
-        idxRes.AddColumnName("列");
-        idxRes.AddColumnName("定义");
-        for (int i = 0; i < meta.indexes.Count; i = i + 1) {
-            IndexMeta ix = meta.indexes[i];
-            List<string> r = new List<string>();
-            r.Add(ix.name);
-            r.Add(ix.unique ? "UNIQUE" : "INDEX");
-            r.Add(ix.columns);
-            r.Add(ix.definition);
-            idxRes.AddRow(r);
-        }
-        this.MountGrid(this.structIdxHost, idxRes, false);
-
-        string ddl = meta.ddl.Length > 0 ? meta.ddl : "-- 当前驱动未返回原始 CREATE DDL";
-        this.ddlViewer.SetText(ddl);
-    }
-
 }

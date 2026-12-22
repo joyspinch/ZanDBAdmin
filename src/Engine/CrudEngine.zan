@@ -17,7 +17,7 @@ public class CrudEngine {
         string filter = whereClause != null ? whereClause.Trim() : "";
         string sql = "SELECT COUNT(*) FROM " + qTable + (filter.Length > 0 ? " WHERE " + filter : "");
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(sql);
+            DbResult r = await sess.sqlConn.QueryAsync(sql, new DbParams());
             if (r != null && r.RowCount() > 0) {
                 return r.GetLong(0, 0);
             }
@@ -153,7 +153,7 @@ public class CrudEngine {
         }
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql);
+            int affected = await sess.sqlConn.ExecuteAsync(sql, new DbParams());
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);

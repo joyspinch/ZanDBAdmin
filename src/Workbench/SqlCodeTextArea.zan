@@ -6,10 +6,12 @@ namespace ZanDBAdmin;
 
 // 代码编辑器级 SQL / Redis 输入控件：
 // 1. 精确计算当前文本光标的屏幕锚点坐标 (caretX, caretBottomY)，驱动浮动候选补全弹窗紧贴光标下方弹出；
-// 2. 在浮层候选采纳 Tab / Enter 的同一事件周期精准吞掉尾随字符事件，杜绝补全后多插入缩进空格或换行符。
+// 2. 暴露当前选区文本 SelectedText() 与实时光标 (行, 列) 坐标 GetCaretLineCol()，驱动“运行选中”与编辑器状态栏；
+// 3. 在浮层候选采纳 Tab / Enter 的同一事件周期精准吞掉尾随字符事件，杜绝补全后多插入缩进空格或换行符。
 public class SqlCodeTextArea : TextArea {
     public bool suppressNextTabChar = false;
     public bool suppressNextEnterChar = false;
+    public Action onCaretOrSelectionChanged = null;
 
     public SqlCodeTextArea(string hintText) : base(hintText) { }
 
@@ -25,6 +27,43 @@ public class SqlCodeTextArea : TextArea {
         this.suppressNextTabChar = false;
         this.suppressNextEnterChar = false;
         return base.HandleSpecialTextChar(app, code);
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        base.OnPointerUp(e);
+        if (this.onCaretOrSelectionChanged != null) {
+            this.onCaretOrSelectionChanged();
+        }
+    }
+
+    // 返回当前高亮选中的 SQL 片段；无选区时返回空串。
+    public string SelectedText() {
+        if (!this.HasSel()) { return ""; }
+        string txt = this.GetText();
+        int s = this.SelStart();
+        int e = this.SelEnd();
+        if (s < 0) { s = 0; }
+        if (e > txt.Length) { e = txt.Length; }
+        if (e <= s) { return ""; }
+        return txt.Substring(s, e - s);
+    }
+
+    // 计算当前 cursorPos 所在的 1-based 行号与列号。
+    public void GetCaretLineCol(out int line1, out int col1) {
+        line1 = 1;
+        col1 = 1;
+        string txt = this.GetText();
+        int pos = this.cursorPos;
+        if (pos < 0) { pos = 0; }
+        if (pos > txt.Length) { pos = txt.Length; }
+        int lineStart = 0;
+        for (int i = 0; i < pos; i = i + 1) {
+            if ((txt[i] & 255) == 10) {
+                line1 = line1 + 1;
+                lineStart = i + 1;
+            }
+        }
+        col1 = (pos - lineStart) + 1;
     }
 
     // 计算当前 cursorPos 对应的光标底部像素坐标（供 OverlayHost.ShowAt 紧贴光标弹出候选列表）。
@@ -71,7 +110,6 @@ public class SqlCodeTextArea : TextArea {
         int cx = innerX + textW;
         int cy = innerY + (row + 1) * lineH - this.scrollY + app.Scale(3);
 
-        // 钳制在编辑器可视区内，避免滚动后浮层飘出编辑框上下边界
         int minX = innerX;
         int maxX = Math.Max(minX, innerX + innerW - app.Scale(24));
         int minY = this.by + lineH;

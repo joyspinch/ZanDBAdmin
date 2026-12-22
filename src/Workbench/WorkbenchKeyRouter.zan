@@ -79,8 +79,8 @@ public class WorkbenchKeyRouter : IKeyRouter {
                 }
             }
 
-            // 左右方向键 / Home / End 移动光标后同步刷新或收起浮层
-            if (keyCode >= 35 && keyCode <= 40) {
+            // 左右上下方向键 / Home / End / 全选移动光标或选区后同步刷新浮层与行号列号指示器
+            if ((keyCode >= 35 && keyCode <= 40) || ((keyCode == 65 || keyCode == 97) && hasPrimary)) {
                 this.win.ScheduleCompletionRefresh(false);
             }
         }

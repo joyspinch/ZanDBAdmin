@@ -6,9 +6,9 @@ using Zan.Gui.DataTable;
 namespace ZanDBAdmin;
 
 // 商业级同步内存表数据源（直接继承 DataSource，零后台线程字符串争用）：
-// - 支持数值列自动识别与右对齐排序；
-// - 支持 DataTable 双击单元格原地内联编辑（SetCell 乐观更新本地覆盖层并异步落库，失败可回滚）；
-// - 清晰区分 SQL NULL 与空字符串。
+// - 按真实列名长度 + 主键标记动态计算列宽，彻底杜绝 unit_price_cents 等长列名在数值列被截断为 unit_price_c...；
+// - 主键列头直观标注 ` · PK` 徽标；
+// - 支持数值列自动识别与右对齐排序、双击单元格原地内联编辑（失败自动回滚）及 SQL NULL 与空串区分。
 [ThreadSafe]
 public class DbResultRowSource : DataSource {
     public DbResult data;
@@ -106,13 +106,17 @@ public class DbResultRowSource : DataSource {
     }
 
     public static List<DataColumn> BuildColumns(DbResult res, bool allowEdit) {
+        return DbResultRowSource.BuildColumnsWithMeta(res, null, allowEdit);
+    }
+
+    public static List<DataColumn> BuildColumnsWithMeta(DbResult res, TableMeta meta, bool allowEdit) {
         List<DataColumn> cols = new List<DataColumn>();
         if (res == null || res.ColumnCount() == 0) {
             cols.Add(DataColumn.Field(new DataColumn("结果", 220), "col_0"));
             return cols;
         }
         int n = res.ColumnCount();
-        int sampleRows = res.RowCount() < 24 ? res.RowCount() : 24;
+        int sampleRows = res.RowCount() < 32 ? res.RowCount() : 32;
 
         for (int i = 0; i < n; i = i + 1) {
             string name = res.GetColumnName(i);
@@ -120,26 +124,41 @@ public class DbResultRowSource : DataSource {
                 name = "col_" + Convert.ToString(i);
             }
             string low = name.ToLower();
+            bool isPk = false;
+            if (meta != null) {
+                for (int m = 0; m < meta.columns.Count; m = m + 1) {
+                    if (meta.columns[m].name.ToLower() == low) {
+                        isPk = meta.columns[m].primaryKey;
+                        break;
+                    }
+                }
+            }
+
+            string headerTitle = isPk ? (name + " · PK") : name;
             bool isNum = DbResultRowSource.DetectNumericColumn(res, i, sampleRows);
 
-            int w = 136;
-            if (low == "id" || low == "#" || low == "pk") { w = 78; }
-            else if (isNum) { w = 112; }
-            else if (low.EndsWith("_at") || low.EndsWith("_time") || low == "created" || low == "updated") { w = 164; }
-            else if (name.Length > 12) { w = 184; }
+            int w = 132;
+            if ((low == "id" || low == "#" || low == "pk") && !isPk) { w = 78; }
+            else if (low == "id" && isPk) { w = 96; }
+            else if (isNum) { w = 116; }
+            else if (low.EndsWith("_at") || low.EndsWith("_time") || low == "created" || low == "updated") { w = 168; }
 
-            // 计算前若干行的最大字符宽度，自动舒展长文本列，减少截断
-            int maxLen = name.Length;
+            // 确保表头文本（含排序箭头热区）绝不被裁成 "..."
+            int minHeaderW = headerTitle.Length * 9 + 34;
+            if (w < minHeaderW) { w = minHeaderW; }
+
+            int maxLen = headerTitle.Length;
             for (int r = 0; r < sampleRows; r = r + 1) {
                 if (!res.IsNull(r, i)) {
                     int sl = res.GetString(r, i).Length;
                     if (sl > maxLen) { maxLen = sl; }
                 }
             }
-            if (!isNum && maxLen > 22 && w < 220) { w = 220; }
-            if (!isNum && maxLen > 42 && w < 280) { w = 280; }
+            if (!isNum && maxLen > 20 && w < 216) { w = 216; }
+            if (!isNum && maxLen > 38 && w < 300) { w = 300; }
+            if (!isNum && maxLen > 64 && w < 380) { w = 380; }
 
-            DataColumn col = isNum ? DataColumn.Numeric(name, w) : DataColumn.Text(name, w);
+            DataColumn col = isNum ? DataColumn.Numeric(headerTitle, w) : DataColumn.Text(headerTitle, w);
             DataColumn.Field(col, "c_" + Convert.ToString(i));
             if (allowEdit) {
                 col.editable = true;
@@ -166,7 +185,6 @@ public class DbResultRowSource : DataSource {
         int i = 0;
         if ((s[0] & 255) == 45 || (s[0] & 255) == 43) { i = 1; }
         if (i >= s.Length) { return false; }
-        // 避免把前导 0 编号（如 0012）当数值截断
         if (s.Length - i > 1 && (s[i] & 255) == 48 && (s[i + 1] & 255) != 46) {
             return false;
         }

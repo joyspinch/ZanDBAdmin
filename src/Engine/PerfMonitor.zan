@@ -98,7 +98,7 @@ public class PerfMonitor {
             explainSql = "EXPLAIN QUERY PLAN " + trimmed;
         }
         try {
-            DbResult res = await sess.sqlConn.QueryAsync(explainSql);
+            DbResult res = await sess.sqlConn.QueryAsync(explainSql, new DbParams());
             return QueryOutcome.Rows(explainSql, res, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(explainSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -212,7 +212,7 @@ public class PerfMonitor {
         long totalBytes = pageCount * pageSize;
         snap.memoryOrSize = PerfMonitor.FormatBytes(totalBytes);
         snap.throughputText = "Journal: " + journal + " · " + Convert.ToString(pageSize) + "B";
-        snap.statusSummary = "SQLite 健康 · 文件 " + snap.memoryOrSize + " · 空闲页 " + Convert.ToString(freelist);
+        snap.statusSummary = "健康 · 文件 " + snap.memoryOrSize + " · 空闲页 " + Convert.ToString(freelist);
 
         DbResult kv = new DbResult();
         kv.SetColumnCount(2);
@@ -281,7 +281,7 @@ public class PerfMonitor {
         long avgQps = upSec > 0L ? (qTotal / upSec) : 0L;
         snap.throughputText = Convert.ToString(avgQps) + " avg QPS · Running: " + tr;
         snap.memoryOrSize = "Recv " + PerfMonitor.FormatBytes(PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Bytes_received", "0")));
-        snap.statusSummary = "MySQL 运行中 · 连接 " + tc + " · 缓冲池命中率 " + snap.CacheHitText();
+        snap.statusSummary = "运行中 · 连接 " + tc + " · 缓冲池命中率 " + snap.CacheHitText();
 
         DbResult kv = new DbResult();
         kv.SetColumnCount(2);
@@ -318,7 +318,7 @@ public class PerfMonitor {
                     snap.cacheHitRatePct = (double)blksHit * 100.0 / (double)(blksHit + blksRead);
                 }
                 snap.throughputText = "Commits: " + Convert.ToString(commits) + " · Rollbacks: " + Convert.ToString(rollbacks);
-                snap.statusSummary = "PostgreSQL 健康 · 活跃连接 " + Convert.ToString(snap.activeConnections)
+                snap.statusSummary = "健康 · 活跃连接 " + Convert.ToString(snap.activeConnections)
                     + " · 缓存命中率 " + snap.CacheHitText();
 
                 DbResult kv = new DbResult();
@@ -351,7 +351,7 @@ public class PerfMonitor {
                 "SELECT session_id, login_name, status, cpu_time, reads, writes FROM sys.dm_exec_sessions WHERE is_user_process = 1");
             snap.sessionsTable = r != null ? r : DbResult.Empty();
             snap.activeConnections = snap.sessionsTable.RowCount();
-            snap.statusSummary = "SQL Server 运行中 · 用户会话 " + Convert.ToString(snap.activeConnections);
+            snap.statusSummary = "运行中 · 用户会话 " + Convert.ToString(snap.activeConnections);
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
         }
@@ -390,7 +390,7 @@ public class PerfMonitor {
         if (hits + misses > 0L) {
             snap.cacheHitRatePct = (double)hits * 100.0 / (double)(hits + misses);
         }
-        snap.statusSummary = "Redis 运行中 · 内存 " + mem + " · " + ops + " ops/s · 命中率 " + snap.CacheHitText();
+        snap.statusSummary = "运行中 · 内存 " + mem + " · " + ops + " ops/s · 命中率 " + snap.CacheHitText();
 
         DbResult kv = new DbResult();
         kv.SetColumnCount(2);

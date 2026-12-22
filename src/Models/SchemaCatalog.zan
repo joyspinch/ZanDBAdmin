@@ -60,6 +60,20 @@ public class TableMeta {
         this.name = name != null ? name : "";
         this.kind = kind != null ? kind : "TABLE";
     }
+
+    public bool IsView() {
+        return this.kind == "VIEW";
+    }
+
+    public List<string> PrimaryKeyColumns() {
+        List<string> pks = new List<string>();
+        for (int i = 0; i < this.columns.Count; i = i + 1) {
+            if (this.columns[i].primaryKey) {
+                pks.Add(this.columns[i].name);
+            }
+        }
+        return pks;
+    }
 }
 
 // 活跃会话的实时元数据目录（供左侧对象树与 SQL/Redis 自动补全共享，零幻觉单一事实源）。

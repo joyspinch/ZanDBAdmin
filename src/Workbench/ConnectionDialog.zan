@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui;
-using Zan.Gui.Tasks;
+using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 新建/编辑数据库连接对话框（FormGroup 自动对齐 + 密码掩码 + 11 种引擎动态字段 + 异步测试连接）。
+// 新建/编辑数据库连接对话框：
+// - 支持一行 URL 连接串智能解析填入（mysql://、postgresql://、redis://、sqlserver://、sqlite://）与一键复制为 URL；
+// - FormGroup 自动左对齐 + 密码掩码 + 11 种引擎动态字段 + 异步测试连接。
 [ThreadSafe]
 public class ConnectionDialog {
     App app;
@@ -15,6 +17,7 @@ public class ConnectionDialog {
     ConnectionProfile editing;
     Modal modal;
 
+    Input uriImportInput;
     SelectBox engineSelect;
     Input nameInput;
     Input groupInput;
@@ -89,9 +92,49 @@ public class ConnectionDialog {
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
+        // URL 连接串一键智能解析栏（对标 TablePlus / DataGrip 从环境变量或云控制台一键导入）
+        Flex uriBar = Flex.Row().AlignCenter();
+        uriBar.AddClass("db-subbar");
+        this.uriImportInput = new Input("粘贴 URL 一键解析（如 mysql://user:pwd@127.0.0.1:3306/db 或 redis://host:6379/0）");
+        this.uriImportInput.Clearable = true;
+        this.uriImportInput.Grow();
+        this.uriImportInput.Submit.Add(() => { this.ApplyUriText(this.uriImportInput.GetText()); });
+
+        Button btnParseUri = new Button("解析 URL").Secondary().Small();
+        btnParseUri.AddClass("db-no-shrink");
+        btnParseUri.Click.Add(() => { this.ApplyUriText(this.uriImportInput.GetText()); });
+
+        Button btnPasteUri = new Button("剪贴板导入").Ghost().Small();
+        btnPasteUri.AddClass("db-no-shrink");
+        btnPasteUri.Click.Add(() => {
+            string clip = NativeClipboard.GetText();
+            if (clip != null && clip.Trim().Length > 0) {
+                this.uriImportInput.SetText(clip.Trim());
+                this.ApplyUriText(clip.Trim());
+            } else {
+                this.testStatus.Text = "剪贴板为空，请先复制连接 URL";
+                this.app.RequestRedraw();
+            }
+        });
+
+        Button btnCopyUri = new Button("复制 URL").Ghost().Small();
+        btnCopyUri.AddClass("db-no-shrink");
+        btnCopyUri.Click.Add(() => {
+            string u = ConnectionUriParser.ToUri(this.CollectProfile(), false);
+            NativeClipboard.SetText(u);
+            Toast.Show(this.app, "已复制脱敏连接 URL");
+        });
+
+        uriBar.Add(this.uriImportInput);
+        uriBar.Add(btnParseUri);
+        uriBar.Add(btnPasteUri);
+        uriBar.Add(btnCopyUri);
+        body.Add(uriBar);
+
         FormGroup fg = new FormGroup();
         fg.LabelPlacement("left");
-        fg.LabelWidth(0);
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(88);
 
         List<string> engineNames = EngineKind.AllDisplayNames();
         this.engineSelect = SelectBox.FromOptions(engineNames, "选择数据库引擎");
@@ -99,7 +142,7 @@ public class ConnectionDialog {
         this.engineSelect.Change.Add(() => { this.OnEngineChanged(); });
         fg.Add("数据库引擎", this.engineSelect);
 
-        this.nameInput = new Input("例如：生产 MySQL 只读");
+        this.nameInput = new Input("例如：生产订单库只读");
         this.nameInput.SetText(this.editing.name);
         fg.Add("连接名称", this.nameInput);
 
@@ -151,7 +194,7 @@ public class ConnectionDialog {
 
         body.Add(fg);
 
-        this.testStatus = new Label("点击“测试连接”验证连通性。");
+        this.testStatus = new Label("提示：支持粘贴连接 URL 自动填入，或点击左下“测试连接”验证连通性。");
         this.testStatus.AddClass("db-muted");
         this.testStatus.wrap = true;
         body.Add(this.testStatus);
@@ -176,6 +219,33 @@ public class ConnectionDialog {
         this.modal.Add(body);
         this.SyncFieldVisibility(this.editing.engine);
         this.modal.Show(this.app);
+    }
+
+    void ApplyUriText(string rawUri) {
+        ConnectionProfile parsed = this.CollectProfile();
+        string err = "";
+        if (!ConnectionUriParser.TryParseUri(rawUri, parsed, out err)) {
+            this.testStatus.Text = "URL 解析失败：" + err;
+            this.app.RequestRedraw();
+            return;
+        }
+        this.editing = parsed;
+        this.engineSelect.SetIndex(this.IndexOfEngine(parsed.engine));
+        this.nameInput.SetText(parsed.name);
+        this.groupInput.SetText(parsed.groupName);
+        this.hostInput.SetText(parsed.host);
+        this.portInput.SetText(parsed.port > 0 ? Convert.ToString(parsed.port) : "");
+        this.dbInput.SetText(parsed.database);
+        this.redisDbInput.SetText(Convert.ToString(parsed.redisDb));
+        this.userInput.SetText(parsed.user);
+        this.passInput.SetText(parsed.password);
+        this.fileInput.SetText(parsed.filePath);
+        this.tlsCheck.SetChecked(parsed.useTls);
+        this.readOnlyCheck.SetChecked(parsed.readOnly);
+        this.SyncFieldVisibility(parsed.engine);
+        this.testStatus.Text = "已从 URL 解析填入：" + EngineKind.DisplayName(parsed.engine) + " · " + parsed.EndpointSummary();
+        Toast.Show(this.app, "已解析填入连接参数");
+        this.app.RequestRedraw();
     }
 
     int IndexOfEngine(int kind) {

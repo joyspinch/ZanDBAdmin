@@ -10,9 +10,9 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 右侧行详情检视器、表结构视图与选中行批量克隆/CRUD/DDL 操作：
+// MainWindow 右侧行详情检视器与基于真实选中行（单选或多选复选框）的批量克隆/CRUD 操作：
 // - 双层防截断行检视器头部（第 1 行标题 + 显式“收起 ×”开关，第 2 行全宽不缩水动作栏）；
-// - 基于真实选中行（SelectedRowIndices 单选或多选复选框）的一键克隆、删除与跨方言 DDL 弹窗。
+// - 基于真实选中行（SelectedRowIndices 单选或多选复选框）的一键克隆、弹窗编辑与批量删除。
 public partial class MainWindow {
     public void ToggleRecordInspector() {
         this.inspectorOpen = !this.inspectorOpen;
@@ -399,105 +399,30 @@ public partial class MainWindow {
         });
     }
 
-    Panel BuildStructurePane() {
-        Panel pane = Panel.Column();
-        pane.AddClass("db-pane");
-        pane.Grow();
-
-        Flex bar = Flex.Row().Between().AlignCenter();
-        bar.AddClass("db-toolbar-strip");
-        this.structTitle = new Label("选择左侧表查看结构与 DDL");
-        this.structTitle.AddClass("db-section-title");
-
-        Flex actions = Flex.Row().AlignCenter();
-        actions.AddClass("db-subbar");
-        Button btnCopyDdl = new Button("复制 DDL").Ghost().Small();
-        btnCopyDdl.AddClass("db-no-shrink");
-        btnCopyDdl.Click.Add(() => {
-            if (this.ddlViewer != null) {
-                NativeClipboard.SetText(this.ddlViewer.GetText());
-                Toast.Show(this.app, "已复制 CREATE DDL");
-            }
-        });
-        Button btnAddCol = new Button("添加字段").Ghost().Small();
-        btnAddCol.AddClass("db-no-shrink");
-        btnAddCol.Click.Add(() => { this.OpenAddColumnDialog(); });
-        Button btnAddIdx = new Button("新建索引").Ghost().Small();
-        btnAddIdx.AddClass("db-no-shrink");
-        btnAddIdx.Click.Add(() => { this.OpenCreateIndexDialog(); });
-        Button btnDropTbl = new Button("删除表").Ghost().Small();
-        btnDropTbl.AddClass("db-no-shrink");
-        btnDropTbl.Click.Add(() => { this.PromptDropActiveTable(); });
-        Button btnNewTbl = new Button("+ 新建表").Primary().Small();
-        btnNewTbl.AddClass("db-no-shrink");
-        btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
-        actions.Add(btnCopyDdl);
-        actions.Add(btnAddCol);
-        actions.Add(btnAddIdx);
-        actions.Add(btnDropTbl);
-        actions.Add(btnNewTbl);
-
-        bar.Add(this.structTitle);
-        bar.Add(actions);
-        pane.Add(bar);
-
-        this.structSubTabs = new Tabs(Tabs.Line());
-        this.structSubTabs.AddClass("db-no-shrink");
-        this.structSubTabs.OptionsSource = "字段定义|索引列表|CREATE DDL";
-        this.structSubTabs.TabChanged.Add(() => { this.ShowStructSubTab(this.structSubTabs.Active()); });
-        pane.Add(this.structSubTabs);
-
-        this.structColsHost = Panel.Column();
-        this.structColsHost.AddClass("db-grid-host");
-        this.structColsHost.Grow();
-        pane.Add(this.structColsHost);
-
-        this.structIdxHost = Panel.Column();
-        this.structIdxHost.AddClass("db-grid-host");
-        this.structIdxHost.Grow();
-        pane.Add(this.structIdxHost);
-
-        this.structDdlPane = Panel.Column();
-        this.structDdlPane.Grow();
-        this.ddlViewer = new TextArea("DDL 将在此展示...");
-        this.ddlViewer.AddClass("db-ddl-box");
-        this.ddlViewer.Grow();
-        this.structDdlPane.Add(this.ddlViewer);
-        pane.Add(this.structDdlPane);
-
-        this.ShowStructSubTab(0);
-        return pane;
-    }
-
-    void ShowStructSubTab(int idx) {
-        if (this.structSubTabs == null) { return; }
-        this.structSubTabs.ActiveIndex.Set(idx);
-        this.structColsHost.SetShown(idx == 0);
-        this.structIdxHost.SetShown(idx == 1);
-        this.structDdlPane.SetShown(idx == 2);
-        this.app.RequestRedraw();
-    }
-
     void OpenActiveTableInNewQuery() {
         DbSession sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0) {
             this.SetStatus("请先在左侧选择一张表");
             return;
         }
-        string qTbl = Dialect.QuoteIdentifier(sess.ProviderId(), this.activeTableName);
+        int prov = sess.ProviderId();
+        string qTbl = Dialect.QuoteIdentifier(prov, this.activeTableName);
         string w = this.BuildEffectiveBrowseWhere(sess);
+        string sortCol = this.BuildEffectiveBrowseSortColumn();
+        string orderSql = sortCol.Length > 0
+            ? ("\nORDER BY " + Dialect.QuoteIdentifier(prov, sortCol) + (this.browseSortDesc ? " DESC" : " ASC"))
+            : "";
         string sql = "SELECT *\nFROM " + qTbl
             + (w.Length > 0 ? "\nWHERE " + w : "")
+            + orderSql
             + "\nLIMIT " + Convert.ToString(this.browsePageSize) + ";";
         this.ShowWorkspaceTab(2);
         this.AddNewQueryTab(sql);
         this.ExecuteEditorQuery(false);
     }
 
-
     // ---- 基于真实【选中行】（单选或复选框多选）的快速克隆、编辑与删除 ----
 
-    // 权威解析当前表格中选中的全部源行索引：严格优先读取 DataTableState.SelectedRowIndices()，绝不被悬停或偶然的 HitRow 抢夺！
     List<int> ResolveSelectedBrowseRows() {
         List<int> result = new List<int>();
         if (this.lastBrowseResult == null || this.lastBrowseResult.RowCount() == 0) {
@@ -593,7 +518,6 @@ public partial class MainWindow {
         dlg.OpenDuplicate(this.lastBrowseResult, rowIdx, this.browseRowSource);
     }
 
-    // 一键克隆【所有当前选中行】（支持单选 1 行或通过左侧复选框多选 N 行批量克隆）
     public void DirectCloneSelectedRows() {
         DbSession sess = this.ActiveSession();
         DbResult res = this.lastBrowseResult;
@@ -796,137 +720,6 @@ public partial class MainWindow {
             } else {
                 Toast.Show(this.app, lastErr.Length > 0 ? lastErr : "删除失败");
                 this.SetStatus("删除失败: " + lastErr);
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    // ---- 表结构 DDL 操作 ----
-
-    void OpenCreateTableDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
-            this.SetStatus("请先连接一个 SQL 数据库再新建表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            this.RefreshActiveSchema();
-        });
-        dlg.OpenCreateTable();
-    }
-
-    void OpenAddColumnDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择一张表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(this.activeTableName);
-            if (m != null) { m.detailLoaded = false; }
-            this.LoadSelectedTableBundle(true);
-        });
-        dlg.OpenAddColumn(this.activeTableName);
-    }
-
-    void OpenCreateIndexDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择一张表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(this.activeTableName);
-            if (m != null) { m.detailLoaded = false; }
-            this.LoadSelectedTableBundle(false);
-        });
-        dlg.OpenCreateIndex(this.activeTableName);
-    }
-
-    void PromptClearTableByName(string tbl) {
-        if (tbl == null || tbl.Length == 0) { return; }
-        this.ConfirmDanger(
-            "确认清空表数据",
-            "即将执行 DELETE 清空表「" + tbl + "」中的全部记录（保留表结构），此操作不可撤销。",
-            "确认清空",
-            () => { this.ClearTableByName(tbl); }
-        );
-    }
-
-    void ClearTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl.Length == 0) { return; }
-        this.SetStatus("正在清空表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.ClearTableSync(sess, tbl);
-        }, (Exception ex) => {
-            if (ex != null) {
-                this.SetStatus("清空失败: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已清空表 " + tbl);
-                this.SetStatus("已清空表 " + tbl + " · " + outcome.SummaryText());
-                if (this.activeTableName == tbl) {
-                    this.LoadActiveTableRows();
-                }
-                this.RefreshActiveSchema();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    void PromptDropActiveTable() {
-        if (this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择要删除的表");
-            return;
-        }
-        this.PromptDropTableByName(this.activeTableName);
-    }
-
-    void PromptDropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl == null || tbl.Length == 0) { return; }
-        this.ConfirmDanger(
-            "确认删除数据表",
-            "即将执行 DROP TABLE 删除表「" + tbl + "」及其全部数据，此操作不可撤销。",
-            "确认删除表",
-            () => { this.DropTableByName(tbl); }
-        );
-    }
-
-    void DropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl.Length == 0) { return; }
-        string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), tbl);
-        string droppedConnId = sess.profile.id;
-        this.SetStatus("正在删除表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = sess.RunCommandSync(ddl);
-        }, (Exception ex) => {
-            if (ex != null) {
-                this.SetStatus("删表失败: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                for (int i = this.browseTabs.Count - 1; i >= 0; i = i - 1) {
-                    if (this.browseTabs[i].connId == droppedConnId && this.browseTabs[i].tableName == tbl) {
-                        this.CloseBrowseTabAt(i);
-                    }
-                }
-                Toast.Show(this.app, "已删除表 " + tbl);
-                this.SetStatus("已删除表 " + tbl);
-                this.RefreshActiveSchema();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
             }
             this.app.RequestRedraw();
         });

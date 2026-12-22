@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 确定性数据库连接 URL / URI 解析与导出器（零 AI）：
+// 支持 mysql://、mariadb://、postgres://、postgresql://、opengauss://、kingbase://、
+// sqlserver://、mssql://、redis://、rediss://、sqlite://、taos:// 等标准连接串一键互转。
+public class ConnectionUriParser {
+    public static bool TryParseUri(string rawUri, ConnectionProfile target, out string error) {
+        error = "";
+        if (rawUri == null || target == null) {
+            error = "连接串为空";
+            return false;
+        }
+        string s = rawUri.Trim();
+        if (s.Length == 0) {
+            error = "请输入或粘贴数据库连接 URL";
+            return false;
+        }
+
+        int schemeSep = s.IndexOf("://", 0);
+        if (schemeSep <= 0) {
+            // 兼容本地直接粘贴 .db / .sqlite 绝对路径
+            if (s.StartsWith("/") || s.EndsWith(".db") || s.EndsWith(".sqlite") || s.EndsWith(".sqlite3")) {
+                target.engine = EngineKind.SQLite;
+                target.filePath = s;
+                target.name = ConnectionUriParser.FileStem(s);
+                return true;
+            }
+            error = "未识别的 URL 格式（示例：mysql://user:pass@127.0.0.1:3306/dbname）";
+            return false;
+        }
+
+        string scheme = s.Substring(0, schemeSep).ToLower();
+        string rest = s.Substring(schemeSep + 3, s.Length - schemeSep - 3);
+
+        int engine = -1;
+        bool forceTls = false;
+        if (scheme == "mysql") { engine = EngineKind.MySQL; }
+        else if (scheme == "mariadb") { engine = EngineKind.MariaDB; }
+        else if (scheme == "postgres" || scheme == "postgresql" || scheme == "pgsql") { engine = EngineKind.PostgreSQL; }
+        else if (scheme == "opengauss") { engine = EngineKind.OpenGauss; }
+        else if (scheme == "kingbase") { engine = EngineKind.Kingbase; }
+        else if (scheme == "sqlserver" || scheme == "mssql") { engine = EngineKind.SqlServer; }
+        else if (scheme == "redis") { engine = EngineKind.Redis; }
+        else if (scheme == "rediss") { engine = EngineKind.Redis; forceTls = true; }
+        else if (scheme == "sqlite" || scheme == "sqlite3") { engine = EngineKind.SQLite; }
+        else if (scheme == "firebird") { engine = EngineKind.Firebird; }
+        else if (scheme == "taos" || scheme == "tdengine") { engine = EngineKind.TDengine; }
+
+        if (engine < 0) {
+            error = "暂不支持的协议头: " + scheme + "://";
+            return false;
+        }
+
+        // 切分查询参数 ?k=v&...
+        string queryPart = "";
+        int qPos = rest.IndexOf("?", 0);
+        if (qPos >= 0) {
+            queryPart = rest.Substring(qPos + 1, rest.Length - qPos - 1);
+            rest = rest.Substring(0, qPos);
+        }
+
+        if (engine == EngineKind.SQLite) {
+            string path = ConnectionUriParser.PercentDecode(rest);
+            if (path.Length == 0) {
+                error = "SQLite URL 缺少文件路径（示例：sqlite:///tmp/demo.db）";
+                return false;
+            }
+            target.engine = EngineKind.SQLite;
+            target.filePath = path;
+            target.database = "main";
+            if (target.name.Length == 0 || target.name == "新建连接") {
+                target.name = ConnectionUriParser.FileStem(path);
+            }
+            ConnectionUriParser.ApplyQueryFlags(queryPart, target, forceTls);
+            return true;
+        }
+
+        // 切分路径 /dbname 或 /redisDb
+        string pathPart = "";
+        int slashPos = rest.IndexOf("/", 0);
+        if (slashPos >= 0) {
+            pathPart = ConnectionUriParser.PercentDecode(rest.Substring(slashPos + 1, rest.Length - slashPos - 1));
+            rest = rest.Substring(0, slashPos);
+        }
+
+        // 切分认证 user:pass@host:port（按最后一个 '@' 切分以兼容未编码密码字符）
+        string authPart = "";
+        string hostPortPart = rest;
+        int atPos = rest.LastIndexOf("@");
+        if (atPos >= 0) {
+            authPart = rest.Substring(0, atPos);
+            hostPortPart = rest.Substring(atPos + 1, rest.Length - atPos - 1);
+        }
+
+        string user = "";
+        string pass = "";
+        if (authPart.Length > 0) {
+            int colonAuth = authPart.IndexOf(":", 0);
+            if (colonAuth >= 0) {
+                user = ConnectionUriParser.PercentDecode(authPart.Substring(0, colonAuth));
+                pass = ConnectionUriParser.PercentDecode(authPart.Substring(colonAuth + 1, authPart.Length - colonAuth - 1));
+            } else {
+                user = ConnectionUriParser.PercentDecode(authPart);
+            }
+        }
+
+        string host = hostPortPart.Trim();
+        int port = EngineKind.DefaultPort(engine);
+        if (host.StartsWith("[")) {
+            int closeBracket = host.IndexOf("]", 0);
+            if (closeBracket > 0) {
+                string ipv6 = host.Substring(1, closeBracket - 1);
+                if (closeBracket + 2 < host.Length && (host[closeBracket + 1] & 255) == 58) {
+                    string pStr = host.Substring(closeBracket + 2, host.Length - closeBracket - 2);
+                    port = ConnectionUriParser.ParsePortOrDefault(pStr, port);
+                }
+                host = ipv6;
+            }
+        } else {
+            int colonHost = host.LastIndexOf(":");
+            if (colonHost > 0) {
+                string pStr = host.Substring(colonHost + 1, host.Length - colonHost - 1);
+                port = ConnectionUriParser.ParsePortOrDefault(pStr, port);
+                host = host.Substring(0, colonHost);
+            }
+        }
+
+        if (host.Length == 0) {
+            error = "URL 中缺少主机地址";
+            return false;
+        }
+
+        target.engine = engine;
+        target.host = host;
+        target.port = port;
+        if (user.Length > 0) {
+            target.user = user;
+        } else if (target.user.Length == 0) {
+            target.user = EngineKind.DefaultUser(engine);
+        }
+        target.password = pass;
+
+        if (EngineKind.IsRedis(engine)) {
+            if (pathPart.Length > 0) {
+                try { target.redisDb = Convert.ToInt(pathPart); } catch (Exception e) { target.redisDb = 0; }
+            }
+        } else if (pathPart.Length > 0) {
+            target.database = pathPart;
+        }
+
+        target.useTls = forceTls;
+        ConnectionUriParser.ApplyQueryFlags(queryPart, target, forceTls);
+
+        if (target.name.Length == 0 || target.name == "新建连接") {
+            string suffix = EngineKind.IsRedis(engine)
+                ? ("db" + Convert.ToString(target.redisDb))
+                : (target.database.Length > 0 ? target.database : host);
+            target.name = suffix + " (" + host + ")";
+        }
+        return true;
+    }
+
+    public static string ToUri(ConnectionProfile p, bool includePassword) {
+        if (p == null) { return ""; }
+        if (p.engine == EngineKind.SQLite) {
+            return "sqlite://" + (p.filePath != null ? p.filePath : "");
+        }
+        if (EngineKind.IsOdbc(p.engine)) {
+            return p.odbcConnStr != null ? p.odbcConnStr : "";
+        }
+        string scheme = EngineKind.KeyOf(p.engine);
+        if (p.engine == EngineKind.Redis && p.useTls) {
+            scheme = "rediss";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(scheme);
+        sb.Append("://");
+
+        bool hasUser = p.user != null && p.user.Length > 0;
+        bool hasPass = includePassword && p.password != null && p.password.Length > 0;
+        if (hasUser || hasPass) {
+            if (hasUser) { sb.Append(ConnectionUriParser.PercentEncodeAuth(p.user)); }
+            if (hasPass) {
+                sb.Append(":");
+                sb.Append(ConnectionUriParser.PercentEncodeAuth(p.password));
+            }
+            sb.Append("@");
+        }
+
+        string host = (p.host != null && p.host.Length > 0) ? p.host : "127.0.0.1";
+        int port = p.port > 0 ? p.port : EngineKind.DefaultPort(p.engine);
+        sb.Append(host);
+        if (port > 0) {
+            sb.Append(":");
+            sb.Append(Convert.ToString(port));
+        }
+
+        if (EngineKind.IsRedis(p.engine)) {
+            sb.Append("/");
+            sb.Append(Convert.ToString(p.redisDb >= 0 ? p.redisDb : 0));
+        } else if (p.database != null && p.database.Length > 0) {
+            sb.Append("/");
+            sb.Append(p.database);
+        }
+
+        List<string> qParams = new List<string>();
+        if (p.useTls && scheme != "rediss") {
+            qParams.Add("tls=true");
+        }
+        if (p.readOnly) {
+            qParams.Add("readonly=true");
+        }
+        if (qParams.Count > 0) {
+            sb.Append("?");
+            for (int i = 0; i < qParams.Count; i = i + 1) {
+                if (i > 0) { sb.Append("&"); }
+                sb.Append(qParams[i]);
+            }
+        }
+        return sb.ToString();
+    }
+
+    static void ApplyQueryFlags(string queryPart, ConnectionProfile target, bool forceTls) {
+        if (forceTls) { target.useTls = true; }
+        if (queryPart == null || queryPart.Length == 0) { return; }
+        List<string> pairs = queryPart.Split("&");
+        for (int i = 0; i < pairs.Count; i = i + 1) {
+            string kv = pairs[i];
+            int eq = kv.IndexOf("=", 0);
+            if (eq <= 0) { continue; }
+            string k = kv.Substring(0, eq).Trim().ToLower();
+            string v = ConnectionUriParser.PercentDecode(kv.Substring(eq + 1, kv.Length - eq - 1)).Trim().ToLower();
+            if (k == "sslmode" || k == "ssl" || k == "tls" || k == "encrypt") {
+                if (v == "1" || v == "true" || v == "require" || v == "verify-ca" || v == "verify-full" || v == "yes") {
+                    target.useTls = true;
+                } else if (v == "0" || v == "false" || v == "disable" || v == "no") {
+                    target.useTls = forceTls;
+                }
+            } else if (k == "readonly" || k == "read_only") {
+                target.readOnly = (v == "1" || v == "true" || v == "yes");
+            }
+        }
+    }
+
+    static int ParsePortOrDefault(string s, int defPort) {
+        if (s == null || s.Length == 0) { return defPort; }
+        try {
+            int p = Convert.ToInt(s);
+            return (p > 0 && p <= 65535) ? p : defPort;
+        } catch (Exception e) {
+            return defPort;
+        }
+    }
+
+    static string FileStem(string path) {
+        if (path == null || path.Length == 0) { return "SQLite 数据库"; }
+        int slash = path.LastIndexOf("/");
+        string name = slash >= 0 ? path.Substring(slash + 1, path.Length - slash - 1) : path;
+        return name.Length > 0 ? name : "SQLite 数据库";
+    }
+
+    static int HexVal(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    static string PercentDecode(string s) {
+        if (s == null || s.IndexOf("%", 0) < 0) { return s != null ? s : ""; }
+        int n = s.Length;
+        byte[] buf = new byte[n];
+        int w = 0;
+        int i = 0;
+        while (i < n) {
+            int c = s[i] & 255;
+            if (c == 37 && i + 2 < n) {
+                int hi = ConnectionUriParser.HexVal(s[i + 1] & 255);
+                int lo = ConnectionUriParser.HexVal(s[i + 2] & 255);
+                if (hi >= 0 && lo >= 0) {
+                    buf[w] = (byte)((hi << 4) | lo);
+                    w = w + 1;
+                    i = i + 3;
+                    continue;
+                }
+            }
+            buf[w] = (byte)c;
+            w = w + 1;
+            i = i + 1;
+        }
+        return Encoding.UTF8.GetString(buf, 0, w);
+    }
+
+    static string PercentEncodeAuth(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        string hex = "0123456789ABCDEF";
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 64 || c == 58 || c == 47 || c == 63 || c == 37 || c == 32) {
+                sb.Append("%");
+                sb.Append(hex.Substring((c >> 4) & 15, 1));
+                sb.Append(hex.Substring(c & 15, 1));
+            } else {
+                sb.Append(s.Substring(i, 1));
+            }
+        }
+        return sb.ToString();
+    }
+}

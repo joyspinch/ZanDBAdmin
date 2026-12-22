@@ -1,0 +1,46 @@
+using System;
+
+namespace ZanDBAdmin;
+
+// 结构化执行历史与收藏夹条目（持久化连接名、引擎标识、耗时、影响/返回行数与 ★ 收藏置顶状态）。
+[ThreadSafe]
+public class HistoryEntry {
+    public string sql = "";
+    public string connName = "";
+    public string engineBadge = "";
+    public long elapsedMs = 0L;
+    public int rowCount = 0;
+    public long timestampMs = 0L;
+    public bool pinned = false;
+    public bool ok = true;
+
+    public HistoryEntry() { }
+
+    public HistoryEntry(string sql, string connName, string engineBadge, long elapsedMs, int rowCount, bool ok) {
+        this.sql = sql != null ? sql : "";
+        this.connName = connName != null ? connName : "";
+        this.engineBadge = engineBadge != null ? engineBadge : "";
+        this.elapsedMs = elapsedMs;
+        this.rowCount = rowCount;
+        this.timestampMs = DateTime.GetCurrentUnixMilliseconds();
+        this.ok = ok;
+    }
+
+    public string FormatMetaHeader() {
+        string badge = this.engineBadge.Length > 0 ? ("[" + this.engineBadge + "] ") : "";
+        string cname = this.connName.Length > 0 ? this.connName : "历史查询";
+        string stat = " · " + Convert.ToString(this.rowCount) + " 行 · " + Convert.ToString(this.elapsedMs) + " ms";
+        string timeTxt = this.FormatRelativeTime();
+        return badge + cname + stat + (timeTxt.Length > 0 ? (" · " + timeTxt) : "");
+    }
+
+    public string FormatRelativeTime() {
+        if (this.timestampMs <= 0L) { return ""; }
+        long diffSec = (DateTime.GetCurrentUnixMilliseconds() - this.timestampMs) / 1000L;
+        if (diffSec < 0L) { diffSec = 0L; }
+        if (diffSec < 60L) { return "刚刚"; }
+        if (diffSec < 3600L) { return Convert.ToString(diffSec / 60L) + " 分钟前"; }
+        if (diffSec < 86400L) { return Convert.ToString(diffSec / 3600L) + " 小时前"; }
+        return Convert.ToString(diffSec / 86400L) + " 天前";
+    }
+}

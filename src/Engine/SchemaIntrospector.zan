@@ -94,7 +94,7 @@ public class SchemaIntrospector {
             if (t.kind == "TABLE") {
                 try {
                     string qTbl = Dialect.QuoteIdentifier(DbProvider.SQLite, name);
-                    DbResult cntRes = await session.sqlConn.QueryAsync("SELECT COUNT(*) FROM " + qTbl);
+                    DbResult cntRes = await session.sqlConn.QueryAsync("SELECT COUNT(*) FROM " + qTbl, new DbParams());
                     if (cntRes != null && cntRes.RowCount() > 0) {
                         t.rowCountEstimate = cntRes.GetLong(0, 0);
                     }
@@ -109,21 +109,21 @@ public class SchemaIntrospector {
     static async bool LoadSqliteTableDetailAsync(DbSession session, TableMeta table) {
         string q = Dialect.QuoteIdentifier(DbProvider.SQLite, table.name);
         try {
-            DbResult cr = await session.sqlConn.QueryAsync("PRAGMA table_info(" + q + ")");
+            DbResult cr = await session.sqlConn.QueryAsync("PRAGMA table_info(" + q + ")", new DbParams());
             if (cr != null) {
                 for (int i = 0; i < cr.RowCount(); i = i + 1) {
                     string cname = cr.GetString(i, 1);
                     string ctype = cr.GetString(i, 2);
-                    bool notNull = cr.GetInt(i, 3) != 0;
-                    string dflt = cr.IsNull(i, 4) ? "" : cr.GetString(i, 4);
                     bool pk = cr.GetInt(i, 5) != 0;
+                    bool notNull = cr.GetInt(i, 3) != 0 || pk;
+                    string dflt = cr.IsNull(i, 4) ? "" : cr.GetString(i, 4);
                     table.columns.Add(new ColumnMeta(cname, ctype, !notNull, pk, dflt, ""));
                 }
             }
         } catch (Exception e) { }
 
         try {
-            DbResult ir = await session.sqlConn.QueryAsync("PRAGMA index_list(" + q + ")");
+            DbResult ir = await session.sqlConn.QueryAsync("PRAGMA index_list(" + q + ")", new DbParams());
             if (ir != null) {
                 for (int i = 0; i < ir.RowCount(); i = i + 1) {
                     string idxName = ir.GetString(i, 1);
@@ -131,7 +131,7 @@ public class SchemaIntrospector {
                     string colsText = "";
                     try {
                         DbResult ic = await session.sqlConn.QueryAsync(
-                            "PRAGMA index_info(" + Dialect.QuoteIdentifier(DbProvider.SQLite, idxName) + ")");
+                            "PRAGMA index_info(" + Dialect.QuoteIdentifier(DbProvider.SQLite, idxName) + ")", new DbParams());
                         if (ic != null) {
                             StringBuilder sb = new StringBuilder();
                             for (int j = 0; j < ic.RowCount(); j = j + 1) {
@@ -170,6 +170,24 @@ public class SchemaIntrospector {
                     cat.AddTable(t);
                 }
             }
+            // 单次批量预加载当前库全部表字段，使 MySQL 自动补全连接后开箱即感知全库列结构
+            DbResult allCols = await session.sqlConn.QueryAsync(
+                "SELECT table_name, column_name, column_type, is_nullable, column_key, column_default, column_comment FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position");
+            if (allCols != null) {
+                for (int i = 0; i < allCols.RowCount(); i = i + 1) {
+                    TableMeta tm = cat.FindObject(allCols.GetString(i, 0));
+                    if (tm != null) {
+                        bool pk = allCols.GetString(i, 4).ToUpper() == "PRI";
+                        tm.columns.Add(new ColumnMeta(
+                            allCols.GetString(i, 1),
+                            allCols.GetString(i, 2),
+                            !pk && allCols.GetString(i, 3).ToUpper() == "YES",
+                            pk,
+                            allCols.IsNull(i, 5) ? "" : allCols.GetString(i, 5),
+                            allCols.GetString(i, 6)));
+                    }
+                }
+            }
         } catch (Exception e) { }
         return true;
     }
@@ -205,7 +223,7 @@ public class SchemaIntrospector {
 
         try {
             string q = Dialect.QuoteIdentifier(DbProvider.MySQL, table.name);
-            DbResult dr = await session.sqlConn.QueryAsync("SHOW CREATE TABLE " + q);
+            DbResult dr = await session.sqlConn.QueryAsync("SHOW CREATE TABLE " + q, new DbParams());
             if (dr != null && dr.RowCount() > 0 && dr.ColumnCount() > 1) {
                 table.ddl = dr.GetString(0, 1);
             }
@@ -230,6 +248,22 @@ public class SchemaIntrospector {
                 for (int i = 0; i < r.RowCount(); i = i + 1) {
                     string tp = r.GetString(i, 1).ToUpper();
                     cat.AddTable(new TableMeta(r.GetString(i, 0), tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE"));
+                }
+            }
+            DbResult allCols = await session.sqlConn.QueryAsync(
+                "SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position");
+            if (allCols != null) {
+                for (int i = 0; i < allCols.RowCount(); i = i + 1) {
+                    TableMeta tm = cat.FindObject(allCols.GetString(i, 0));
+                    if (tm != null) {
+                        tm.columns.Add(new ColumnMeta(
+                            allCols.GetString(i, 1),
+                            allCols.GetString(i, 2),
+                            allCols.GetString(i, 3).ToUpper() == "YES",
+                            false,
+                            allCols.IsNull(i, 4) ? "" : allCols.GetString(i, 4),
+                            ""));
+                    }
                 }
             }
         } catch (Exception e) { }

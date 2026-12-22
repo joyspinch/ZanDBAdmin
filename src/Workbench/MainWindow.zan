@@ -14,11 +14,11 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // ZanDBAdmin 主工作台窗口：
-// - Navicat 标杆多数据表独立卡片标签页 + 多查询卡片标签页；
-// - 代码编辑器式光标锚定浮动候选补全弹窗（↑/↓ 选词、Tab/Enter 补全、Esc 收起）；
+// - Navicat 标杆多数据表独立卡片标签页 + 多查询卡片标签页（独立连接绑定 + 多结果集标签页 + 显式事务控制）；
+// - 代码编辑器式光标锚定浮动候选补全弹窗（↑/↓ 选词、Tab/Enter 补全、Esc 收起、实时行列号与选区执行）；
 // - 顶部全局工具条（无重复皮肤按钮，标题栏原生提供）、一级页签与各页工具条全链路固定高度零跳动；
 // - 行详情检视器双层防截断头部与显式折叠开关；
-// - DataTable 真实行勾选与选中行（单行/批量多行）一键克隆、批量删除及自定义每页行数。
+// - DataTable 真实行勾选与选中行（单行/批量多行）一键克隆、批量删除、服务端 ORDER BY 排序及自定义每页行数。
 [ThreadSafe]
 public partial class MainWindow {
     Form form;
@@ -30,7 +30,7 @@ public partial class MainWindow {
     PerfMonitor perfMonitor = new PerfMonitor();
 
     List<ConnectionProfile> profiles = new List<ConnectionProfile>();
-    List<string> queryHistory = new List<string>();
+    List<HistoryEntry> historyEntries = new List<HistoryEntry>();
     Dictionary<string, bool> treeExpandedState = new Dictionary<string, bool>();
     string selectedProfileId = "";
     string activeTableName = "";
@@ -74,7 +74,7 @@ public partial class MainWindow {
     Panel paneMigrate;
     Panel paneHistory;
 
-    // 数据浏览：Navicat 风格多数据表独立标签页 + Sequel Ace 筛选条 + 原地编辑 + 可开关行检视器
+    // 数据浏览：Navicat 风格多数据表独立标签页 + Sequel Ace 筛选与服务端排序条 + 原地编辑 + 可开关行检视器
     List<BrowseTabModel> browseTabs = new List<BrowseTabModel>();
     int activeBrowseTabIdx = -1;
     Tabs tableSubTabs;
@@ -87,6 +87,10 @@ public partial class MainWindow {
     List<string> filterColNames = new List<string>();
     SelectBox filterOpSelect;
     List<string> filterOpCodes = new List<string>();
+    SelectBox browseSortColSelect;
+    List<string> browseSortColNames = new List<string>();
+    Button btnBrowseSortDir;
+    bool browseSortDesc = false;
     bool suppressFilterUi = false;
     Input whereInput;
     Button btnBrowseRun;
@@ -140,7 +144,7 @@ public partial class MainWindow {
     Panel structDdlPane;
     TextArea ddlViewer;
 
-    // SQL / Redis 多标签页查询与代码编辑器式浮动候选补全
+    // SQL / Redis 多标签页查询、显式事务控制、多结果集切换与代码编辑器式浮动候选补全
     List<QueryTabModel> queryTabs = new List<QueryTabModel>();
     int activeQueryTabIdx = 0;
     int nextQueryTabSeq = 1;
@@ -152,13 +156,21 @@ public partial class MainWindow {
     SqlCodeTextArea sqlEditor;
     Button btnRunQuery;
     Button btnRunAllQuery;
+    Button btnTxBegin;
+    Button btnTxCommit;
+    Button btnTxRollback;
+    Label txBadgeLabel;
     Button btnExplainQuery;
     Button btnFormatSql;
     Button btnTriggerAc;
+    Button btnSaveSqlScript;
     Button btnExportCsv;
     Button btnExportJson;
     Button btnExportSql;
     Label queryStatusLabel;
+    Label queryCaretLabel;
+    Tabs queryResultTabs;
+    bool suppressQueryResultTabSwitch = false;
     Panel queryGridHost;
     DbResult lastQueryResult = null;
 
@@ -172,7 +184,7 @@ public partial class MainWindow {
     bool suppressEditorChangeCompletion = false;
     bool autoRanInitialSample = false;
 
-    // 执行历史页
+    // 执行历史与收藏夹页
     Input historySearchInput;
     Label historyCountLabel;
     Button btnClearHistory;
@@ -183,6 +195,7 @@ public partial class MainWindow {
     Action pendingConfirmAction = null;
     Input activeModalInput = null;
     string pendingModalTarget = "";
+    string pendingModalExtra = "";
 
     public MainWindow() { }
 
@@ -212,7 +225,7 @@ public partial class MainWindow {
         this.inspectorOpen = this.uiPrefs.inspectorOpen;
 
         this.profiles = this.store.LoadConnections();
-        this.queryHistory = this.store.LoadHistory();
+        this.historyEntries = this.store.LoadHistoryEntries();
         if (this.profiles.Count == 0) {
             this.profiles.Add(SampleDatabase.CreateDefaultProfile(this.store.baseDir));
             this.store.SaveConnections(this.profiles);
@@ -233,7 +246,7 @@ public partial class MainWindow {
 
         shell.Add(this.BuildTopToolStrip());
 
-        SplitPanel split = new SplitPanel(0, 282);
+        SplitPanel split = new SplitPanel(0, 296);
         split.Grow();
         split.First().Add(this.BuildSidebar());
         split.Second().Add(this.BuildWorkspace());
@@ -242,7 +255,7 @@ public partial class MainWindow {
         this.statusBar = new StatusBar();
         this.statusBar.AddClass("db-status-bar");
         this.statusBar.AddLeft("就绪");
-        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行 · ↑↓/Tab 候选补全 · Cmd/Ctrl+I 开关检视器 · Cmd/Ctrl+W 关闭页签");
+        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行当前/选中 · ↑↓/Tab 候选补全 · Cmd/Ctrl+I 开关检视器 · Cmd/Ctrl+W 关闭页签");
         this.statusBar.AddRight("活跃连接: 0");
         shell.Add(this.statusBar);
 
@@ -259,6 +272,8 @@ public partial class MainWindow {
         this.SyncInspectorToggleUi();
         this.SyncColFilterToggleUi();
         this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
+        this.UpdateQueryCaretAndSelectionUi();
         this.ShowWorkspaceTab(2);
         this.ConnectProfile(this.profiles[0]);
 
@@ -386,7 +401,7 @@ public partial class MainWindow {
 
         side.Add(connCard);
 
-        this.treeSearch = new Input("筛选连接 / 表 / 视图 / Key...");
+        this.treeSearch = new Input("搜索连接 / 表 / 视图 / Key");
         this.treeSearch.AddClass("db-no-shrink");
         this.treeSearch.Clearable = true;
         this.treeSearch.Change.Add(() => { this.RebuildObjectTree(); });
@@ -456,7 +471,12 @@ public partial class MainWindow {
         this.paneMonitor.SetShown(idx == 3);
         this.paneMigrate.SetShown(idx == 4);
         this.paneHistory.SetShown(idx == 5);
-        if (idx == 3) {
+        if (idx == 1 && this.activeTableName.Length == 0) {
+            this.EnsureDefaultStructureTableLoaded();
+        } else if (idx == 2) {
+            this.SyncTransactionUi();
+            this.UpdateQueryCaretAndSelectionUi();
+        } else if (idx == 3) {
             this.RefreshPerfMonitor();
         } else if (idx == 4) {
             this.RefreshMigrateSessionOptions();
@@ -502,7 +522,15 @@ public partial class MainWindow {
         this.ClearHost(host);
         if (res == null) { return; }
 
-        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, allowInlineEdit);
+        TableMeta browseMeta = null;
+        if (trackAsBrowseGrid) {
+            DbSession sess = this.ActiveSession();
+            if (sess != null && sess.catalog != null && this.activeTableName.Length > 0) {
+                browseMeta = sess.catalog.FindObject(this.activeTableName);
+            }
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumnsWithMeta(res, browseMeta, allowInlineEdit);
         DbResultRowSource src = existingSource != null ? existingSource : new DbResultRowSource(res);
         DataTableState st = existingState != null ? existingState : new DataTableState();
 
@@ -511,7 +539,7 @@ public partial class MainWindow {
             st.showRowNum = true;
             st.showSelect = trackAsBrowseGrid;
             st.striped = true;
-            st.showStatusBar = true;
+            st.showStatusBar = false;
             st.showFilterRow = showColFilter;
             st.ScaleDefaultWidths = true;
 
@@ -547,6 +575,7 @@ public partial class MainWindow {
             }
         } else {
             st.showFilterRow = showColFilter;
+            st.showStatusBar = false;
         }
 
         DataTableControl tbl = new DataTableControl(cols, src, st);
@@ -630,6 +659,12 @@ public partial class MainWindow {
         }));
         items.Add(TableContextMenuItem.Item("排除此格值 (!=)", "x", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NOT NULL" : "!=", cellVal);
+        }));
+        items.Add(TableContextMenuItem.Item("按此列服务端升序 (ASC)", "arrow-up", (s, ds, r, c) => {
+            this.ApplyQuickServerSort(colName, false);
+        }));
+        items.Add(TableContextMenuItem.Item("按此列服务端降序 (DESC)", "arrow-down", (s, ds, r, c) => {
+            this.ApplyQuickServerSort(colName, true);
         }));
         items.Add(TableContextMenuItem.Item("复制单元格值", "copy", (s, ds, r, c) => {
             NativeClipboard.SetText(isNull ? "NULL" : cellVal);

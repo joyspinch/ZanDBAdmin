@@ -6,7 +6,8 @@ using Zan.Data.Orm;
 
 namespace ZanDBAdmin;
 
-// 跨方言 DDL 构建器：支持可视建表、加列、建索引、删表，并用于跨库数据迁移的目标表结构翻译。
+// 跨方言 DDL 与标准 SQL 模板构建器：
+// 支持可视建表、加列、重命名表、重命名字段、建/删索引、删表，以及一键生成全字段 SELECT / INSERT / UPDATE 模板与迁移表结构翻译。
 public class TableDdlBuilder {
     public static string BuildCreateTable(int providerId, string tableName, List<ColumnMeta> columns, bool ifNotExists) {
         if (tableName == null || tableName.Length == 0 || columns == null || columns.Count == 0) {
@@ -75,8 +76,51 @@ public class TableDdlBuilder {
         return sb.ToString();
     }
 
+    public static string BuildRenameTable(int providerId, string oldName, string newName) {
+        if (oldName == null || newName == null || oldName.Trim().Length == 0 || newName.Trim().Length == 0) {
+            return "";
+        }
+        string qo = Dialect.QuoteIdentifier(providerId, oldName.Trim());
+        string qn = Dialect.QuoteIdentifier(providerId, newName.Trim());
+        if (providerId == DbProvider.SqlServer) {
+            return "EXEC sp_rename " + CrudEngine.QuoteSqlLiteral(oldName.Trim()) + ", " + CrudEngine.QuoteSqlLiteral(newName.Trim());
+        }
+        if (providerId == DbProvider.MySQL || providerId == DbProvider.MariaDB) {
+            return "RENAME TABLE " + qo + " TO " + qn;
+        }
+        return "ALTER TABLE " + qo + " RENAME TO " + qn;
+    }
+
+    public static string BuildRenameColumn(int providerId, string tableName, string oldCol, string newCol) {
+        if (tableName == null || oldCol == null || newCol == null
+            || tableName.Trim().Length == 0 || oldCol.Trim().Length == 0 || newCol.Trim().Length == 0) {
+            return "";
+        }
+        if (providerId == DbProvider.SqlServer) {
+            string target = tableName.Trim() + "." + oldCol.Trim();
+            return "EXEC sp_rename " + CrudEngine.QuoteSqlLiteral(target) + ", "
+                + CrudEngine.QuoteSqlLiteral(newCol.Trim()) + ", 'COLUMN'";
+        }
+        return "ALTER TABLE " + Dialect.QuoteIdentifier(providerId, tableName.Trim())
+            + " RENAME COLUMN " + Dialect.QuoteIdentifier(providerId, oldCol.Trim())
+            + " TO " + Dialect.QuoteIdentifier(providerId, newCol.Trim());
+    }
+
     public static string BuildCreateIndex(int providerId, string tableName, string indexName, string colsCsv, bool unique) {
         return Dialect.IndexDdl(providerId, indexName, tableName, colsCsv, unique);
+    }
+
+    public static string BuildDropIndex(int providerId, string tableName, string indexName) {
+        if (indexName == null || indexName.Trim().Length == 0) { return ""; }
+        string qi = Dialect.QuoteIdentifier(providerId, indexName.Trim());
+        if (providerId == DbProvider.MySQL || providerId == DbProvider.MariaDB || providerId == DbProvider.SqlServer) {
+            string qt = Dialect.QuoteIdentifier(providerId, tableName != null ? tableName.Trim() : "");
+            return "DROP INDEX " + qi + " ON " + qt;
+        }
+        if (providerId == DbProvider.Firebird) {
+            return "DROP INDEX " + qi;
+        }
+        return "DROP INDEX IF EXISTS " + qi;
     }
 
     public static string BuildDropTable(int providerId, string tableName) {
@@ -85,6 +129,74 @@ public class TableDdlBuilder {
             return "DROP TABLE " + q;
         }
         return "DROP TABLE IF EXISTS " + q;
+    }
+
+    public static string BuildSelectTemplate(int providerId, string tableName, List<ColumnMeta> cols, int limit) {
+        string qt = Dialect.QuoteIdentifier(providerId, tableName);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("SELECT ");
+        if (cols == null || cols.Count == 0) {
+            sb.Append("*");
+        } else {
+            for (int i = 0; i < cols.Count; i = i + 1) {
+                if (i > 0) { sb.Append(",\n       "); }
+                sb.Append(Dialect.QuoteIdentifier(providerId, cols[i].name));
+            }
+        }
+        sb.Append("\nFROM ");
+        sb.Append(qt);
+        if (limit > 0 && providerId != DbProvider.SqlServer && providerId != DbProvider.Firebird) {
+            sb.Append("\nLIMIT ");
+            sb.Append(Convert.ToString(limit));
+        }
+        sb.Append(";");
+        return sb.ToString();
+    }
+
+    public static string BuildInsertTemplate(int providerId, string tableName, List<ColumnMeta> cols) {
+        string qt = Dialect.QuoteIdentifier(providerId, tableName);
+        StringBuilder colSb = new StringBuilder();
+        StringBuilder valSb = new StringBuilder();
+        int added = 0;
+        if (cols != null) {
+            for (int i = 0; i < cols.Count; i = i + 1) {
+                ColumnMeta c = cols[i];
+                if (RowEditorDialog.LooksAutoIncrementPk(c)) { continue; }
+                if (added > 0) {
+                    colSb.Append(", ");
+                    valSb.Append(", ");
+                }
+                colSb.Append(Dialect.QuoteIdentifier(providerId, c.name));
+                string dt = c.dataType != null ? c.dataType.ToUpper() : "";
+                bool isNum = dt.IndexOf("INT", 0) >= 0 || dt.IndexOf("REAL", 0) >= 0
+                    || dt.IndexOf("FLOAT", 0) >= 0 || dt.IndexOf("DEC", 0) >= 0 || dt.IndexOf("NUM", 0) >= 0;
+                valSb.Append(c.defaultValue != null && c.defaultValue.Length > 0 ? c.defaultValue : (isNum ? "0" : "''"));
+                added = added + 1;
+            }
+        }
+        return "INSERT INTO " + qt + " (" + colSb.ToString() + ")\nVALUES (" + valSb.ToString() + ");";
+    }
+
+    public static string BuildUpdateTemplate(int providerId, string tableName, List<ColumnMeta> cols) {
+        string qt = Dialect.QuoteIdentifier(providerId, tableName);
+        StringBuilder setSb = new StringBuilder();
+        string pkWhere = "1 = 0";
+        int added = 0;
+        if (cols != null) {
+            for (int i = 0; i < cols.Count; i = i + 1) {
+                ColumnMeta c = cols[i];
+                string qc = Dialect.QuoteIdentifier(providerId, c.name);
+                if (c.primaryKey) {
+                    pkWhere = qc + " = 1";
+                    continue;
+                }
+                if (added > 0) { setSb.Append(",\n    "); }
+                setSb.Append(qc + " = ''");
+                added = added + 1;
+            }
+        }
+        if (added == 0) { setSb.Append("id = 1"); }
+        return "UPDATE " + qt + "\nSET " + setSb.ToString() + "\nWHERE " + pkWhere + ";";
     }
 
     // 将通用或源库类型映射为目标方言兼容的列类型。

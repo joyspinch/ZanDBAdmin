@@ -5,7 +5,7 @@ using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 持久化连接配置与 SQL/Redis 执行历史（使用标准 JsonValue 序列化，存放在 ~/.zandbadmin/）。
+// 持久化连接配置与结构化 SQL/Redis 执行历史（含 ★ 收藏置顶、连接名、引擎标识、耗时与行数；向后兼容旧版纯字符串 history.json）。
 public class ConnectionStore {
     public string baseDir;
     public string connectionsPath;
@@ -63,27 +63,144 @@ public class ConnectionStore {
         File.WriteAllText(this.connectionsPath, root.ToJson());
     }
 
-    public List<string> LoadHistory() {
-        List<string> list = new List<string>();
+    // 结构化执行历史加载（自动兼容旧版 items 纯字符串数组与新版 entries 对象数组）。
+    public List<HistoryEntry> LoadHistoryEntries() {
+        List<HistoryEntry> list = new List<HistoryEntry>();
         if (!File.Exists(this.historyPath)) { return list; }
         string raw = File.ReadAllText(this.historyPath);
         if (raw == null || raw.Length == 0) { return list; }
         JsonValue root = JsonValue.Parse(raw);
         if (root == null) { return list; }
+
+        JsonValue entriesArr = root.Get("entries");
+        if (entriesArr != null) {
+            int n = entriesArr.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                JsonValue o = entriesArr.At(i);
+                if (o == null) { continue; }
+                HistoryEntry e = new HistoryEntry();
+                JsonValue vSql = o.Get("sql");
+                if (vSql != null) { e.sql = vSql.Str(); }
+                if (e.sql == null || e.sql.Trim().Length == 0) { continue; }
+                JsonValue vConn = o.Get("connName");
+                if (vConn != null) { e.connName = vConn.Str(); }
+                JsonValue vBadge = o.Get("engineBadge");
+                if (vBadge != null) { e.engineBadge = vBadge.Str(); }
+                JsonValue vMs = o.Get("elapsedMs");
+                if (vMs != null) { e.elapsedMs = vMs.Long(); }
+                JsonValue vRows = o.Get("rowCount");
+                if (vRows != null) { e.rowCount = vRows.Int(); }
+                JsonValue vTs = o.Get("timestampMs");
+                if (vTs != null) { e.timestampMs = vTs.Long(); }
+                JsonValue vPin = o.Get("pinned");
+                if (vPin != null) { e.pinned = vPin.Bool(); }
+                JsonValue vOk = o.Get("ok");
+                if (vOk != null) { e.ok = vOk.Bool(); }
+                list.Add(e);
+            }
+            return list;
+        }
+
         JsonValue arr = root.Get("items");
-        if (arr == null) { return list; }
-        int n = arr.Count();
-        for (int i = 0; i < n; i = i + 1) {
-            JsonValue item = arr.At(i);
-            if (item != null) {
-                string s = item.Str();
-                if (s != null && s.Length > 0) { list.Add(s); }
+        if (arr != null) {
+            int n = arr.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                JsonValue item = arr.At(i);
+                if (item != null) {
+                    string s = item.Str();
+                    if (s != null && s.Trim().Length > 0) {
+                        HistoryEntry legacy = new HistoryEntry();
+                        legacy.sql = s.Trim();
+                        list.Add(legacy);
+                    }
+                }
             }
         }
         return list;
     }
 
-    static string NormalizeHistoryKey(string s) {
+    public void SaveHistoryEntries(List<HistoryEntry> entries) {
+        this.EnsureDir();
+        JsonValue root = JsonValue.NewObject();
+        JsonValue eArr = JsonValue.NewArray();
+        JsonValue iArr = JsonValue.NewArray();
+        if (entries != null) {
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                HistoryEntry e = entries[i];
+                if (e == null || e.sql == null || e.sql.Trim().Length == 0) { continue; }
+                JsonValue o = JsonValue.NewObject();
+                o.PutStr("sql", e.sql);
+                o.PutStr("connName", e.connName != null ? e.connName : "");
+                o.PutStr("engineBadge", e.engineBadge != null ? e.engineBadge : "");
+                o.PutInt("elapsedMs", (int)e.elapsedMs);
+                o.PutInt("rowCount", e.rowCount);
+                o.PutDouble("timestampMs", (double)e.timestampMs);
+                o.PutBool("pinned", e.pinned);
+                o.PutBool("ok", e.ok);
+                eArr.Append(o);
+                iArr.Append(JsonValue.NewStr(e.sql));
+            }
+        }
+        root.Put("entries", eArr);
+        root.Put("items", iArr);
+        File.WriteAllText(this.historyPath, root.ToJson());
+    }
+
+    public void AppendHistoryEntry(
+            List<HistoryEntry> entries, string sql, string connName, string engineBadge,
+            long elapsedMs, int rowCount, bool ok) {
+        if (sql == null || entries == null) { return; }
+        string trimmed = sql.Trim();
+        string norm = ConnectionStore.NormalizeHistoryKey(trimmed);
+        if (norm.Length == 0) { return; }
+
+        bool wasPinned = false;
+        for (int i = entries.Count - 1; i >= 0; i = i - 1) {
+            if (ConnectionStore.NormalizeHistoryKey(entries[i].sql) == norm) {
+                if (entries[i].pinned) { wasPinned = true; }
+                entries.RemoveAt(i);
+            }
+        }
+
+        HistoryEntry fresh = new HistoryEntry(trimmed, connName, engineBadge, elapsedMs, rowCount, ok);
+        fresh.pinned = wasPinned;
+        entries.Insert(0, fresh);
+
+        while (entries.Count > 120) {
+            // 优先淘汰末尾未收藏条目，绝不丢弃用户 ★ 收藏的常用 SQL
+            int evictIdx = -1;
+            for (int k = entries.Count - 1; k >= 0; k = k - 1) {
+                if (!entries[k].pinned) { evictIdx = k; break; }
+            }
+            if (evictIdx < 0) { evictIdx = entries.Count - 1; }
+            entries.RemoveAt(evictIdx);
+        }
+        this.SaveHistoryEntries(entries);
+    }
+
+    public void ClearUnpinnedOrAllHistory(List<HistoryEntry> entries, bool keepPinned) {
+        if (entries == null) { return; }
+        if (!keepPinned) {
+            entries.Clear();
+        } else {
+            for (int i = entries.Count - 1; i >= 0; i = i - 1) {
+                if (!entries[i].pinned) { entries.RemoveAt(i); }
+            }
+        }
+        this.SaveHistoryEntries(entries);
+    }
+
+    // 保留轻量字符串历史接口兼容已有测试调用
+    public List<string> LoadHistory() {
+        List<HistoryEntry> entries = this.LoadHistoryEntries();
+        List<string> list = new List<string>();
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            list.Add(entries[i].sql);
+        }
+        return list;
+    }
+
+    public static string NormalizeHistoryKey(string s) {
         if (s == null) { return ""; }
         string t = s.Trim();
         while (t.Length > 0 && (t[t.Length - 1] & 255) == 59) {
@@ -110,16 +227,15 @@ public class ConnectionStore {
     }
 
     public void SaveHistory(List<string> history) {
-        this.EnsureDir();
-        JsonValue root = JsonValue.NewObject();
-        JsonValue arr = JsonValue.NewArray();
+        List<HistoryEntry> entries = new List<HistoryEntry>();
         if (history != null) {
             for (int i = 0; i < history.Count; i = i + 1) {
-                arr.Append(JsonValue.NewStr(history[i]));
+                HistoryEntry e = new HistoryEntry();
+                e.sql = history[i];
+                entries.Add(e);
             }
         }
-        root.Put("items", arr);
-        File.WriteAllText(this.historyPath, root.ToJson());
+        this.SaveHistoryEntries(entries);
     }
 
     public void ClearHistory(List<string> history) {

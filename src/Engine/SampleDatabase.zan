@@ -44,7 +44,7 @@ public class SampleDatabase {
         string dbPath = SampleDatabase.EnsureSampleDb(baseDir);
         ConnectionProfile p = new ConnectionProfile();
         p.id = "sample-sqlite-demo";
-        p.name = "示例库 · 电商业务 (SQLite)";
+        p.name = "示例电商库";
         p.groupName = "本地示例";
         p.engine = EngineKind.SQLite;
         p.filePath = dbPath;
