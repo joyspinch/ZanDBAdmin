@@ -258,7 +258,9 @@ public partial class MainWindow {
         this.selectedProfileId = this.profiles[0].id;
 
         this.form = Form.Create("ZanDBAdmin", 1440, 880);
+        this.form.SetMinSize(1024, 640);
         this.app = this.form.GetApp();
+        this.app.EnableWindowStatePersistence("ZanDBAdmin");
         this.app.EnableSkins();
         ThemeSettings.Enable(this.app);
         UiDriver.Enable(this.app);
