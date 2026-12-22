@@ -178,7 +178,7 @@ public class CrudEngine {
         List<int> updRows = staged.EditedActiveRows();
         List<int> delRows = staged.DeletedRowsSorted();
 
-        bool startedLocalTx = false;
+        bool txActive = false;
         int totalAffected = 0;
         int executedStmts = 0;
         string lastSql = "";
@@ -186,7 +186,7 @@ public class CrudEngine {
         try {
             if (!sess.inTransaction) {
                 await sess.sqlConn.BeginTransactionAsync();
-                startedLocalTx = true;
+                txActive = true;
             }
 
             for (int ri = 0; ri < updRows.Count; ri = ri + 1) {
@@ -198,7 +198,6 @@ public class CrudEngine {
 
                 string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origVals, origNulls);
                 if (dupErr.Length > 0) {
-                    if (startedLocalTx) { try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { } }
                     return QueryOutcome.Fail("", "第 #" + Convert.ToString(row + 1) + " 行" + dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
 
@@ -233,7 +232,6 @@ public class CrudEngine {
 
                 string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origVals, origNulls);
                 if (dupErr.Length > 0) {
-                    if (startedLocalTx) { try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { } }
                     return QueryOutcome.Fail("", "第 #" + Convert.ToString(row + 1) + " 行" + dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
 
@@ -245,18 +243,20 @@ public class CrudEngine {
                 executedStmts = executedStmts + 1;
             }
 
-            if (startedLocalTx) {
+            if (txActive) {
                 await sess.sqlConn.CommitAsync();
+                txActive = false;
             }
             string summarySql = executedStmts > 1
                 ? ("COMMIT BATCH (" + Convert.ToString(executedStmts) + " stmts on " + qTbl + ")")
                 : lastSql;
             return QueryOutcome.Exec(summarySql, totalAffected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
-            if (startedLocalTx) {
+            return QueryOutcome.Fail(lastSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } finally {
+            if (txActive) {
                 try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
             }
-            return QueryOutcome.Fail(lastSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 

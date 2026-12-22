@@ -245,8 +245,10 @@ public class DataMigrator {
 
                     // 若需要通用逐行异常降级（非原生 IGNORE/UPSERT 方言），不用单大事务包裹以免单行冲突导致整批事务失效
                     bool useBatchTx = nativeConflictSql || plan.conflictPolicy == MigrationPlan.ConflictAbort;
+                    bool batchTxActive = false;
                     if (useBatchTx) {
                         await target.sqlConn.BeginTransactionAsync();
+                        batchTxActive = true;
                     }
                     try {
                         for (int r = 0; r < rows; r = r + 1) {
@@ -288,14 +290,14 @@ public class DataMigrator {
                                 stat.transferredRows = stat.transferredRows + 1L;
                             }
                         }
-                        if (useBatchTx) {
+                        if (batchTxActive) {
                             await target.sqlConn.CommitAsync();
+                            batchTxActive = false;
                         }
-                    } catch (Exception batchEx) {
-                        if (useBatchTx) {
+                    } finally {
+                        if (batchTxActive) {
                             try { await target.sqlConn.RollbackAsync(); } catch (Exception rbEx) { }
                         }
-                        throw batchEx;
                     }
 
                     offset = offset + (long)chunk.RowCount();

@@ -461,9 +461,14 @@ public class DataImporter {
         }
         string colListSql = colListSb.ToString();
 
-        bool startedOwnTx = !sess.inTransaction;
-        if (startedOwnTx) {
-            try { await sess.sqlConn.BeginTransactionAsync(); } catch (Exception te) { startedOwnTx = false; }
+        bool txActive = false;
+        if (!sess.inTransaction) {
+            try {
+                await sess.sqlConn.BeginTransactionAsync();
+                txActive = true;
+            } catch (Exception te) {
+                txActive = false;
+            }
         }
 
         try {
@@ -498,20 +503,23 @@ public class DataImporter {
                     }
                 }
             }
-            if (startedOwnTx) {
+            if (txActive) {
                 await sess.sqlConn.CommitAsync();
+                txActive = false;
             }
-            await SchemaIntrospector.RefreshCatalogAsync(sess);
         } catch (Exception ex) {
-            if (startedOwnTx) {
-                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
-            }
             rep.ok = false;
             rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
             rep.error = ex.Message;
             rep.summary = "导入中止并已回滚: " + ex.Message;
             return rep;
+        } finally {
+            if (txActive) {
+                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
+            }
         }
+
+        try { await SchemaIntrospector.RefreshCatalogAsync(sess); } catch (Exception ce) { }
 
         rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
         rep.summary = (rep.createdTable ? ("已自动建表并导入「" + rep.targetTable + "」: ") : ("已导入「" + rep.targetTable + "」: "))

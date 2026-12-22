@@ -27,6 +27,7 @@ public partial class DbSession {
                 string path = this.profile.filePath.Length > 0 ? this.profile.filePath : ":memory:";
                 SqliteConnection c = SqliteConnection.Open(path);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "无法打开 SQLite 文件: " + path;
                     return false;
                 }
@@ -41,6 +42,7 @@ public partial class DbSession {
                     ? await MySqlConnection.OpenSecureParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
                     : await MySqlConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password, false);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "MySQL/MariaDB 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
@@ -52,6 +54,7 @@ public partial class DbSession {
             if (EngineKind.IsPgFamily(kind)) {
                 PgConnection c = await PgConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "PostgreSQL/PG 族连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
@@ -65,6 +68,7 @@ public partial class DbSession {
                     ? await SqlServerConnection.OpenSecureAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
                     : await SqlServerConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "SQL Server 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
@@ -87,7 +91,13 @@ public partial class DbSession {
                     this.lastError = "Redis 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
-                bool pong = await rc.PingAsync();
+                bool pong = false;
+                try {
+                    pong = await rc.PingAsync();
+                } catch (Exception) {
+                    rc.Close();
+                    throw;
+                }
                 if (!pong) {
                     rc.Close();
                     this.lastError = "Redis PING 握手失败";
@@ -101,6 +111,7 @@ public partial class DbSession {
             if (kind == EngineKind.Firebird) {
                 FirebirdConnection c = await FirebirdConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "Firebird 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
@@ -112,6 +123,7 @@ public partial class DbSession {
             if (kind == EngineKind.TDengine) {
                 TDengineConnection c = TDengineConnection.Open(host, port, this.profile.user, this.profile.password);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "TDengine 连接失败 (" + host + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
@@ -128,6 +140,7 @@ public partial class DbSession {
                 }
                 DbConnection c = DbConnection.OpenODBC(this.profile.odbcConnStr);
                 if (c == null || !c.IsConnected()) {
+                    if (c != null) { try { c.Close(); } catch (Exception) { } }
                     this.lastError = "ODBC 连接失败";
                     return false;
                 }
