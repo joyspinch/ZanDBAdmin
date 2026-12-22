@@ -5,10 +5,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ZAN_LANG_DIR="${ZAN_LANG_DIR:-$ROOT/../zan-lang}"
 ZANC="${ZANC:-$ZAN_LANG_DIR/build/zanc}"
 PKG_DIR="${ZAN_PKG_DIR:-$ROOT/../zan-packages-split}"
+PIPELINE="$ZAN_LANG_DIR/scripts/zan_release_pipeline.py"
 VERSION="${VERSION:-0.2.0}"
 DIST="$ROOT/dist"
 
-# 自动探测 LLVM lib & bin（兼容 ~/.homebrew / /opt/homebrew / CMakeCache）
 if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
   LLVM_LIB=""
   if [[ -f "$ZAN_LANG_DIR/build/CMakeCache.txt" ]]; then
@@ -33,13 +33,11 @@ if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
   done
 fi
 
-# 补充 Homebrew bin（确保 lld / lld-link / ld.lld 在 PATH 中）
-for hbin in "/Users/qq/.homebrew/bin" "$HOME/.homebrew/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+for hbin in "/Users/qq/.homebrew/opt/lld/bin" "/Users/qq/.homebrew/bin" "$HOME/.homebrew/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
   if [[ -d "$hbin" ]]; then
     export PATH="${hbin}:$PATH"
   fi
 done
-# 兼容沙箱中 HOME 与真实用户目录不一致的场景
 if [[ -f "/Users/qq/.homebrew/opt/llvm/lib/libLLVM.dylib" ]]; then
   export DYLD_LIBRARY_PATH="/Users/qq/.homebrew/opt/llvm/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
   export PATH="/Users/qq/.homebrew/opt/llvm/bin:$PATH"
@@ -71,6 +69,7 @@ build_macos_arm64() {
     -o "$app_dir/Contents/MacOS/ZanDBAdmin"
 
   cp "$ROOT/assets/ZanDBAdmin.icns" "$app_dir/Contents/Resources/ZanDBAdmin.icns"
+  printf 'APPL????' > "$app_dir/Contents/PkgInfo"
   cat > "$app_dir/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -100,59 +99,27 @@ build_macos_arm64() {
 </plist>
 EOF
 
-  # Ensure @executable_path rpath resolves bundled libsqlite3.dylib
   if [[ -f "$app_dir/Contents/MacOS/libsqlite3.dylib" ]]; then
     install_name_tool -add_rpath "@executable_path" "$app_dir/Contents/MacOS/ZanDBAdmin" 2>/dev/null || true
   fi
 
-  # Ad-hoc sign bundle so macOS Gatekeeper / Apple Silicon loads cleanly
-  codesign --force --deep -s - "$app_dir" >/dev/null 2>&1 || true
-
-  (cd "$DIST" && rm -f "ZanDBAdmin-v${VERSION}-macos-arm64.zip" && zip -qry "ZanDBAdmin-v${VERSION}-macos-arm64.zip" "ZanDBAdmin-macos-arm64")
+  python3 "$PIPELINE" verify-mac "$app_dir" --arch macos-arm64 --manifest-out "$out_dir/release-manifest.json"
+  local sign_args=(--identity "${ZAN_CODESIGN_IDENTITY:--}")
+  if [[ -n "${ZAN_ENTITLEMENTS:-}" ]]; then sign_args+=(--entitlements "$ZAN_ENTITLEMENTS"); fi
+  if [[ "${ZAN_NOTARIZE:-0}" == "1" ]]; then sign_args+=(--notarize); fi
+  if [[ -n "${ZAN_NOTARY_PROFILE:-}" ]]; then sign_args+=(--notary-profile "$ZAN_NOTARY_PROFILE"); fi
+  python3 "$PIPELINE" sign-mac "$app_dir" "${sign_args[@]}"
+  python3 "$PIPELINE" archive-zip "$out_dir" "$DIST/ZanDBAdmin-v${VERSION}-macos-arm64.zip"
   echo "[publish] Ready: $DIST/ZanDBAdmin-v${VERSION}-macos-arm64.zip"
 }
 
 build_win_x64() {
   local out_dir="$DIST/ZanDBAdmin-win-x64"
-  local shim_c="$ROOT/build/win_crt_shim.c"
-  local shim_obj="$ROOT/build/win_crt_shim.obj"
   rm -rf "$out_dir"
   mkdir -p "$out_dir" "$ROOT/build"
 
-  # 提供极简 MSVC x64 运行时辅助符号（__chkstk / _fltused），便于在 macOS 上用 ld.lld 交叉链接
-  cat > "$shim_c" << 'SHIM_EOF'
-int _fltused = 0x9875;
-
-__attribute__((naked)) void __chkstk(void) {
-    __asm__ volatile(
-        "subq   $0x10, %rsp\n\t"
-        "movq   %r10, (%rsp)\n\t"
-        "movq   %r11, 8(%rsp)\n\t"
-        "xorq   %r11, %r11\n\t"
-        "leaq   0x18(%rsp), %r10\n\t"
-        "subq   %rax, %r10\n\t"
-        "cmovbq %r11, %r10\n\t"
-        "movq   %gs:0x10, %r11\n\t"
-        "cmpq   %r11, %r10\n\t"
-        "jae    1f\n\t"
-        "andw   $0xF000, %r10w\n\t"
-        "2:\n\t"
-        "leaq   -0x1000(%r11), %r11\n\t"
-        "movb   $0, (%r11)\n\t"
-        "cmpq   %r11, %r10\n\t"
-        "jne    2b\n\t"
-        "1:\n\t"
-        "movq   (%rsp), %r10\n\t"
-        "movq   8(%rsp), %r11\n\t"
-        "addq   $0x10, %rsp\n\t"
-        "ret\n\t"
-    );
-}
-SHIM_EOF
-
-  local clang_bin="/Users/qq/.homebrew/opt/llvm/bin/clang"
-  [[ -x "$clang_bin" ]] || clang_bin="$(command -v clang)"
-  "$clang_bin" -target x86_64-pc-windows-msvc -c -O2 -fno-stack-protector -mno-stack-arg-probe "$shim_c" -o "$shim_obj"
+  local shim_obj
+  shim_obj="$(python3 "$PIPELINE" build-win-shim "$ROOT/build")"
 
   echo "[publish] Windows x64 — ZanDBAdmin.exe (${#SOURCES[@]} files)..."
   "$ZANC" \
@@ -168,7 +135,11 @@ SHIM_EOF
     --strip \
     -o "$out_dir/ZanDBAdmin.exe"
 
-  (cd "$DIST" && rm -f "ZanDBAdmin-v${VERSION}-win-x64.zip" && zip -qry "ZanDBAdmin-v${VERSION}-win-x64.zip" "ZanDBAdmin-win-x64")
+  python3 "$PIPELINE" verify-win "$out_dir" --arch win-x64 --manifest-out "$out_dir/release-manifest.json"
+  if [[ -n "${ZAN_WIN_CERT_PFX:-}" || -n "${ZAN_WIN_CERT_THUMBPRINT:-}" ]]; then
+    python3 "$PIPELINE" sign-win "$out_dir"
+  fi
+  python3 "$PIPELINE" archive-zip "$out_dir" "$DIST/ZanDBAdmin-v${VERSION}-win-x64.zip"
   echo "[publish] Ready: $DIST/ZanDBAdmin-v${VERSION}-win-x64.zip"
 }
 
