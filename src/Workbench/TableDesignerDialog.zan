@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui;
+using Zan.Gui.Markup.Forms;
 using Zan.Gui.Tasks;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 可视化表设计器弹窗：支持新建表（动态增删列 + 实时跨方言 DDL 预览）、添加字段与创建索引（FormGroup 对齐）。
+// 可视化表设计器弹窗：支持新建表（对齐列头 + 动态增删列 + 实时跨方言 DDL 预览）、添加字段与创建索引（FormGroup 对齐）。
 [ThreadSafe]
 public class TableDesignerDialog {
     App app;
@@ -51,11 +52,13 @@ public class TableDesignerDialog {
         nameRow.AddClass("db-form-row");
         Label nameLbl = new Label("新表名称");
         nameLbl.AddClass("db-muted");
+        nameLbl.AddClass("db-no-shrink");
         this.tableNameInput = new Input("例如：audit_logs");
         this.tableNameInput.SetText("new_table");
         this.tableNameInput.Grow();
         this.tableNameInput.Change.Add(() => { this.RefreshDdlPreview(); });
-        Button addColBtn = new Button("+ 添加字段").Ghost().Small();
+        Button addColBtn = new Button("+ 添加字段").Secondary().Small();
+        addColBtn.AddClass("db-no-shrink");
         addColBtn.Click.Add(() => {
             this.AddColumnRow("col_" + Convert.ToString(this.colNameInputs.Count + 1), "VARCHAR(120)", false, false);
             this.RefreshDdlPreview();
@@ -64,6 +67,31 @@ public class TableDesignerDialog {
         nameRow.Add(this.tableNameInput);
         nameRow.Add(addColBtn);
         body.Add(nameRow);
+
+        // 对齐表头行
+        Flex hdrRow = Flex.Row().AlignCenter();
+        hdrRow.AddClass("db-form-row");
+        Label hName = new Label("字段名称");
+        hName.AddClass("db-col-hdr-name");
+        hName.Grow();
+        Label hType = new Label("数据类型");
+        hType.AddClass("db-col-hdr-name");
+        hType.Grow();
+        Label hPk = new Label("主键");
+        hPk.AddClass("db-col-hdr-name");
+        hPk.InlineStyle("width: 56px; flex-shrink: 0;");
+        Label hNn = new Label("非空约束");
+        hNn.AddClass("db-col-hdr-name");
+        hNn.InlineStyle("width: 88px; flex-shrink: 0;");
+        Label hAct = new Label("操作");
+        hAct.AddClass("db-col-hdr-name");
+        hAct.InlineStyle("width: 56px; flex-shrink: 0;");
+        hdrRow.Add(hName);
+        hdrRow.Add(hType);
+        hdrRow.Add(hPk);
+        hdrRow.Add(hNn);
+        hdrRow.Add(hAct);
+        body.Add(hdrRow);
 
         ScrollColumn colScroll = new ScrollColumn();
         colScroll.AddClass("db-crud-scroll");
@@ -217,14 +245,17 @@ public class TableDesignerDialog {
         tInp.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Checkbox pkChk = new Checkbox("PK");
+        pkChk.InlineStyle("width: 56px; flex-shrink: 0;");
         pkChk.SetChecked(pk);
         pkChk.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Checkbox nnChk = new Checkbox("NOT NULL");
+        nnChk.InlineStyle("width: 88px; flex-shrink: 0;");
         nnChk.SetChecked(notNull);
         nnChk.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Button rmBtn = new Button("移除").Ghost().Small();
+        rmBtn.InlineStyle("width: 56px; flex-shrink: 0;");
         int captured = slot;
         rmBtn.Click.Add(() => {
             this.colActive[captured] = false;

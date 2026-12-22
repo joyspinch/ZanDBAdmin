@@ -259,12 +259,23 @@ public class Program {
 
         List<CompletionItem> cAlias = CompletionEngine.Complete(
             "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id", 12, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cPreFromPrefix = CompletionEngine.Complete("SELECT u.em", 11, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cPreFromInit = CompletionEngine.Complete("SELECT oi.unit_", 15, EngineKind.SQLite, cat, out rs, out re);
         List<CompletionItem> cPg = CompletionEngine.Complete("SELECT DATE_TR", 14, EngineKind.PostgreSQL, cat, out rs, out re);
         List<CompletionItem> cRedis = CompletionEngine.Complete("HGET", 4, EngineKind.Redis, null, out rs, out re);
         if (cAlias.Count == 0 || cAlias[0].label != "total_cents"
+            || cPreFromPrefix.Count == 0 || cPreFromPrefix[0].label != "email"
+            || cPreFromInit.Count == 0 || cPreFromInit[0].label != "unit_price_cents"
             || cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()"
             || cRedis.Count == 0 || cRedis[0].label != "HGET") {
-            Console.WriteLine("FAIL: deterministic alias/PG/Redis completion failed");
+            Console.WriteLine("FAIL: deterministic alias/pre-FROM/PG/Redis completion failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        BrowseTabModel sampleTab = new BrowseTabModel("conn-demo", "示例库 · SQLite (演示)", "order_items", false);
+        if (sampleTab.TabTitle() != "order_items @示例库" || sampleTab.TabKey() != "conn-demo|T:order_items") {
+            Console.WriteLine("FAIL: BrowseTabModel title/key formatting failed: " + sampleTab.TabTitle());
             mgr.CloseAll();
             return 1;
         }

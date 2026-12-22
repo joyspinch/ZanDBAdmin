@@ -1,0 +1,107 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 代码编辑器级 SQL / Redis 输入控件：
+// 1. 精确计算当前文本光标的屏幕锚点坐标 (caretX, caretBottomY)，驱动浮动候选补全弹窗紧贴光标下方弹出；
+// 2. 在浮层候选采纳 Tab / Enter 的同一事件周期精准吞掉尾随字符事件，杜绝补全后多插入缩进空格或换行符。
+public class SqlCodeTextArea : TextArea {
+    public bool suppressNextTabChar = false;
+    public bool suppressNextEnterChar = false;
+
+    public SqlCodeTextArea(string hintText) : base(hintText) { }
+
+    protected override bool HandleSpecialTextChar(App app, int code) {
+        if (code == 9 && this.suppressNextTabChar) {
+            this.suppressNextTabChar = false;
+            return true;
+        }
+        if (code == 13 && this.suppressNextEnterChar) {
+            this.suppressNextEnterChar = false;
+            return true;
+        }
+        this.suppressNextTabChar = false;
+        this.suppressNextEnterChar = false;
+        return base.HandleSpecialTextChar(app, code);
+    }
+
+    // 计算当前 cursorPos 对应的光标底部像素坐标（供 OverlayHost.ShowAt 紧贴光标弹出候选列表）。
+    public void GetCaretPopupAnchor(App app, out int anchorX, out int anchorY) {
+        anchorX = this.bx + 12;
+        anchorY = this.by + 30;
+        if (app == null) { return; }
+
+        StyleBox style = this.ResolveStyleCached(app, "textarea", this.Class, Style.SNormal());
+        int safeH = style.CornerSafePadH(this.bw, this.bh);
+        int safeV = style.CornerSafePadV(this.bw, this.bh);
+        int padL = Math.Max(style.PadLOr(app.Scale(6)), safeH);
+        int padR = Math.Max(style.PadROr(app.Scale(6)), safeH);
+        int padT = Math.Max(style.PadTOr(app.Scale(6)), safeV);
+        int padB = Math.Max(style.PadBOr(app.Scale(6)), safeV);
+
+        int innerX = this.bx + padL;
+        int innerY = this.by + padT;
+        int innerW = Math.Max(0, this.bw - padL - padR);
+        int innerH = Math.Max(0, this.bh - this.BottomRowH(app) - padT - padB);
+        int font = style.FontOr(Style.FontFallback(app, "medium"));
+        int lineH = TextArea.LineHeight(app);
+
+        int wrapWidth = innerW - app.Scale(10);
+        if (wrapWidth < app.Scale(24)) { wrapWidth = innerW; }
+        this.Wrap(wrapWidth, font);
+
+        if (this.rows == null || this.rows.Count == 0) {
+            anchorX = innerX;
+            anchorY = innerY + lineH + app.Scale(4);
+            return;
+        }
+
+        int pos = this.cursorPos;
+        if (pos < 0) { pos = 0; }
+        int row = this.RowOfPos(pos);
+        if (row < 0) { row = 0; }
+        if (row >= this.rows.Count) { row = this.rows.Count - 1; }
+
+        string rowTxt = this.RowText(row);
+        int col = Math.Min(Math.Max(0, pos - this.rows[row].start), rowTxt.Length);
+        int textW = col > 0 ? Canvas.MeasureText(rowTxt.Substring(0, col), font) : 0;
+
+        int cx = innerX + textW;
+        int cy = innerY + (row + 1) * lineH - this.scrollY + app.Scale(3);
+
+        // 钳制在编辑器可视区内，避免滚动后浮层飘出编辑框上下边界
+        int minX = innerX;
+        int maxX = Math.Max(minX, innerX + innerW - app.Scale(24));
+        int minY = this.by + lineH;
+        int maxY = Math.Max(minY, innerY + innerH + app.Scale(4));
+        anchorX = Math.Min(Math.Max(minX, cx), maxX);
+        anchorY = Math.Min(Math.Max(minY, cy), maxY);
+    }
+}
+
+// 非抢焦点 IDE 自动补全候选浮层面板：
+// 覆写 DismissOnOutsideClick() 返回 false，使 OverlayHost.KeyboardRoot 保持为底层主树（sqlEditor 持续接收打字与光标闪烁），
+// 同时鼠标点击候选行可正常命中触发补全，点击外部控件不吞首击并由编辑器同步收起浮层。
+public class CompletionPopupPanel : Panel {
+    public Action onEscape = null;
+
+    public CompletionPopupPanel() : base("ac-popup") {
+        this.style = 0;
+        this.layout = 1;
+        this.flexFlow = 1;
+    }
+
+    public override bool DismissOnOutsideClick() {
+        return false;
+    }
+
+    public override bool OnPopupEscape(App app) {
+        if (this.onEscape != null) {
+            this.onEscape();
+            return true;
+        }
+        return false;
+    }
+}

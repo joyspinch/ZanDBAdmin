@@ -4,14 +4,15 @@ using System.IO;
 using System.Text;
 using Zan.Data;
 using Zan.Gui;
+using Zan.Gui.Markup.Forms;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
 // MainWindow 跨库数据迁移与整库 SQL Dump 工作区页签：
-// - 支持迁移前全表冲突预检（同名表存在性、已有行数、字段缺失阻断与覆盖清空预警）；
-// - 支持三级行级冲突处理（跳过冲突行保留旧数据 / 覆盖更新冲突行 UPSERT / 遇冲突中止回滚）；
-// - 执行迁移前若检测到冲突或覆盖风险，自动弹出结构化预提醒与一键策略切换确认框。
+// - 顶部统一 40px 固定高度 .db-toolbar-strip 工具条；
+// - 参数区采用 `Grid.Of(2)` + 双列对齐 `FormGroup`（源/目标连接、表级策略/冲突处理、指定表名/批大小与选项左右两栏严丝合缝对齐）；
+// - 支持迁移前全表冲突预检与三级行级冲突处理（跳过冲突行 / 覆盖更新 UPSERT / 遇冲突中止回滚）。
 public partial class MainWindow {
     SelectBox migSourceSelect;
     SelectBox migTargetSelect;
@@ -38,37 +39,63 @@ public partial class MainWindow {
         pane.AddClass("db-pane");
         pane.Grow();
 
-        Card cfgCard = new Card("跨库数据迁移、冲突预检与整库 SQL Dump");
+        // 1) 40px 固定高度顶部工具条（与其他 5 个工作区页签高度严格一致）
+        Flex topBar = Flex.Row().Between().AlignCenter();
+        topBar.AddClass("db-toolbar-strip");
 
-        Flex row1 = Flex.Row().AlignCenter();
-        row1.AddClass("db-bar");
-        Label lSrc = new Label("源连接");
-        lSrc.AddClass("db-muted");
-        this.migSourceSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的源库");
-        this.migSourceSelect.Grow();
+        Label titleLbl = new Label("跨库数据迁移、冲突预检与整库 SQL Dump");
+        titleLbl.AddClass("db-section-title");
 
-        Label lDst = new Label("目标连接");
-        lDst.AddClass("db-muted");
-        this.migTargetSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的目标库");
-        this.migTargetSelect.Grow();
+        Flex topActs = Flex.Row().AlignCenter();
+        topActs.AddClass("db-subbar");
 
         Button btnQuickTarget = new Button("+ 新建本地目标库").Ghost().Small();
+        btnQuickTarget.AddClass("db-no-shrink");
         btnQuickTarget.Click.Add(() => { this.CreateQuickLocalTargetDb(); });
-        Button btnReloadSess = new Button("刷新列表").Ghost().Small();
+
+        Button btnReloadSess = new Button("刷新连接列表").Ghost().Small();
+        btnReloadSess.AddClass("db-no-shrink");
         btnReloadSess.Click.Add(() => { this.RefreshMigrateSessionOptions(); });
 
-        row1.Add(lSrc);
-        row1.Add(this.migSourceSelect);
-        row1.Add(lDst);
-        row1.Add(this.migTargetSelect);
-        row1.Add(btnQuickTarget);
-        row1.Add(btnReloadSess);
-        cfgCard.Add(row1);
+        this.btnPrecheckMigrate = new Button("冲突预检").Secondary().Small();
+        this.btnPrecheckMigrate.AddClass("db-no-shrink");
+        this.btnPrecheckMigrate.Tip = "在正式写入前检测目标库同名表、已有行数与字段兼容性";
+        this.btnPrecheckMigrate.Click.Add(() => { this.RunMigrationPrecheckOnly(); });
 
-        Flex row2 = Flex.Row().AlignCenter();
-        row2.AddClass("db-bar");
-        Label lMode = new Label("表级策略");
-        lMode.AddClass("db-muted");
+        this.btnRunMigrate = new Button("开始跨库迁移").Primary().Small();
+        this.btnRunMigrate.AddClass("db-no-shrink");
+        this.btnRunMigrate.Icon = "play";
+        this.btnRunMigrate.Click.Add(() => { this.StartMigrationWithPrecheck(); });
+
+        this.btnDumpSql = new Button("导出 SQL Dump").Ghost().Small();
+        this.btnDumpSql.AddClass("db-no-shrink");
+        this.btnDumpSql.Click.Add(() => { this.RunDatabaseSqlDump(); });
+
+        topActs.Add(btnQuickTarget);
+        topActs.Add(btnReloadSess);
+        topActs.Add(this.btnPrecheckMigrate);
+        topActs.Add(this.btnRunMigrate);
+        topActs.Add(this.btnDumpSql);
+
+        topBar.Add(titleLbl);
+        topBar.Add(topActs);
+        pane.Add(topBar);
+
+        // 2) Grid.Of(2) + 双列等宽 FormGroup 配置卡（彻底消除三行参差不齐的标签与下拉框错位）
+        Card cfgCard = new Card();
+        cfgCard.AddClass("db-no-shrink");
+
+        Grid formGrid = Grid.Of(2);
+        formGrid.MinColumn(320);
+        formGrid.AddClass("db-mig-grid");
+
+        FormGroup leftFg = new FormGroup();
+        leftFg.LabelPlacement("left");
+        leftFg.LabelWidth(88);
+
+        this.migSourceSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的源库");
+        leftFg.Add("源数据库", this.migSourceSelect);
+
         List<string> modes = new List<string>();
         modes.Add("建表并迁移 (IF NOT EXISTS)");
         modes.Add("删表重建并迁移 (DROP & CREATE)");
@@ -76,67 +103,49 @@ public partial class MainWindow {
         modes.Add("直接追加写入 (APPEND)");
         this.migModeSelect = SelectBox.FromOptions(modes, "表级策略");
         this.migModeSelect.SetIndex(0);
+        leftFg.Add("表级策略", this.migModeSelect);
 
-        Label lConf = new Label("主键冲突处理");
-        lConf.AddClass("db-muted");
+        this.migTablesInput = new Input("留空迁移全部表，或英文逗号分隔（如 users, orders）");
+        this.migTablesInput.Clearable = true;
+        leftFg.Add("指定表名", this.migTablesInput);
+
+        FormGroup rightFg = new FormGroup();
+        rightFg.LabelPlacement("left");
+        rightFg.LabelWidth(96);
+
+        this.migTargetSelect = SelectBox.FromOptions(new List<string>(), "选择已连接的目标库");
+        rightFg.Add("目标数据库", this.migTargetSelect);
+
         List<string> policies = new List<string>();
         policies.Add("跳过冲突行 (保留目标旧数据)");
         policies.Add("覆盖冲突行 (以源库数据更新)");
         policies.Add("遇冲突中止并回滚");
         this.migConflictSelect = SelectBox.FromOptions(policies, "冲突处理");
         this.migConflictSelect.SetIndex(0);
+        rightFg.Add("主键冲突处理", this.migConflictSelect);
 
-        Label lBatch = new Label("批大小");
-        lBatch.AddClass("db-muted");
+        Flex batchOptsRow = Flex.Row().AlignCenter();
+        batchOptsRow.AddClass("db-bar");
         this.migBatchInput = new Input("500");
         this.migBatchInput.SetText("500");
-        this.migBatchInput.InlineStyle("width: 84px;");
-
+        this.migBatchInput.InlineStyle("width: 92px; flex-shrink: 0;");
         this.migIdxCheck = new Checkbox("迁移索引");
         this.migIdxCheck.SetChecked(true);
         this.migVerifyCheck = new Checkbox("核验行数");
         this.migVerifyCheck.SetChecked(true);
+        batchOptsRow.Add(this.migBatchInput);
+        batchOptsRow.Add(this.migIdxCheck);
+        batchOptsRow.Add(this.migVerifyCheck);
+        rightFg.Add("批大小与校验", batchOptsRow);
 
-        row2.Add(lMode);
-        row2.Add(this.migModeSelect);
-        row2.Add(lConf);
-        row2.Add(this.migConflictSelect);
-        row2.Add(lBatch);
-        row2.Add(this.migBatchInput);
-        row2.Add(this.migIdxCheck);
-        row2.Add(this.migVerifyCheck);
-        cfgCard.Add(row2);
-
-        Flex row3 = Flex.Row().AlignCenter();
-        row3.AddClass("db-bar");
-        Label lTbls = new Label("指定表名");
-        lTbls.AddClass("db-muted");
-        this.migTablesInput = new Input("留空迁移源库全部表，或英文逗号分隔（如 users, orders）");
-        this.migTablesInput.Clearable = true;
-        this.migTablesInput.Grow();
-
-        this.btnPrecheckMigrate = new Button("冲突预检").Secondary().Small();
-        this.btnPrecheckMigrate.Tip = "在正式写入前检测目标库同名表、已有行数与字段兼容性";
-        this.btnPrecheckMigrate.Click.Add(() => { this.RunMigrationPrecheckOnly(); });
-
-        this.btnRunMigrate = new Button("开始跨库迁移").Primary().Small();
-        this.btnRunMigrate.Icon = "play";
-        this.btnRunMigrate.Click.Add(() => { this.StartMigrationWithPrecheck(); });
-
-        this.btnDumpSql = new Button("整库导出 SQL Dump").Ghost().Small();
-        this.btnDumpSql.Click.Add(() => { this.RunDatabaseSqlDump(); });
-
-        row3.Add(lTbls);
-        row3.Add(this.migTablesInput);
-        row3.Add(this.btnPrecheckMigrate);
-        row3.Add(this.btnRunMigrate);
-        row3.Add(this.btnDumpSql);
-        cfgCard.Add(row3);
-
+        formGrid.Add(leftFg);
+        formGrid.Add(rightFg);
+        cfgCard.Add(formGrid);
         pane.Add(cfgCard);
 
-        this.migStatusLabel = new Label("提示：执行迁移前会自动预检目标库同名表与已有数据冲突，也可点击“冲突预检”先行评估影响范围。");
+        this.migStatusLabel = new Label("提示：执行迁移前会自动预检目标库同名表与已有数据冲突，也可点击顶部“冲突预检”先行评估影响范围。");
         this.migStatusLabel.AddClass("db-status-ok");
+        this.migStatusLabel.AddClass("db-no-shrink");
         pane.Add(this.migStatusLabel);
 
         this.migReportHost = Panel.Column();
@@ -231,7 +240,7 @@ public partial class MainWindow {
 
     bool CheckMigrationEndpoints(DbSession src, DbSession dst) {
         if (src == null || dst == null) {
-            this.migStatusLabel.Text = "请先连接源库与目标库（可点击右上“+ 新建本地目标库”一键创建本地目标库演练）。";
+            this.migStatusLabel.Text = "请先连接源库与目标库（可点击顶部“+ 新建本地目标库”一键创建本地目标库演练）。";
             Toast.Show(this.app, "请先同时连接源库与目标库");
             this.app.RequestRedraw();
             return false;

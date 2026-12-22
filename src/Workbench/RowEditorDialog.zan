@@ -6,7 +6,7 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 行级数据新增 / 克隆新增 / 编辑弹窗（参数化 CrudEngine 写入，支持逐列 NULL 标记、自增主键自动置空与只读保护）。
+// 行级数据新增 / 克隆新增 / 编辑弹窗（参数化 CrudEngine 写入，定宽双层字段标签列使所有输入框左边缘 100% 垂直对齐）。
 [ThreadSafe]
 public class RowEditorDialog {
     App app;
@@ -58,7 +58,6 @@ public class RowEditorDialog {
         this.BuildAndShow("新增数据行 · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
-    // 基于现有行快速克隆新增：自动复制全部非自增主键字段，将整型自增主键置空以避免主键冲突。
     public void OpenDuplicate(DbResult res, int rowIndex, DbResultRowSource src) {
         this.isInsert = true;
         this.isDuplicate = true;
@@ -115,7 +114,7 @@ public class RowEditorDialog {
                 this.origValues.Add(isN ? "" : res.GetString(rowIndex, c));
             }
         }
-        this.BuildAndShow("编辑数据行 #" + Convert.ToString(rowIndex + 1) + " · " + (this.tableMeta != null ? this.tableMeta.name : ""));
+        this.BuildAndShow("编辑选中数据行 #" + Convert.ToString(rowIndex + 1) + " · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
     ColumnMeta FindColumnMeta(string colName) {
@@ -139,7 +138,7 @@ public class RowEditorDialog {
     string ColumnTypeHint(string colName) {
         ColumnMeta c = this.FindColumnMeta(colName);
         if (c == null) { return ""; }
-        return c.dataType + (c.primaryKey ? " PK" : "");
+        return c.dataType + (c.primaryKey ? " · PK" : "");
     }
 
     void BuildAndShow(string title) {
@@ -159,16 +158,25 @@ public class RowEditorDialog {
             Flex row = Flex.Row().AlignCenter();
             row.AddClass("db-form-row");
 
-            Label lbl = new Label(hint.Length > 0 ? (cn + " (" + hint + ")") : cn);
-            lbl.AddClass("db-crud-label");
+            Panel lblCol = Panel.Column();
+            lblCol.AddClass("db-crud-label-col");
+            Label nameLbl = new Label(cn);
+            nameLbl.AddClass("db-insp-key");
+            lblCol.Add(nameLbl);
+            if (hint.Length > 0) {
+                Label typeLbl = new Label(hint);
+                typeLbl.AddClass("db-insp-type");
+                lblCol.Add(typeLbl);
+            }
 
-            string ph = (this.isInsert && this.colIsPk[i]) ? "留空自动生成/自增，或手动填写新主键" : "输入字段值";
+            string ph = (this.isInsert && this.colIsPk[i]) ? "留空自增，或输入新主键" : "输入字段值";
             Input inp = new Input(ph);
             inp.SetText(this.origValues[i]);
             inp.Disabled.Set(this.origNulls[i]);
             inp.Grow();
 
             Checkbox chkNull = new Checkbox("NULL");
+            chkNull.AddClass("db-no-shrink");
             chkNull.SetChecked(this.origNulls[i]);
             Input capturedInp = inp;
             Checkbox capturedChk = chkNull;
@@ -180,7 +188,7 @@ public class RowEditorDialog {
             this.valueInputs.Add(inp);
             this.nullChecks.Add(chkNull);
 
-            row.Add(lbl);
+            row.Add(lblCol);
             row.Add(inp);
             row.Add(chkNull);
             fields.Add(row);
@@ -188,7 +196,7 @@ public class RowEditorDialog {
         body.Add(fields);
 
         string tip = this.isDuplicate
-            ? "已从选中行克隆全部字段（整型自增主键已自动清空；若表含唯一索引字段如编号/邮箱，微调后点击确认插入）。"
+            ? "已从选中行克隆全部字段（整型自增主键已自动置空；若表含唯一索引字段如编号/邮箱，微调后点击确认插入）。"
             : "所有写入均采用参数化绑定，自动防注入。";
         this.statusLabel = new Label(tip);
         this.statusLabel.AddClass("db-muted");

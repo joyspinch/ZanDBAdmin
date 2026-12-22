@@ -56,7 +56,7 @@ public class CompletionEngine {
 
         Dictionary<string, bool> seen = new Dictionary<string, bool>();
 
-        // 场景 A：点号限定补全（`alias.` / `table.` / `db.`）
+        // 场景 A：点号限定补全（`alias.` / `table.` / `db.`，含尚未书写 FROM 子句时的表名首字母缩写或前缀回退，如 `SELECT u.` -> users、`SELECT oi.` -> order_items）
         if (qualifier.Length > 0 && catalog != null) {
             string qLower = qualifier.ToLower();
             string resolvedTable = qLower;
@@ -89,6 +89,36 @@ public class CompletionEngine {
                     }
                     return CompletionEngine.SortAndTrim(results);
                 }
+            }
+            // 未显式声明别名时，按表名下划线首字母缩写（如 `oi` -> `order_items`）或唯一/优先前缀（如 `u` -> `users`）确定性匹配表列
+            List<TableMeta> allObjs = catalog.AllObjects();
+            List<TableMeta> matchedTables = new List<TableMeta>();
+            for (int i = 0; i < allObjs.Count; i = i + 1) {
+                string tLow = allObjs[i].name.ToLower();
+                if (CompletionEngine.InitialsOf(tLow) == qLower) {
+                    matchedTables.Add(allObjs[i]);
+                }
+            }
+            for (int i = 0; i < allObjs.Count; i = i + 1) {
+                string tLow = allObjs[i].name.ToLower();
+                if (tLow.StartsWith(qLower) && !matchedTables.Contains(allObjs[i])) {
+                    matchedTables.Add(allObjs[i]);
+                }
+            }
+            if (matchedTables.Count > 0) {
+                for (int ti = 0; ti < matchedTables.Count; ti = ti + 1) {
+                    TableMeta mt = matchedTables[ti];
+                    int tblBonus = ti == 0 ? 40 : 0;
+                    for (int c = 0; c < mt.columns.Count; c = c + 1) {
+                        ColumnMeta col = mt.columns[c];
+                        int m = CompletionEngine.MatchScore(col.name, prefixLower);
+                        if (m < 0) { continue; }
+                        string detail = mt.name + "." + col.dataType + (col.primaryKey ? " [PK]" : "");
+                        CompletionEngine.AddUnique(results, seen,
+                            new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, 1160 + tblBonus + m - c));
+                    }
+                }
+                return CompletionEngine.SortAndTrim(results);
             }
         }
 
@@ -599,6 +629,22 @@ public class CompletionEngine {
             return true;
         }
         return false;
+    }
+
+    static string InitialsOf(string tableName) {
+        if (tableName == null || tableName.Length == 0) { return ""; }
+        string res = "";
+        bool takeNext = true;
+        for (int i = 0; i < tableName.Length; i = i + 1) {
+            int c = tableName[i] & 255;
+            if (c == 95) {
+                takeNext = true;
+            } else if (takeNext) {
+                res = res + tableName.Substring(i, 1);
+                takeNext = false;
+            }
+        }
+        return res;
     }
 
     static int MatchScore(string candidate, string prefixLower) {

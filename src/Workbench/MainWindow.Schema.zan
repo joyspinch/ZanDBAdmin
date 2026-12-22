@@ -4,913 +4,15 @@ using System.IO;
 using Zan.Data;
 using Zan.Data.Orm;
 using Zan.Gui;
+using Zan.Gui.DataTable;
 using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 对象浏览器（真实连接分组管理 + 展开态记忆 + 精准目标连接追踪 + 克隆连接 + 双击打开）、
-// Sequel Ace 筛选条、原地编辑、快速克隆/新增行与右侧检视器分片。
+// MainWindow 连接分组管理、精准目标连接上下文、三级扁平对象树与右键菜单：
+// - 分组目录展开态记忆、分组/连接/表/Redis Key 右键菜单与多表标签页路由加载。
 public partial class MainWindow {
-    Panel BuildDataBrowserPane() {
-        Panel pane = Panel.Column();
-        pane.AddClass("db-pane");
-        pane.Grow();
-
-        this.browseEmptyHost = Panel.Column();
-        this.browseEmptyHost.AddClass("db-empty-host");
-        this.browseEmptyHost.Grow();
-
-        Empty emp = new Empty("尚未选择数据表");
-        emp.WithIcon("table");
-        emp.Description("在左侧对象浏览器点击任一数据表或视图，即可按字段筛选、双击单元格原地修改、一键克隆/新增行或在右侧行检视器直接编辑记录。");
-
-        Flex emptyActs = Flex.Row().AlignCenter();
-        emptyActs.AddClass("db-bar");
-        Button btnOpenFirst = new Button("浏览首张数据表").Primary().Small();
-        btnOpenFirst.Click.Add(() => { this.SelectFirstAvailableTable(); });
-        Button btnQuickCreate = new Button("+ 新建数据表").Ghost().Small();
-        btnQuickCreate.Click.Add(() => { this.OpenCreateTableDialog(); });
-        emptyActs.Add(btnOpenFirst);
-        emptyActs.Add(btnQuickCreate);
-        emp.Extra(emptyActs);
-        this.browseEmptyHost.Add(emp);
-        pane.Add(this.browseEmptyHost);
-
-        this.browseContentHost = Panel.Column();
-        this.browseContentHost.AddClass("db-pane");
-        this.browseContentHost.Grow();
-
-        // 1) Sequel Ace 风格可视化条件筛选条
-        Flex filterStrip = Flex.Row().AlignCenter();
-        filterStrip.AddClass("db-filter-strip");
-
-        this.dataTableTitle = new Label("未选择表");
-        this.dataTableTitle.AddClass("db-badge");
-
-        this.filterColNames.Clear();
-        this.filterColNames.Add("__RAW__");
-        List<string> initCols = new List<string>();
-        initCols.Add("自定义 WHERE");
-        this.filterColSelect = SelectBox.FromOptions(initCols, "筛选字段");
-        this.filterColSelect.AddClass("db-filter-col");
-        this.filterColSelect.SetIndex(0);
-        this.filterColSelect.Change.Add(() => { this.OnFilterSelectorChanged(); });
-
-        this.filterOpCodes.Clear();
-        List<string> opLabels = new List<string>();
-        this.AddFilterOpOption(opLabels, "=", "=");
-        this.AddFilterOpOption(opLabels, "!=", "!=");
-        this.AddFilterOpOption(opLabels, "包含 (LIKE)", "CONTAINS");
-        this.AddFilterOpOption(opLabels, "开头为", "STARTS WITH");
-        this.AddFilterOpOption(opLabels, "结尾为", "ENDS WITH");
-        this.AddFilterOpOption(opLabels, ">", ">");
-        this.AddFilterOpOption(opLabels, ">=", ">=");
-        this.AddFilterOpOption(opLabels, "<", "<");
-        this.AddFilterOpOption(opLabels, "<=", "<=");
-        this.AddFilterOpOption(opLabels, "IN (逗号分隔)", "IN");
-        this.AddFilterOpOption(opLabels, "IS NULL", "IS NULL");
-        this.AddFilterOpOption(opLabels, "IS NOT NULL", "IS NOT NULL");
-
-        this.filterOpSelect = SelectBox.FromOptions(opLabels, "运算符");
-        this.filterOpSelect.AddClass("db-filter-op");
-        this.filterOpSelect.SetIndex(0);
-        this.filterOpSelect.SetShown(false);
-        this.filterOpSelect.Change.Add(() => { this.OnFilterSelectorChanged(); });
-
-        this.whereInput = new Input("输入 WHERE 条件（如 status = 'paid'），回车立即筛选");
-        this.whereInput.AddClass("db-filter-input");
-        this.whereInput.Clearable = true;
-        this.whereInput.Grow();
-        this.whereInput.Submit.Add(() => {
-            this.browsePage = 0;
-            this.SyncPagerPage(1);
-            this.LoadActiveTableRows();
-        });
-
-        this.btnBrowseRun = new Button("筛选").Primary().Small();
-        this.btnBrowseRun.Click.Add(() => {
-            this.browsePage = 0;
-            this.SyncPagerPage(1);
-            this.LoadActiveTableRows();
-        });
-
-        Button btnResetFilter = new Button("重置").Ghost().Small();
-        btnResetFilter.Click.Add(() => { this.ResetBrowseFilter(); });
-
-        Button btnReloadRows = new Button("刷新").Ghost().Small();
-        btnReloadRows.Tip = "Cmd/Ctrl+R 重新加载当前页数据";
-        btnReloadRows.Click.Add(() => { this.LoadActiveTableRows(); });
-
-        this.btnColQuickFilter = new Button("列快筛").Ghost().Small();
-        this.btnColQuickFilter.Tip = "开启/关闭表格每列实时内联快筛行";
-        this.btnColQuickFilter.Click.Add(() => { this.ToggleInlineColumnFilterRow(); });
-
-        Button btnToSql = new Button("转到 SQL").Ghost().Small();
-        btnToSql.Click.Add(() => { this.OpenActiveTableInNewQuery(); });
-
-        this.btnToggleInspector = new Button("检视器").Ghost().Small();
-        this.btnToggleInspector.Tip = "展开/收起右侧单行字段详情与快速新增面板";
-        this.btnToggleInspector.Click.Add(() => { this.ToggleRecordInspector(); });
-
-        filterStrip.Add(this.dataTableTitle);
-        filterStrip.Add(this.filterColSelect);
-        filterStrip.Add(this.filterOpSelect);
-        filterStrip.Add(this.whereInput);
-        filterStrip.Add(this.btnBrowseRun);
-        filterStrip.Add(btnResetFilter);
-        filterStrip.Add(btnReloadRows);
-        filterStrip.Add(this.btnColQuickFilter);
-        filterStrip.Add(btnToSql);
-        filterStrip.Add(this.btnToggleInspector);
-        this.browseContentHost.Add(filterStrip);
-
-        // 2) 中央主数据区：左 DataTable + 右可折叠行详情检视器（支持直接切换为“新增行 / 克隆行”草稿模式）
-        Flex centerArea = Flex.Row();
-        centerArea.Grow();
-
-        this.dataGridHost = Panel.Column();
-        this.dataGridHost.AddClass("db-grid-host");
-        this.dataGridHost.Grow();
-        centerArea.Add(this.dataGridHost);
-
-        this.inspectorPanel = Panel.Column();
-        this.inspectorPanel.AddClass("db-inspector");
-        this.inspectorPanel.InlineStyle("width: 312px; flex-shrink: 0;");
-        this.inspectorPanel.SetShown(this.inspectorOpen);
-
-        Flex inspHead = Flex.Row().Between().AlignCenter();
-        this.inspTitleLabel = new Label("行详情检视");
-        this.inspTitleLabel.AddClass("db-section-title");
-
-        Flex inspActs = Flex.Row().AlignCenter();
-        inspActs.AddClass("db-subbar");
-        this.btnInspNew = new Button("+ 新行").Ghost().Small();
-        this.btnInspNew.Tip = "在右侧面板直接填写并插入新记录（无需弹窗）";
-        this.btnInspNew.Click.Add(() => { this.EnterInspectorInsertMode(-1); });
-
-        this.btnInspClone = new Button("克隆").Ghost().Small();
-        this.btnInspClone.Tip = "以当前行为模板在右侧预填新行（自增主键自动置空）";
-        this.btnInspClone.Click.Add(() => { this.EnterInspectorInsertMode(this.ResolveActiveGridRow()); });
-
-        this.btnInspCancel = new Button("取消").Ghost().Small();
-        this.btnInspCancel.SetShown(false);
-        this.btnInspCancel.Click.Add(() => {
-            this.inspectorInsertMode = false;
-            this.SelectBrowseRowForInspector(this.selectedBrowseRow >= 0 ? this.selectedBrowseRow : 0);
-        });
-
-        Button btnInspJson = new Button("JSON").Ghost().Small();
-        btnInspJson.Tip = "复制当前行为 JSON";
-        btnInspJson.Click.Add(() => {
-            if (this.lastBrowseResult != null && this.selectedBrowseRow >= 0 && this.selectedBrowseRow < this.lastBrowseResult.RowCount()) {
-                NativeClipboard.SetText(this.FormatSingleRowJson(this.lastBrowseResult, this.selectedBrowseRow));
-                Toast.Show(this.app, "已复制当前行 JSON");
-            }
-        });
-        this.btnInspSave = new Button("保存").Primary().Small();
-        this.btnInspSave.Click.Add(() => { this.SaveInspectorRowChanges(); });
-
-        inspActs.Add(this.btnInspNew);
-        inspActs.Add(this.btnInspClone);
-        inspActs.Add(this.btnInspCancel);
-        inspActs.Add(btnInspJson);
-        inspActs.Add(this.btnInspSave);
-
-        inspHead.Add(this.inspTitleLabel);
-        inspHead.Add(inspActs);
-        this.inspectorPanel.Add(inspHead);
-
-        this.inspScroll = new ScrollColumn();
-        this.inspScroll.AddClass("db-insp-scroll");
-        this.inspScroll.Grow();
-        this.inspectorPanel.Add(this.inspScroll);
-
-        centerArea.Add(this.inspectorPanel);
-        this.browseContentHost.Add(centerArea);
-
-        // 3) 底部 CRUD / 快速复制新增与标准 Pagination 分页条
-        Flex footer = Flex.Row().Between().AlignCenter();
-        footer.AddClass("db-footer-strip");
-
-        Flex crudGroup = Flex.Row().AlignCenter();
-        crudGroup.AddClass("db-subbar");
-        this.btnAddRow = new Button("+ 新增行").Primary().Small();
-        this.btnAddRow.Tip = "Cmd/Ctrl+N 快速添加一行新记录";
-        this.btnAddRow.Click.Add(() => { this.StartQuickAddRow(); });
-
-        this.btnCloneRow = new Button("复制行新增").Secondary().Small();
-        this.btnCloneRow.Tip = "Cmd/Ctrl+D 基于当前选中行预填新增（自增主键自动置空）";
-        this.btnCloneRow.Click.Add(() => { this.DuplicateSelectedBrowseRow(); });
-
-        this.btnDirectCloneRow = new Button("一键克隆").Ghost().Small();
-        this.btnDirectCloneRow.Tip = "直接复制选中行并插入数据库（若存在唯一键冲突将自动弹出预填框微调）";
-        this.btnDirectCloneRow.Click.Add(() => {
-            int rIdx = this.ResolveActiveGridRow();
-            if (rIdx < 0) {
-                Toast.Show(this.app, "请先点击选中要克隆的行");
-                return;
-            }
-            this.DirectCloneRowAt(rIdx);
-        });
-
-        this.btnEditRow = new Button("弹窗编辑").Ghost().Small();
-        this.btnEditRow.Click.Add(() => { this.OpenEditSelectedRowDialog(); });
-        this.btnDeleteRow = new Button("删除行").Ghost().Small();
-        this.btnDeleteRow.Click.Add(() => { this.PromptDeleteSelectedRow(); });
-        Button btnExpCsv = new Button("导出 CSV").Ghost().Small();
-        btnExpCsv.Click.Add(() => { this.ExportResult("csv", this.lastBrowseResult, this.activeTableName); });
-        Button btnExpJson = new Button("JSON").Ghost().Small();
-        btnExpJson.Click.Add(() => { this.ExportResult("json", this.lastBrowseResult, this.activeTableName); });
-        Button btnExpSql = new Button("SQL").Ghost().Small();
-        btnExpSql.Click.Add(() => { this.ExportResult("sql", this.lastBrowseResult, this.activeTableName); });
-
-        crudGroup.Add(this.btnAddRow);
-        crudGroup.Add(this.btnCloneRow);
-        crudGroup.Add(this.btnDirectCloneRow);
-        crudGroup.Add(this.btnEditRow);
-        crudGroup.Add(this.btnDeleteRow);
-        crudGroup.Add(btnExpCsv);
-        crudGroup.Add(btnExpJson);
-        crudGroup.Add(btnExpSql);
-
-        Flex pageGroup = Flex.Row().AlignCenter();
-        pageGroup.AddClass("db-subbar");
-        this.totalRowsLabel = new Label("共 0 行");
-        this.totalRowsLabel.AddClass("db-muted");
-
-        this.browsePager = new Pagination(0, this.browsePageSize, 1);
-        this.browsePager.Responsive = false;
-        List<int> pageSizes = new List<int>();
-        pageSizes.Add(50);
-        pageSizes.Add(100);
-        pageSizes.Add(200);
-        pageSizes.Add(500);
-        this.browsePager.SetPageSizes(pageSizes);
-        this.browsePager.SetPagerCount(5);
-        this.browsePager.Change.Add(() => {
-            if (this.suppressPagerChange) { return; }
-            int nextP = this.browsePager.CurrentPage() - 1;
-            if (nextP < 0) { nextP = 0; }
-            if (nextP != this.browsePage) {
-                this.browsePage = nextP;
-                this.LoadActiveTableRows();
-            }
-        });
-        this.browsePager.SizeChange.Add(() => {
-            if (this.suppressPagerChange) { return; }
-            int sz = this.browsePager.PageSize();
-            if (sz > 0 && sz != this.browsePageSize) {
-                this.browsePageSize = sz;
-                this.browsePage = 0;
-                this.PersistUiPrefs();
-                this.LoadActiveTableRows();
-            }
-        });
-
-        pageGroup.Add(this.totalRowsLabel);
-        pageGroup.Add(this.browsePager);
-
-        footer.Add(crudGroup);
-        footer.Add(pageGroup);
-        this.browseContentHost.Add(footer);
-
-        pane.Add(this.browseContentHost);
-        return pane;
-    }
-
-    void AddFilterOpOption(List<string> labels, string label, string code) {
-        labels.Add(label);
-        this.filterOpCodes.Add(code);
-    }
-
-    void SyncBrowseEmptyState() {
-        bool hasTbl = this.activeTableName != null && this.activeTableName.Length > 0;
-        if (this.browseEmptyHost != null) { this.browseEmptyHost.SetShown(!hasTbl); }
-        if (this.browseContentHost != null) { this.browseContentHost.SetShown(hasTbl); }
-    }
-
-    void SelectFirstAvailableTable() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || sess.catalog == null) {
-            ConnectionProfile tp = this.ResolveTargetProfile();
-            if (tp != null) { this.ConnectProfile(tp); }
-            else { this.OpenNewConnectionDialog(); }
-            return;
-        }
-        if (EngineKind.IsRedis(sess.profile.engine)) {
-            if (sess.catalog.tables.Count > 0) {
-                this.InspectRedisKeyInWorkspace(sess.profile.id, sess.catalog.tables[0].name);
-            }
-            return;
-        }
-        if (sess.catalog.tables.Count > 0) {
-            this.SelectTableObject(sess.catalog.tables[0].name, false);
-        } else if (sess.catalog.views.Count > 0) {
-            this.SelectTableObject(sess.catalog.views[0].name, true);
-        } else {
-            this.OpenCreateTableDialog();
-        }
-    }
-
-    void SyncPagerPage(int oneBasedPage) {
-        if (this.browsePager == null) { return; }
-        this.suppressPagerChange = true;
-        this.browsePager.GoToPage(oneBasedPage);
-        this.suppressPagerChange = false;
-    }
-
-    void SyncPagerTotals(long totalRows, int oneBasedPage) {
-        if (this.browsePager == null) { return; }
-        this.suppressPagerChange = true;
-        int clamped = totalRows > 2000000000L ? 2000000000 : (int)totalRows;
-        this.browsePager.SetPageSize(this.browsePageSize);
-        this.browsePager.SetItemCount(clamped);
-        this.browsePager.GoToPage(oneBasedPage);
-        this.suppressPagerChange = false;
-    }
-
-    void OnFilterSelectorChanged() {
-        if (this.suppressFilterUi) { return; }
-        int colIdx = this.filterColSelect.SelectedIndex;
-        bool isRaw = colIdx <= 0 || colIdx >= this.filterColNames.Count;
-        this.filterOpSelect.SetShown(!isRaw);
-
-        if (isRaw) {
-            this.whereInput.Disabled.Set(false);
-            this.whereInput.hint = "输入 WHERE 条件（如 status = 'paid'），回车立即筛选";
-            this.whereInput.Focus();
-        } else {
-            int opIdx = this.filterOpSelect.SelectedIndex;
-            string op = (opIdx >= 0 && opIdx < this.filterOpCodes.Count) ? this.filterOpCodes[opIdx] : "=";
-            bool unary = op == "IS NULL" || op == "IS NOT NULL";
-            this.whereInput.Disabled.Set(unary);
-            this.whereInput.hint = unary ? "无需输入比较值" : ("输入 " + this.filterColNames[colIdx] + " 的值，回车即筛");
-            if (unary) {
-                this.browsePage = 0;
-                this.SyncPagerPage(1);
-                this.LoadActiveTableRows();
-            } else {
-                this.whereInput.Focus();
-            }
-        }
-        this.app.RequestRedraw();
-    }
-
-    void PopulateFilterColumns(TableMeta meta, DbResult sample) {
-        this.suppressFilterUi = true;
-        this.filterColNames.Clear();
-        this.filterColSelect.ClearOptions();
-
-        this.filterColNames.Add("__RAW__");
-        this.filterColSelect.AddOption("自定义 WHERE");
-
-        if (meta != null && meta.columns.Count > 0) {
-            for (int i = 0; i < meta.columns.Count; i = i + 1) {
-                string cn = meta.columns[i].name;
-                this.filterColNames.Add(cn);
-                this.filterColSelect.AddOption(cn);
-            }
-        } else if (sample != null && sample.ColumnCount() > 0) {
-            for (int i = 0; i < sample.ColumnCount(); i = i + 1) {
-                string cn = sample.GetColumnName(i);
-                this.filterColNames.Add(cn);
-                this.filterColSelect.AddOption(cn);
-            }
-        }
-        this.filterColSelect.SetIndex(0);
-        this.filterOpSelect.SetIndex(0);
-        this.filterOpSelect.SetShown(false);
-        this.whereInput.Disabled.Set(false);
-        this.whereInput.hint = "输入 WHERE 条件（如 status = 'paid'），回车立即筛选";
-        this.suppressFilterUi = false;
-    }
-
-    string BuildEffectiveBrowseWhere(DbSession sess) {
-        int colIdx = this.filterColSelect != null ? this.filterColSelect.SelectedIndex : 0;
-        string rawText = this.whereInput != null ? this.whereInput.GetText().Trim() : "";
-        if (colIdx <= 0 || colIdx >= this.filterColNames.Count) {
-            return rawText;
-        }
-        string colName = this.filterColNames[colIdx];
-        int opIdx = this.filterOpSelect != null ? this.filterOpSelect.SelectedIndex : 0;
-        string op = (opIdx >= 0 && opIdx < this.filterOpCodes.Count) ? this.filterOpCodes[opIdx] : "=";
-        int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-        return CrudEngine.BuildVisualFilterClause(prov, colName, op, rawText);
-    }
-
-    void ApplyQuickCellFilter(string colName, string opCode, string val) {
-        int foundCol = 0;
-        for (int i = 1; i < this.filterColNames.Count; i = i + 1) {
-            if (this.filterColNames[i] == colName) { foundCol = i; break; }
-        }
-        int foundOp = 0;
-        for (int j = 0; j < this.filterOpCodes.Count; j = j + 1) {
-            if (this.filterOpCodes[j] == opCode) { foundOp = j; break; }
-        }
-        this.suppressFilterUi = true;
-        if (foundCol > 0) {
-            this.filterColSelect.SetIndex(foundCol);
-            this.filterOpSelect.SetIndex(foundOp);
-            this.filterOpSelect.SetShown(true);
-            bool unary = opCode == "IS NULL" || opCode == "IS NOT NULL";
-            this.whereInput.SetText(unary ? "" : val);
-            this.whereInput.Disabled.Set(unary);
-        } else {
-            DbSession sess = this.ActiveSession();
-            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-            this.filterColSelect.SetIndex(0);
-            this.filterOpSelect.SetShown(false);
-            this.whereInput.Disabled.Set(false);
-            this.whereInput.SetText(CrudEngine.BuildVisualFilterClause(prov, colName, opCode, val));
-        }
-        this.suppressFilterUi = false;
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.LoadActiveTableRows();
-    }
-
-    void ResetBrowseFilter() {
-        this.suppressFilterUi = true;
-        this.filterColSelect.SetIndex(0);
-        this.filterOpSelect.SetIndex(0);
-        this.filterOpSelect.SetShown(false);
-        this.whereInput.Disabled.Set(false);
-        this.whereInput.SetText("");
-        this.whereInput.hint = "输入 WHERE 条件（如 status = 'paid'），回车立即筛选";
-        this.suppressFilterUi = false;
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.LoadActiveTableRows();
-    }
-
-    void ToggleInlineColumnFilterRow() {
-        this.inlineColFilterOpen = !this.inlineColFilterOpen;
-        if (this.lastBrowseResult != null) {
-            this.MountGrid(this.dataGridHost, this.lastBrowseResult, true);
-        }
-        Toast.Show(this.app, this.inlineColFilterOpen ? "已开启每列即时快筛行" : "已关闭每列即时快筛行");
-        this.app.RequestRedraw();
-    }
-
-    public void ToggleRecordInspector() {
-        this.inspectorOpen = !this.inspectorOpen;
-        if (this.inspectorPanel != null) {
-            this.inspectorPanel.SetShown(this.inspectorOpen);
-        }
-        this.PersistUiPrefs();
-        if (this.inspectorOpen && !this.inspectorInsertMode && this.lastBrowseResult != null && this.selectedBrowseRow >= 0) {
-            this.SelectBrowseRowForInspector(this.selectedBrowseRow);
-        }
-        this.app.RequestRedraw();
-    }
-
-    public void EnterInspectorInsertMode(int templateRow) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0) {
-            Toast.Show(this.app, "请先选择一张数据表");
-            return;
-        }
-        if (this.activeObjectIsView || sess.profile.readOnly) {
-            Toast.Show(this.app, this.activeObjectIsView ? "视图不支持插入行" : "只读连接已拦截新增行");
-            return;
-        }
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
-        if (meta == null || meta.columns.Count == 0) {
-            this.OpenAddRowDialog();
-            return;
-        }
-
-        if (!this.inspectorOpen) {
-            this.inspectorOpen = true;
-            if (this.inspectorPanel != null) { this.inspectorPanel.SetShown(true); }
-        }
-
-        this.inspectorInsertMode = true;
-        this.ClearHost(this.inspScroll);
-        this.inspColNames.Clear();
-        this.inspColIsPk.Clear();
-        this.inspInputs.Clear();
-        this.inspNullChecks.Clear();
-
-        bool hasTemplate = this.lastBrowseResult != null && templateRow >= 0 && templateRow < this.lastBrowseResult.RowCount();
-        this.inspTitleLabel.Text = hasTemplate ? ("克隆新行 (#" + Convert.ToString(templateRow + 1) + ")") : "新增行草稿";
-        if (this.btnInspNew != null) { this.btnInspNew.SetShown(false); }
-        if (this.btnInspClone != null) { this.btnInspClone.SetShown(false); }
-        if (this.btnInspCancel != null) { this.btnInspCancel.SetShown(true); }
-        this.btnInspSave.Text = "确认插入";
-        this.btnInspSave.SetShown(true);
-
-        for (int i = 0; i < meta.columns.Count; i = i + 1) {
-            ColumnMeta cm = meta.columns[i];
-            bool autoPk = RowEditorDialog.LooksAutoIncrementPk(cm);
-            bool initNull = false;
-            string initVal = cm.defaultValue != null ? cm.defaultValue : "";
-
-            if (hasTemplate) {
-                int resCol = this.lastBrowseResult.GetColumnIndex(cm.name);
-                if (resCol >= 0) {
-                    if (autoPk) {
-                        initNull = false;
-                        initVal = "";
-                    } else {
-                        initNull = this.browseRowSource != null
-                            ? this.browseRowSource.IsCellNull(templateRow, resCol)
-                            : this.lastBrowseResult.IsNull(templateRow, resCol);
-                        initVal = this.browseRowSource != null
-                            ? this.browseRowSource.RawValue(templateRow, resCol)
-                            : (initNull ? "" : this.lastBrowseResult.GetString(templateRow, resCol));
-                    }
-                }
-            } else if (autoPk) {
-                initVal = "";
-            }
-
-            Panel fld = Panel.Column();
-            fld.AddClass("db-insp-field");
-
-            Flex topRow = Flex.Row().Between().AlignCenter();
-            Label kLbl = new Label(cm.name);
-            kLbl.AddClass("db-insp-key");
-            topRow.Add(kLbl);
-
-            Checkbox chkNull = new Checkbox("NULL");
-            chkNull.SetChecked(initNull);
-            topRow.Add(chkNull);
-            fld.Add(topRow);
-
-            string typeTag = cm.dataType + (cm.primaryKey ? " · PK" : "");
-            if (typeTag.Length > 0) {
-                Label tLbl = new Label(typeTag);
-                tLbl.AddClass("db-insp-type");
-                fld.Add(tLbl);
-            }
-
-            Input inp = new Input(cm.primaryKey ? "留空自增，或输入新主键" : "输入新行值（回车即插入）");
-            inp.SetText(initVal);
-            inp.Disabled.Set(initNull);
-            Input capInp = inp;
-            Checkbox capChk = chkNull;
-            chkNull.Change.Add(() => {
-                capInp.Disabled.Set(capChk.IsChecked());
-                this.app.RequestRedraw();
-            });
-            inp.Submit.Add(() => { this.SaveInspectorRowChanges(); });
-            fld.Add(inp);
-
-            this.inspColNames.Add(cm.name);
-            this.inspColIsPk.Add(cm.primaryKey);
-            this.inspInputs.Add(inp);
-            this.inspNullChecks.Add(chkNull);
-            this.inspScroll.Add(fld);
-        }
-
-        for (int i = 0; i < this.inspInputs.Count; i = i + 1) {
-            if (!this.inspColIsPk[i] || meta.columns.Count == 1) {
-                this.inspInputs[i].Focus();
-                break;
-            }
-        }
-        this.app.RequestRedraw();
-    }
-
-    void SelectBrowseRowForInspector(int rowIdx) {
-        this.inspectorInsertMode = false;
-        if (this.btnInspCancel != null) { this.btnInspCancel.SetShown(false); }
-        if (this.btnInspSave != null) { this.btnInspSave.Text = "保存"; }
-
-        if (this.lastBrowseResult == null || this.lastBrowseResult.RowCount() == 0) {
-            this.selectedBrowseRow = -1;
-            this.RebuildInspectorEmpty("当前页无记录，可点击右上“+ 新行”直接录入首条数据");
-            return;
-        }
-        if (rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
-            rowIdx = 0;
-        }
-        this.selectedBrowseRow = rowIdx;
-        if (this.inspScroll == null) { return; }
-
-        this.ClearHost(this.inspScroll);
-        this.inspColNames.Clear();
-        this.inspColIsPk.Clear();
-        this.inspInputs.Clear();
-        this.inspNullChecks.Clear();
-
-        DbSession sess = this.ActiveSession();
-        bool editable = sess != null && sess.IsConnected() && !sess.profile.readOnly
-            && !this.activeObjectIsView && !EngineKind.IsRedis(sess.profile.engine);
-        TableMeta meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(this.activeTableName) : null;
-
-        this.inspTitleLabel.Text = "记录详情 #" + Convert.ToString(this.browsePage * this.browsePageSize + rowIdx + 1);
-        this.btnInspSave.SetShown(editable);
-        if (this.btnInspNew != null) { this.btnInspNew.SetShown(editable); }
-        if (this.btnInspClone != null) { this.btnInspClone.SetShown(editable); }
-
-        int colCnt = this.lastBrowseResult.ColumnCount();
-        for (int c = 0; c < colCnt; c = c + 1) {
-            string cn = this.lastBrowseResult.GetColumnName(c);
-            bool isN = this.browseRowSource != null
-                ? this.browseRowSource.IsCellNull(rowIdx, c)
-                : this.lastBrowseResult.IsNull(rowIdx, c);
-            string rawVal = this.browseRowSource != null
-                ? this.browseRowSource.RawValue(rowIdx, c)
-                : (isN ? "" : this.lastBrowseResult.GetString(rowIdx, c));
-
-            string typeTag = "";
-            bool isPk = false;
-            if (meta != null) {
-                for (int m = 0; m < meta.columns.Count; m = m + 1) {
-                    if (meta.columns[m].name.ToLower() == cn.ToLower()) {
-                        isPk = meta.columns[m].primaryKey;
-                        typeTag = meta.columns[m].dataType + (isPk ? " · PK" : "");
-                        break;
-                    }
-                }
-            }
-
-            Panel fld = Panel.Column();
-            fld.AddClass("db-insp-field");
-
-            Flex topRow = Flex.Row().Between().AlignCenter();
-            Label kLbl = new Label(cn);
-            kLbl.AddClass("db-insp-key");
-            topRow.Add(kLbl);
-
-            Checkbox chkNull = new Checkbox("NULL");
-            chkNull.SetChecked(isN);
-            chkNull.Disabled.Set(!editable);
-            topRow.Add(chkNull);
-            fld.Add(topRow);
-
-            if (typeTag.Length > 0) {
-                Label tLbl = new Label(typeTag);
-                tLbl.AddClass("db-insp-type");
-                fld.Add(tLbl);
-            }
-
-            Input inp = new Input(isN ? "NULL" : "");
-            inp.SetText(rawVal);
-            inp.Disabled.Set(!editable || isN);
-            Input capInp = inp;
-            Checkbox capChk = chkNull;
-            chkNull.Change.Add(() => {
-                capInp.Disabled.Set(!editable || capChk.IsChecked());
-                this.app.RequestRedraw();
-            });
-            inp.Submit.Add(() => {
-                if (editable) { this.SaveInspectorRowChanges(); }
-            });
-            fld.Add(inp);
-
-            this.inspColNames.Add(cn);
-            this.inspColIsPk.Add(isPk);
-            this.inspInputs.Add(inp);
-            this.inspNullChecks.Add(chkNull);
-            this.inspScroll.Add(fld);
-        }
-        this.app.RequestRedraw();
-    }
-
-    void RebuildInspectorEmpty(string hint) {
-        if (this.inspScroll == null) { return; }
-        this.ClearHost(this.inspScroll);
-        this.inspColNames.Clear();
-        this.inspColIsPk.Clear();
-        this.inspInputs.Clear();
-        this.inspNullChecks.Clear();
-        this.inspTitleLabel.Text = "行详情检视";
-        DbSession sess = this.ActiveSession();
-        bool editable = sess != null && sess.IsConnected() && !sess.profile.readOnly
-            && !this.activeObjectIsView && !EngineKind.IsRedis(sess.profile.engine);
-        if (this.btnInspNew != null) { this.btnInspNew.SetShown(editable); }
-        if (this.btnInspClone != null) { this.btnInspClone.SetShown(false); }
-        if (this.btnInspCancel != null) { this.btnInspCancel.SetShown(false); }
-        if (this.btnInspSave != null) { this.btnInspSave.SetShown(false); }
-        Label l = new Label(hint);
-        l.AddClass("db-muted");
-        l.wrap = true;
-        this.inspScroll.Add(l);
-    }
-
-    void SaveInspectorRowChanges() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || this.inspColNames.Count == 0) {
-            return;
-        }
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
-
-        if (this.inspectorInsertMode) {
-            List<string> insCols = new List<string>();
-            List<string> insVals = new List<string>();
-            List<bool> insNulls = new List<bool>();
-            for (int i = 0; i < this.inspColNames.Count; i = i + 1) {
-                string txt = this.inspInputs[i].GetText();
-                bool isN = this.inspNullChecks[i].IsChecked();
-                if (this.inspColIsPk[i] && !isN && txt.Trim().Length == 0) {
-                    continue;
-                }
-                insCols.Add(this.inspColNames[i]);
-                insVals.Add(txt);
-                insNulls.Add(isN);
-            }
-            this.btnInspSave.Disabled.Set(true);
-            QueryOutcome insOut = null;
-            this.workQueue.Submit(this.app, () => {
-                insOut = CrudEngine.InsertRowSync(sess, meta, insCols, insVals, insNulls);
-            }, (Exception ex) => {
-                this.btnInspSave.Disabled.Set(false);
-                if (ex != null) {
-                    Toast.Show(this.app, "新增异常: " + ex.Message);
-                } else if (insOut != null && insOut.ok) {
-                    this.inspectorInsertMode = false;
-                    Toast.Show(this.app, "已新增 1 行记录");
-                    this.SetStatus("新增成功 · " + insOut.SummaryText());
-                    this.LoadActiveTableRows();
-                    this.RebuildObjectTree();
-                } else if (insOut != null) {
-                    Toast.Show(this.app, insOut.error);
-                    this.SetStatus(insOut.SummaryText());
-                }
-                this.app.RequestRedraw();
-            });
-            return;
-        }
-
-        int rowIdx = this.selectedBrowseRow;
-        if (this.lastBrowseResult == null || rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
-            return;
-        }
-        List<string> cols = new List<string>();
-        List<string> newVals = new List<string>();
-        List<bool> newNulls = new List<bool>();
-        List<string> origVals = new List<string>();
-        List<bool> origNulls = new List<bool>();
-
-        for (int c = 0; c < this.inspColNames.Count; c = c + 1) {
-            cols.Add(this.inspColNames[c]);
-            newVals.Add(this.inspInputs[c].GetText());
-            newNulls.Add(this.inspNullChecks[c].IsChecked());
-            bool oN = this.browseRowSource != null
-                ? this.browseRowSource.IsCellNull(rowIdx, c)
-                : this.lastBrowseResult.IsNull(rowIdx, c);
-            string oV = this.browseRowSource != null
-                ? this.browseRowSource.RawValue(rowIdx, c)
-                : (oN ? "" : this.lastBrowseResult.GetString(rowIdx, c));
-            origNulls.Add(oN);
-            origVals.Add(oV);
-        }
-
-        this.btnInspSave.Disabled.Set(true);
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.UpdateRowSync(sess, meta, cols, newVals, newNulls, origVals, origNulls);
-        }, (Exception ex) => {
-            this.btnInspSave.Disabled.Set(false);
-            if (ex != null) {
-                Toast.Show(this.app, "保存异常: " + ex.Message);
-                this.SetStatus("保存异常: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已保存记录修改");
-                this.SetStatus("已保存记录修改 · " + outcome.SummaryText());
-                this.LoadActiveTableRows();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    void CommitInlineCellEdit(int rowIdx, int colIdx, string nextVal, bool nextIsNull) {
-        DbSession sess = this.ActiveSession();
-        DbResult res = this.lastBrowseResult;
-        if (sess == null || !sess.IsConnected() || res == null
-            || rowIdx < 0 || rowIdx >= res.RowCount()
-            || colIdx < 0 || colIdx >= res.ColumnCount()) {
-            return;
-        }
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
-        int colCnt = res.ColumnCount();
-        List<string> colNames = new List<string>();
-        List<string> origVals = new List<string>();
-        List<bool> origNulls = new List<bool>();
-        for (int c = 0; c < colCnt; c = c + 1) {
-            colNames.Add(res.GetColumnName(c));
-            bool isN = (c == colIdx)
-                ? res.IsNull(rowIdx, c)
-                : (this.browseRowSource != null ? this.browseRowSource.IsCellNull(rowIdx, c) : res.IsNull(rowIdx, c));
-            string v = (c == colIdx)
-                ? (isN ? "" : res.GetString(rowIdx, c))
-                : (this.browseRowSource != null ? this.browseRowSource.RawValue(rowIdx, c) : (isN ? "" : res.GetString(rowIdx, c)));
-            origNulls.Add(isN);
-            origVals.Add(v);
-        }
-
-        string editedColName = colNames[colIdx];
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.UpdateSingleCellSync(sess, meta, colNames, origVals, origNulls, colIdx, nextVal, nextIsNull);
-        }, (Exception ex) => {
-            if (ex != null || outcome == null || !outcome.ok) {
-                if (this.browseRowSource != null) {
-                    this.browseRowSource.ClearOverride(rowIdx, colIdx);
-                }
-                string errMsg = ex != null ? ex.Message : (outcome != null ? outcome.error : "更新失败");
-                Toast.Show(this.app, "更新失败: " + errMsg);
-                this.SetStatus("单元格更新失败: " + errMsg);
-            } else {
-                this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), outcome.sql, outcome.elapsedMs, outcome.affectedRows, true);
-                Toast.Show(this.app, "已更新 " + editedColName);
-                this.SetStatus("已原地更新 " + this.activeTableName + "." + editedColName + " · " + outcome.SummaryText());
-                if (this.selectedBrowseRow == rowIdx && !this.inspectorInsertMode) {
-                    this.SelectBrowseRowForInspector(rowIdx);
-                }
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    Panel BuildStructurePane() {
-        Panel pane = Panel.Column();
-        pane.AddClass("db-pane");
-        pane.Grow();
-
-        Flex bar = Flex.Row().Between().AlignCenter();
-        bar.AddClass("db-bar");
-        this.structTitle = new Label("选择左侧表查看结构");
-        this.structTitle.AddClass("db-side-title");
-
-        Flex actions = Flex.Row().AlignCenter();
-        actions.AddClass("db-subbar");
-        Button btnAddCol = new Button("添加字段").Ghost().Small();
-        btnAddCol.Click.Add(() => { this.OpenAddColumnDialog(); });
-        Button btnAddIdx = new Button("新建索引").Ghost().Small();
-        btnAddIdx.Click.Add(() => { this.OpenCreateIndexDialog(); });
-        Button btnDropTbl = new Button("删除表").Ghost().Small();
-        btnDropTbl.Click.Add(() => { this.PromptDropActiveTable(); });
-        Button btnNewTbl = new Button("+ 新建表").Primary().Small();
-        btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
-        actions.Add(btnAddCol);
-        actions.Add(btnAddIdx);
-        actions.Add(btnDropTbl);
-        actions.Add(btnNewTbl);
-
-        bar.Add(this.structTitle);
-        bar.Add(actions);
-        pane.Add(bar);
-
-        this.structSubTabs = new Tabs(Tabs.Line());
-        this.structSubTabs.OptionsSource = "字段定义|索引列表|CREATE DDL";
-        this.structSubTabs.TabChanged.Add(() => { this.ShowStructSubTab(this.structSubTabs.Active()); });
-        pane.Add(this.structSubTabs);
-
-        this.structColsHost = Panel.Column();
-        this.structColsHost.AddClass("db-grid-host");
-        this.structColsHost.Grow();
-        pane.Add(this.structColsHost);
-
-        this.structIdxHost = Panel.Column();
-        this.structIdxHost.AddClass("db-grid-host");
-        this.structIdxHost.Grow();
-        pane.Add(this.structIdxHost);
-
-        this.structDdlPane = Panel.Column();
-        this.structDdlPane.Grow();
-        this.ddlViewer = new TextArea("DDL 将在此展示...");
-        this.ddlViewer.AddClass("db-ddl-box");
-        this.ddlViewer.Grow();
-        this.structDdlPane.Add(this.ddlViewer);
-        pane.Add(this.structDdlPane);
-
-        this.ShowStructSubTab(0);
-        return pane;
-    }
-
-    void ShowStructSubTab(int idx) {
-        if (this.structSubTabs == null) { return; }
-        this.structSubTabs.ActiveIndex.Set(idx);
-        this.structColsHost.SetShown(idx == 0);
-        this.structIdxHost.SetShown(idx == 1);
-        this.structDdlPane.SetShown(idx == 2);
-        this.app.RequestRedraw();
-    }
-
-    void OpenActiveTableInNewQuery() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0) {
-            this.SetStatus("请先在左侧选择一张表");
-            return;
-        }
-        string qTbl = Dialect.QuoteIdentifier(sess.ProviderId(), this.activeTableName);
-        string w = this.BuildEffectiveBrowseWhere(sess);
-        string sql = "SELECT *\nFROM " + qTbl
-            + (w.Length > 0 ? "\nWHERE " + w : "")
-            + "\nLIMIT 100;";
-        this.ShowWorkspaceTab(2);
-        this.AddNewQueryTab(sql);
-        this.ExecuteEditorQuery(false);
-    }
-
     // ---- 连接分组、展开态记忆与精准目标连接解析 ----
 
     static string NormalizeGroupName(string raw) {
@@ -968,7 +70,6 @@ public partial class MainWindow {
     }
 
     void OpenNewConnectionDialog() {
-        // 默认继承当前选中连接或分组的分组名，新建同组连接无需重复打字！
         string defaultGroup = "默认分组";
         if (this.objectTree != null) {
             int sel = this.objectTree.SelectedIndex();
@@ -1165,12 +266,9 @@ public partial class MainWindow {
             ConnectionProfile p = this.profiles[i];
             if (MainWindow.NormalizeGroupName(p.groupName) == groupName && this.sessionMgr.IsConnected(p.id)) {
                 this.sessionMgr.CloseSession(p.id);
+                this.CloseBrowseTabsForConnection(p.id);
                 closed = closed + 1;
             }
-        }
-        if (this.ActiveSession() == null) {
-            this.activeTableName = "";
-            this.SyncBrowseEmptyState();
         }
         this.SyncActiveSessionHeader();
         this.RebuildObjectTree();
@@ -1227,6 +325,7 @@ public partial class MainWindow {
 
     void DeleteProfileById(string id) {
         this.sessionMgr.CloseSession(id);
+        this.CloseBrowseTabsForConnection(id);
         for (int i = this.profiles.Count - 1; i >= 0; i = i - 1) {
             if (this.profiles[i].id == id) {
                 this.profiles.RemoveAt(i);
@@ -1237,7 +336,6 @@ public partial class MainWindow {
             DbSession act = this.ActiveSession();
             this.selectedProfileId = act != null ? act.profile.id : (this.profiles.Count > 0 ? this.profiles[0].id : "");
         }
-        this.activeTableName = "";
         this.SyncBrowseEmptyState();
         this.SyncActiveSessionHeader();
         this.RebuildObjectTree();
@@ -1343,8 +441,7 @@ public partial class MainWindow {
             if (ex != null || !ok) {
                 this.SetStatus("切换库失败: " + (ex != null ? ex.Message : sess.lastError));
             } else {
-                this.activeTableName = "";
-                this.SyncBrowseEmptyState();
+                this.CloseBrowseTabsForConnection(sess.profile.id);
                 this.SyncActiveSessionHeader();
                 this.SetStatus("已切换到库 " + targetDb + " · 对象 " + Convert.ToString(sess.catalog.tables.Count) + " 个");
                 this.RebuildObjectTree();
@@ -1360,10 +457,7 @@ public partial class MainWindow {
         string name = target.profile.name;
         this.sessionMgr.CloseSession(connId);
         this.treeExpandedState["conn:" + connId] = false;
-        if (this.ActiveSession() == null) {
-            this.activeTableName = "";
-            this.SyncBrowseEmptyState();
-        }
+        this.CloseBrowseTabsForConnection(connId);
         this.SyncActiveSessionHeader();
         this.SetStatus("已断开 " + name + " · 剩余活跃连接 " + Convert.ToString(this.sessionMgr.ConnectedCount()) + " 个");
         this.RebuildObjectTree();
@@ -1374,8 +468,6 @@ public partial class MainWindow {
     void ConnectProfile(ConnectionProfile profile) {
         if (profile == null) { return; }
         this.selectedProfileId = profile.id;
-        this.activeTableName = "";
-        this.SyncBrowseEmptyState();
         this.connBadge.Text = "连接中 · " + profile.name;
         this.SetStatus("正在连接 " + profile.name + " (" + profile.EndpointSummary() + ") ...");
         this.app.RequestRedraw();
@@ -1455,17 +547,12 @@ public partial class MainWindow {
         return defaultExpanded;
     }
 
-    // 按连接所属分组（groupName）构建扁平高效三级对象树：
-    // 第 0 层：分组文件夹（如 默认分组 (1)、生产环境 (2)，右键可在此组新建连接 / 整组连接或断开 / 重命名组）
-    // 第 1 层：数据库连接（带引擎短标与活跃状态）
-    // 第 2 层：直接列出数据表（带行数徽标 `orders (5)`）与视图（`eye` 图标），省去多余中间目录点击层级！
     void RebuildObjectTree() {
         this.RecordTreeExpandState();
         this.treeNodes.Clear();
         string q = this.treeSearch != null ? this.treeSearch.GetText().Trim().ToLower() : "";
         int restoreSelectedRow = -1;
 
-        // 按首次出现顺序收集所有分组名
         List<string> groups = new List<string>();
         for (int i = 0; i < this.profiles.Count; i = i + 1) {
             string g = MainWindow.NormalizeGroupName(this.profiles[i].groupName);
@@ -1575,7 +662,7 @@ public partial class MainWindow {
         this.app.RequestRedraw();
     }
 
-    // ---- 对象浏览器右键上下文菜单（覆盖分组、连接、表/视图、Redis Key 四级闭环） ----
+    // ---- 对象浏览器右键上下文菜单 ----
 
     void ShowObjectTreeContextMenu() {
         int row = this.objectTree.ContextRow();
@@ -1645,20 +732,17 @@ public partial class MainWindow {
             string connId = rest.Substring(0, bar);
             string tblName = rest.Substring(bar + 1, rest.Length - bar - 1);
 
-            cm.AddItem("浏览数据", () => {
-                this.ActivateConnectionSilent(connId);
-                this.SelectTableObject(tblName, isView);
+            cm.AddItem("在标签页中打开数据表", () => {
+                this.OpenOrActivateTableTab(connId, tblName, isView, 0);
             });
             if (!isView) {
                 cm.AddItem("快速新增一行...", () => {
-                    this.ActivateConnectionSilent(connId);
-                    this.SelectTableObject(tblName, false);
+                    this.OpenOrActivateTableTab(connId, tblName, false, 0);
                     this.OpenAddRowDialog();
                 });
             }
             cm.AddItem("查看结构与 DDL", () => {
-                this.ActivateConnectionSilent(connId);
-                this.SelectTableObjectAndTab(tblName, isView, 1);
+                this.OpenOrActivateTableTab(connId, tblName, isView, 1);
             });
             cm.AddItem("插入表名到当前 SQL", () => {
                 this.InsertIdentifierIntoSqlEditor(connId, tblName);
@@ -1745,6 +829,7 @@ public partial class MainWindow {
         int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
         string qTbl = Dialect.QuoteIdentifier(prov, tblName);
         this.ShowWorkspaceTab(2);
+        this.HideCompletionPopup();
         this.sqlEditor.ClampCursor();
         string cur = this.sqlEditor.GetText();
         int pos = this.sqlEditor.cursorPos;
@@ -1754,12 +839,14 @@ public partial class MainWindow {
         string right = pos < cur.Length ? cur.Substring(pos, cur.Length - pos) : "";
         string padL = (left.Length > 0 && (left[left.Length - 1] & 255) > 32) ? " " : "";
         string next = left + padL + qTbl + " " + right;
+        this.suppressEditorChangeCompletion = true;
         this.sqlEditor.SetText(next);
         this.sqlEditor.cursorPos = left.Length + padL.Length + qTbl.Length + 1;
         this.sqlEditor.ClampCursor();
+        this.suppressEditorChangeCompletion = false;
         this.SaveCurrentQueryTabState();
         this.sqlEditor.Focus();
-        this.RefreshCompletions();
+        this.app.RequestRedraw();
     }
 
     void ExportWholeTableToCsv(string connId, string tblName) {
@@ -1833,14 +920,13 @@ public partial class MainWindow {
                     this.RefreshCompletions();
                 }
                 this.SyncActiveSessionHeader();
-                // 注意：此处不强行重建整棵树覆盖 TreeView 自身的点击展开/折叠手势，避免点连接时抽搐
                 this.SetStatus("当前活动连接：" + this.ActiveSession().profile.name);
                 this.app.RequestRedraw();
             } else {
                 this.SyncActiveSessionHeader();
                 ConnectionProfile p = this.FindProfileById(cid);
                 if (p != null) {
-                    this.SetStatus("已选中「" + p.name + "」（未连接 · 双击节点或点左上“立即连接”打开，点“连接属性”编辑）");
+                    this.SetStatus("已选中「" + p.name + "」（未连接 · 双击节点或点左上“连接”打开，点“连接配置”编辑）");
                 }
                 this.app.RequestRedraw();
             }
@@ -1855,8 +941,7 @@ public partial class MainWindow {
             if (bar > 0) {
                 string connId = rest.Substring(0, bar);
                 string tblName = rest.Substring(bar + 1, rest.Length - bar - 1);
-                this.ActivateConnectionSilent(connId);
-                this.SelectTableObject(tblName, isView);
+                this.OpenOrActivateTableTab(connId, tblName, isView, 0);
             }
             return;
         }
@@ -1882,34 +967,43 @@ public partial class MainWindow {
         }
     }
 
-    void SelectTableObject(string tableName, bool isView) {
-        this.SelectTableObjectAndTab(tableName, isView, 0);
-    }
+    // 在多数据表标签栏中打开或激活指定 (连接, 表/视图) 标签页（已打开则无损切换，未打开则新增页签！）
+    void OpenOrActivateTableTab(string connId, string tableName, bool isView, int targetWorkspaceTab) {
+        this.SaveCurrentBrowseTabUiState();
+        this.ActivateConnectionSilent(connId);
 
-    void SelectTableObjectAndTab(string tableName, bool isView, int targetTab) {
-        this.activeTableName = tableName;
-        this.activeObjectIsView = isView;
-        this.inspectorInsertMode = false;
-        this.browsePage = 0;
-        this.selectedBrowseRow = -1;
-        this.dataTableTitle.Text = (isView ? "VIEW · " : "") + tableName;
-        this.structTitle.Text = (isView ? "视图 · " : "数据表 · ") + tableName;
-        this.SyncBrowseEmptyState();
+        ConnectionProfile prof = this.FindProfileById(connId);
+        string connName = prof != null ? prof.name : "";
+        string wantKey = connId + "|" + (isView ? "V:" : "T:") + tableName;
 
-        this.suppressFilterUi = true;
-        this.whereInput.SetText("");
-        this.whereInput.Disabled.Set(false);
-        this.filterColSelect.SetIndex(0);
-        this.filterOpSelect.SetShown(false);
-        this.suppressFilterUi = false;
+        int existingIdx = -1;
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            if (this.browseTabs[i].TabKey() == wantKey) {
+                existingIdx = i;
+                break;
+            }
+        }
 
-        this.ShowWorkspaceTab(targetTab);
-        this.LoadSelectedTableBundle(true);
+        if (existingIdx >= 0) {
+            this.activeBrowseTabIdx = existingIdx;
+            this.RebuildBrowseTabStrip();
+            this.ShowWorkspaceTab(targetWorkspaceTab);
+            this.ApplyActiveBrowseTabToView(false);
+            return;
+        }
+
+        BrowseTabModel created = new BrowseTabModel(connId, connName, tableName, isView);
+        this.browseTabs.Add(created);
+        this.activeBrowseTabIdx = this.browseTabs.Count - 1;
+        this.RebuildBrowseTabStrip();
+        this.ShowWorkspaceTab(targetWorkspaceTab);
+        this.ApplyActiveBrowseTabToView(true);
     }
 
     void LoadSelectedTableBundle(bool refreshFilterCols) {
         DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0) {
+        BrowseTabModel targetTab = this.CurrentBrowseTab();
+        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0 || targetTab == null) {
             return;
         }
         string tbl = this.activeTableName;
@@ -1919,7 +1013,7 @@ public partial class MainWindow {
         int limit = this.browsePageSize;
         int offset = page * limit;
 
-        this.SetStatus("正在加载 " + tbl + " ...");
+        this.SetStatus("正在加载 " + targetTab.TabTitle() + " ...");
         QueryOutcome outcome = null;
         long total = 0L;
         this.workQueue.Submit(this.app, () => {
@@ -1939,26 +1033,38 @@ public partial class MainWindow {
                 return;
             }
             if (meta != null) {
-                this.MountStructureGridsFromMeta(meta);
-                if (refreshFilterCols) {
-                    this.PopulateFilterColumns(meta, outcome != null ? outcome.result : null);
-                }
+                targetTab.tableMeta = meta;
             }
             if (outcome != null && outcome.ok && outcome.result != null) {
-                this.lastBrowseResult = outcome.result;
-                this.browseTotalRows = total;
-                this.MountGrid(this.dataGridHost, outcome.result, true);
-                this.totalRowsLabel.Text = "共 " + Convert.ToString(total) + " 行";
-                this.SyncPagerTotals(total, page + 1);
-                this.SelectBrowseRowForInspector(0);
-                this.SetStatus(tbl + " · " + outcome.SummaryText()
-                    + (this.activeObjectIsView ? "（视图只读）" : "（双击改值 · Cmd/Ctrl+D 复制新增行 · 右键快捷菜单）"));
+                targetTab.lastResult = outcome.result;
+                targetTab.totalRows = total;
+                targetTab.page = page;
+                targetTab.gridState = null;
+                targetTab.rowSource = null;
+
+                if (this.CurrentBrowseTab() == targetTab) {
+                    if (meta != null) {
+                        this.MountStructureGridsFromMeta(meta);
+                        if (refreshFilterCols) {
+                            this.PopulateFilterColumns(meta, outcome.result);
+                        }
+                    }
+                    this.lastBrowseResult = outcome.result;
+                    this.browseTotalRows = total;
+                    this.MountGrid(this.dataGridHost, outcome.result, true);
+                    this.totalRowsLabel.Text = "共 " + Convert.ToString(total) + " 行";
+                    this.SyncPagerTotals(total, page + 1);
+                    this.SelectBrowseRowForInspector(0);
+                    this.UpdateBrowseSelectionActionLabels();
+                    this.SetStatus(targetTab.TabTitle() + " · " + outcome.SummaryText()
+                        + (this.activeObjectIsView ? "（视图只读）" : "（支持行复选框多选一键克隆 · 双击改值 · Cmd/Ctrl+I 开关检视器）"));
+                }
                 this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), outcome.sql, outcome.elapsedMs, outcome.result.RowCount(), true);
             } else if (outcome != null) {
                 this.SetStatus(outcome.SummaryText());
                 Toast.Show(this.app, outcome.error);
             }
-            this.RefreshCompletions();
+            this.RebuildObjectTree();
             this.app.RequestRedraw();
         });
     }
@@ -2011,352 +1117,4 @@ public partial class MainWindow {
         this.ddlViewer.SetText(ddl);
     }
 
-    // ---- 行级快速新增、克隆新增与一键直接克隆 ----
-
-    public void StartQuickAddRow() {
-        if (this.inspectorOpen) {
-            this.EnterInspectorInsertMode(-1);
-        } else {
-            this.OpenAddRowDialog();
-        }
-    }
-
-    public void DuplicateSelectedBrowseRow() {
-        int rowIdx = this.ResolveActiveGridRow();
-        if (rowIdx < 0) {
-            Toast.Show(this.app, "请先点击选中要复制的模板行");
-            return;
-        }
-        if (this.inspectorOpen) {
-            this.EnterInspectorInsertMode(rowIdx);
-            Toast.Show(this.app, "已在右侧预填副本（自增主键已置空），确认后点“确认插入”");
-        } else {
-            this.OpenDuplicateRowAt(rowIdx);
-        }
-    }
-
-    void OpenAddRowDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0) {
-            this.SetStatus("请先在左侧选择一张表");
-            return;
-        }
-        if (this.activeObjectIsView) {
-            Toast.Show(this.app, "视图不支持直接插入行");
-            return;
-        }
-        TableMeta meta = sess.catalog.FindObject(this.activeTableName);
-        if (meta == null || meta.columns.Count == 0) {
-            this.SetStatus("当前表结构尚未加载完成");
-            return;
-        }
-        RowEditorDialog dlg = new RowEditorDialog(this.app, this.workQueue, sess, meta, (QueryOutcome res) => {
-            Toast.Show(this.app, "已新增 1 行记录");
-            this.SetStatus("新增成功 · " + res.SummaryText());
-            this.LoadActiveTableRows();
-            this.RebuildObjectTree();
-        });
-        dlg.OpenInsert();
-    }
-
-    void OpenDuplicateRowAt(int rowIdx) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0 || this.lastBrowseResult == null) {
-            return;
-        }
-        if (this.activeObjectIsView || sess.profile.readOnly) {
-            Toast.Show(this.app, this.activeObjectIsView ? "视图不支持插入行" : "只读连接已拦截新增行");
-            return;
-        }
-        if (rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) { return; }
-        TableMeta meta = sess.catalog.FindObject(this.activeTableName);
-        RowEditorDialog dlg = new RowEditorDialog(this.app, this.workQueue, sess, meta, (QueryOutcome res) => {
-            Toast.Show(this.app, "已复制并新增 1 行");
-            this.SetStatus("克隆新增成功 · " + res.SummaryText());
-            this.LoadActiveTableRows();
-            this.RebuildObjectTree();
-        });
-        dlg.OpenDuplicate(this.lastBrowseResult, rowIdx, this.browseRowSource);
-    }
-
-    void DirectCloneRowAt(int rowIdx) {
-        DbSession sess = this.ActiveSession();
-        DbResult res = this.lastBrowseResult;
-        if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0 || res == null) {
-            return;
-        }
-        if (this.activeObjectIsView || sess.profile.readOnly) {
-            Toast.Show(this.app, this.activeObjectIsView ? "视图不支持克隆插入" : "只读连接已拦截写入");
-            return;
-        }
-        if (rowIdx < 0 || rowIdx >= res.RowCount()) { return; }
-
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
-        List<string> cols = new List<string>();
-        List<string> vals = new List<string>();
-        List<bool> nulls = new List<bool>();
-
-        int colCnt = res.ColumnCount();
-        for (int c = 0; c < colCnt; c = c + 1) {
-            string cn = res.GetColumnName(c);
-            ColumnMeta cm = null;
-            if (meta != null) {
-                for (int m = 0; m < meta.columns.Count; m = m + 1) {
-                    if (meta.columns[m].name.ToLower() == cn.ToLower()) { cm = meta.columns[m]; break; }
-                }
-            }
-            if (RowEditorDialog.LooksAutoIncrementPk(cm)) {
-                continue;
-            }
-            bool isN = this.browseRowSource != null ? this.browseRowSource.IsCellNull(rowIdx, c) : res.IsNull(rowIdx, c);
-            string raw = this.browseRowSource != null ? this.browseRowSource.RawValue(rowIdx, c) : (isN ? "" : res.GetString(rowIdx, c));
-            cols.Add(cn);
-            vals.Add(raw);
-            nulls.Add(isN);
-        }
-
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.InsertRowSync(sess, meta, cols, vals, nulls);
-        }, (Exception ex) => {
-            if (ex == null && outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已直接克隆新增 1 行");
-                this.SetStatus("一键克隆成功 · " + outcome.SummaryText());
-                this.LoadActiveTableRows();
-                this.RebuildObjectTree();
-            } else {
-                Toast.Show(this.app, "表含唯一键约束，请微调重复字段后确认插入");
-                this.OpenDuplicateRowAt(rowIdx);
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    int ResolveActiveGridRow() {
-        int hit = this.dataGridState != null ? this.dataGridState.HitRow() : -1;
-        if (hit >= 0 && this.lastBrowseResult != null && hit < this.lastBrowseResult.RowCount()) {
-            return hit;
-        }
-        if (this.selectedBrowseRow >= 0 && this.lastBrowseResult != null && this.selectedBrowseRow < this.lastBrowseResult.RowCount()) {
-            return this.selectedBrowseRow;
-        }
-        return -1;
-    }
-
-    void OpenEditSelectedRowDialog() {
-        int rowIdx = this.ResolveActiveGridRow();
-        if (rowIdx < 0) {
-            this.SetStatus("请先在表格中点击选中要编辑的行");
-            return;
-        }
-        this.OpenEditRowAt(rowIdx);
-    }
-
-    void OpenEditRowAt(int rowIdx) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0 || this.lastBrowseResult == null) { return; }
-        if (rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) { return; }
-        TableMeta meta = sess.catalog.FindObject(this.activeTableName);
-        RowEditorDialog dlg = new RowEditorDialog(this.app, this.workQueue, sess, meta, (QueryOutcome res) => {
-            Toast.Show(this.app, "记录已更新");
-            this.SetStatus("修改成功 · " + res.SummaryText());
-            this.LoadActiveTableRows();
-        });
-        dlg.OpenEdit(this.lastBrowseResult, rowIdx);
-    }
-
-    void PromptDeleteSelectedRow() {
-        int rowIdx = this.ResolveActiveGridRow();
-        if (rowIdx < 0) {
-            this.SetStatus("请先在表格中点击选中要删除的行");
-            return;
-        }
-        this.PromptDeleteRowAt(rowIdx);
-    }
-
-    void PromptDeleteRowAt(int rowIdx) {
-        if (this.lastBrowseResult == null || rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) { return; }
-        string preview = this.lastBrowseResult.ColumnCount() > 0
-            ? (this.lastBrowseResult.GetColumnName(0) + " = " + this.lastBrowseResult.GetString(rowIdx, 0))
-            : ("第 " + Convert.ToString(rowIdx + 1) + " 行");
-        this.ConfirmDanger(
-            "确认删除数据行",
-            "即将从表「" + this.activeTableName + "」永久删除记录（" + preview + "），此操作不可撤销。",
-            "确认删除",
-            () => { this.DeleteRowAt(rowIdx); }
-        );
-    }
-
-    void DeleteRowAt(int rowIdx) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.lastBrowseResult == null || rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
-            return;
-        }
-        TableMeta meta = sess.catalog.FindObject(this.activeTableName);
-        List<string> colNames = new List<string>();
-        int colCnt = this.lastBrowseResult.ColumnCount();
-        for (int ci = 0; ci < colCnt; ci = ci + 1) {
-            colNames.Add(this.lastBrowseResult.GetColumnName(ci));
-        }
-        List<string> origVals = new List<string>();
-        List<bool> origNulls = new List<bool>();
-        for (int c = 0; c < colNames.Count; c = c + 1) {
-            bool isN = this.browseRowSource != null
-                ? this.browseRowSource.IsCellNull(rowIdx, c)
-                : this.lastBrowseResult.IsNull(rowIdx, c);
-            string v = this.browseRowSource != null
-                ? this.browseRowSource.RawValue(rowIdx, c)
-                : (isN ? "" : this.lastBrowseResult.GetString(rowIdx, c));
-            origNulls.Add(isN);
-            origVals.Add(v);
-        }
-
-        this.SetStatus("正在删除选中行...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.DeleteRowSync(sess, meta, colNames, origVals, origNulls);
-        }, (Exception ex) => {
-            if (ex != null) {
-                this.SetStatus("删除异常: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已删除 1 行记录");
-                this.SetStatus("删除成功 · " + outcome.SummaryText());
-                this.LoadActiveTableRows();
-                this.RebuildObjectTree();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    // ---- 表结构 DDL 操作 ----
-
-    void OpenCreateTableDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
-            this.SetStatus("请先连接一个 SQL 数据库再新建表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            this.RefreshActiveSchema();
-        });
-        dlg.OpenCreateTable();
-    }
-
-    void OpenAddColumnDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择一张表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(this.activeTableName);
-            if (m != null) { m.detailLoaded = false; }
-            this.LoadSelectedTableBundle(true);
-        });
-        dlg.OpenAddColumn(this.activeTableName);
-    }
-
-    void OpenCreateIndexDialog() {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择一张表");
-            return;
-        }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
-            Toast.Show(this.app, okMsg);
-            this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(this.activeTableName);
-            if (m != null) { m.detailLoaded = false; }
-            this.LoadSelectedTableBundle(false);
-        });
-        dlg.OpenCreateIndex(this.activeTableName);
-    }
-
-    void PromptClearTableByName(string tbl) {
-        if (tbl == null || tbl.Length == 0) { return; }
-        this.ConfirmDanger(
-            "确认清空表数据",
-            "即将执行 DELETE 清空表「" + tbl + "」中的全部记录（保留表结构），此操作不可撤销。",
-            "确认清空",
-            () => { this.ClearTableByName(tbl); }
-        );
-    }
-
-    void ClearTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl.Length == 0) { return; }
-        this.SetStatus("正在清空表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.ClearTableSync(sess, tbl);
-        }, (Exception ex) => {
-            if (ex != null) {
-                this.SetStatus("清空失败: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已清空表 " + tbl);
-                this.SetStatus("已清空表 " + tbl + " · " + outcome.SummaryText());
-                if (this.activeTableName == tbl) {
-                    this.LoadActiveTableRows();
-                }
-                this.RefreshActiveSchema();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    void PromptDropActiveTable() {
-        if (this.activeTableName.Length == 0) {
-            this.SetStatus("请先选择要删除的表");
-            return;
-        }
-        this.PromptDropTableByName(this.activeTableName);
-    }
-
-    void PromptDropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl == null || tbl.Length == 0) { return; }
-        this.ConfirmDanger(
-            "确认删除数据表",
-            "即将执行 DROP TABLE 删除表「" + tbl + "」及其全部数据，此操作不可撤销。",
-            "确认删除表",
-            () => { this.DropTableByName(tbl); }
-        );
-    }
-
-    void DropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
-        if (sess == null || tbl.Length == 0) { return; }
-        string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), tbl);
-        this.SetStatus("正在删除表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = sess.RunCommandSync(ddl);
-        }, (Exception ex) => {
-            if (ex != null) {
-                this.SetStatus("删表失败: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                if (this.activeTableName == tbl) {
-                    this.activeTableName = "";
-                    this.SyncBrowseEmptyState();
-                }
-                Toast.Show(this.app, "已删除表 " + tbl);
-                this.SetStatus("已删除表 " + tbl);
-                this.RefreshActiveSchema();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
 }
