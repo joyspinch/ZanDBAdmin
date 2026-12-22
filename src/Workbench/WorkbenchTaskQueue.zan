@@ -20,7 +20,11 @@ public class WorkbenchTaskQueue {
                     failure = ex;
                 }
                 if (completed != null) {
-                    completed(failure);
+                    try {
+                        completed(failure);
+                    } catch (Exception uiEx) {
+                        Console.WriteLine("[WorkbenchTaskQueue] completed threw: " + uiEx.Message);
+                    }
                 }
             });
             if (posted) { return; }

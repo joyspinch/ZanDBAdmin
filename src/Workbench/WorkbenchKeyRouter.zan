@@ -4,14 +4,17 @@ using Zan.Gui.Core.Input;
 
 namespace ZanDBAdmin;
 
-// 商业级键盘快捷键路由器：在控件消费 KeyDown 之前拦截全局与编辑器高频快捷键。
+// 商业级键盘快捷键路由器：
 // - Cmd/Ctrl + Enter       运行光标所在 SQL 语句
 // - Cmd/Ctrl + Shift+Enter 运行编辑器全部 SQL
 // - Cmd/Ctrl + E           EXPLAIN 执行计划
 // - Cmd/Ctrl + Shift + F   格式化 SQL
 // - Cmd/Ctrl + T           新建独立查询 Tab
+// - Cmd/Ctrl + D           数据浏览页快速复制当前行新增
+// - Cmd/Ctrl + N           数据浏览页快速新建空白行
 // - Cmd/Ctrl + R           刷新当前表数据 / 元数据
 // - Tab（编辑器聚焦且有候选） 直接采纳首项确定性自动补全
+// - 方向键/Home/End（编辑器聚焦） 移动光标后实时刷新上下文补全候选
 [ThreadSafe]
 public class WorkbenchKeyRouter : IKeyRouter {
     MainWindow win;
@@ -22,28 +25,41 @@ public class WorkbenchKeyRouter : IKeyRouter {
 
     public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
         if (this.win == null) { return false; }
-        bool hasPrimary = ((mods & 1) != 0) || ((mods & 8) != 0); // Ctrl or macOS Cmd
+        bool hasPrimary = ((mods & 1) != 0) || ((mods & 8) != 0);
         bool hasShift = (mods & 2) != 0;
         bool hasAlt = (mods & 4) != 0;
 
-        // Tab 在 SQL 编辑器内直接采纳首项补全（不吞 Shift+Tab 反向焦点移动）
-        if (keyCode == 9 && !hasPrimary && !hasShift && !hasAlt) {
-            if (this.win.IsSqlEditorFocused(focused) && this.win.HasCompletions()) {
+        if (this.win.IsSqlEditorFocused(focused)) {
+            if (keyCode == 9 && !hasPrimary && !hasShift && !hasAlt && this.win.HasCompletions()) {
                 this.win.AcceptCompletion(0);
                 return true;
             }
-            return false;
+            // 光标在 SQL 编辑器中经方向键 / Home / End 移动后，下一拍自动按新光标刷新补全
+            if (keyCode >= 35 && keyCode <= 40) {
+                this.win.ScheduleCompletionRefresh();
+            }
         }
 
         if (!hasPrimary || hasAlt) { return false; }
 
-        // Cmd/Ctrl + Enter（或 Shift+Enter 运行全部）
         if (keyCode == 13 || keyCode == 10) {
             if (this.win.ActiveWorkspaceTabIndex() == 2) {
                 this.win.ExecuteEditorQuery(hasShift);
                 return true;
             }
             return false;
+        }
+
+        // Cmd/Ctrl + D：数据浏览页快速克隆选中行新增
+        if ((keyCode == 68 || keyCode == 100) && !hasShift && this.win.ActiveWorkspaceTabIndex() == 0) {
+            this.win.DuplicateSelectedBrowseRow();
+            return true;
+        }
+
+        // Cmd/Ctrl + N：数据浏览页快速新增行
+        if ((keyCode == 78 || keyCode == 110) && !hasShift && this.win.ActiveWorkspaceTabIndex() == 0) {
+            this.win.StartQuickAddRow();
+            return true;
         }
 
         // Cmd/Ctrl + T：新建查询 Tab

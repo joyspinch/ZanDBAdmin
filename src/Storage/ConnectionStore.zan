@@ -83,24 +83,50 @@ public class ConnectionStore {
         return list;
     }
 
-    public void AppendHistory(List<string> history, string sql) {
-        if (sql == null) { return; }
-        string trimmed = sql.Trim();
-        if (trimmed.Length == 0) { return; }
-        if (history.Count == 0 || history[0] != trimmed) {
-            history.Insert(0, trimmed);
+    static string NormalizeHistoryKey(string s) {
+        if (s == null) { return ""; }
+        string t = s.Trim();
+        while (t.Length > 0 && (t[t.Length - 1] & 255) == 59) {
+            t = t.Substring(0, t.Length - 1).Trim();
         }
+        return t;
+    }
+
+    public void AppendHistory(List<string> history, string sql) {
+        if (sql == null || history == null) { return; }
+        string trimmed = sql.Trim();
+        string norm = ConnectionStore.NormalizeHistoryKey(trimmed);
+        if (norm.Length == 0) { return; }
+        for (int i = history.Count - 1; i >= 0; i = i - 1) {
+            if (ConnectionStore.NormalizeHistoryKey(history[i]) == norm) {
+                history.RemoveAt(i);
+            }
+        }
+        history.Insert(0, trimmed);
         while (history.Count > 100) {
             history.RemoveAt(history.Count - 1);
         }
+        this.SaveHistory(history);
+    }
+
+    public void SaveHistory(List<string> history) {
         this.EnsureDir();
         JsonValue root = JsonValue.NewObject();
         JsonValue arr = JsonValue.NewArray();
-        for (int i = 0; i < history.Count; i = i + 1) {
-            arr.Append(JsonValue.NewStr(history[i]));
+        if (history != null) {
+            for (int i = 0; i < history.Count; i = i + 1) {
+                arr.Append(JsonValue.NewStr(history[i]));
+            }
         }
         root.Put("items", arr);
         File.WriteAllText(this.historyPath, root.ToJson());
+    }
+
+    public void ClearHistory(List<string> history) {
+        if (history != null) {
+            history.Clear();
+        }
+        this.SaveHistory(history);
     }
 
     static JsonValue ToJson(ConnectionProfile p) {

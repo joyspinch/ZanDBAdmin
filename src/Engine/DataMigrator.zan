@@ -7,9 +7,139 @@ using Zan.Data.Orm;
 namespace ZanDBAdmin;
 
 // 跨库数据迁移与整库 SQL Dump 引擎：
-// 支持任意两个 SQL 会话（SQLite / MySQL / PG / SQL Server / Firebird 等）之间的
-// 结构 DDL 自动翻译、分批事务写入、二级索引重建与迁移后行数一致性核验。
+// - 支持迁移前全表冲突预检（表存在性、目标已有数据量、列结构兼容性、破坏性覆盖提醒）；
+// - 支持三级主键/唯一约束冲突处理（中止回滚 / 跳过冲突行保留目标旧数据 / 覆盖更新冲突行 UPSERT）；
+// - 支持结构 DDL 自动跨方言翻译、分批事务写入、二级索引重建与迁移后行数一致性核验。
 public class DataMigrator {
+    // 迁移前预检：扫描源表与目标库，提前发现同名表已有数据、破坏性覆盖与字段缺失。
+    public static async MigrationPrecheckResult PrecheckConflictsAsync(
+            DbSession source, DbSession target, MigrationPlan plan) {
+        MigrationPrecheckResult res = new MigrationPrecheckResult();
+        if (source == null || !source.IsConnected() || target == null || !target.IsConnected()) {
+            res.ok = false;
+            res.summary = "源连接或目标连接尚未就绪";
+            return res;
+        }
+        if (EngineKind.IsRedis(source.profile.engine) || EngineKind.IsRedis(target.profile.engine)) {
+            res.ok = false;
+            res.summary = "表级跨库迁移仅支持 SQL 关系型数据库";
+            return res;
+        }
+        if (target.profile.readOnly) {
+            res.ok = false;
+            res.summary = "目标连接开启了只读保护，无法写入";
+            return res;
+        }
+        if (plan == null || plan.tableNames.Count == 0) {
+            res.ok = false;
+            res.summary = "未指定任何要迁移的数据表";
+            return res;
+        }
+
+        await SchemaIntrospector.RefreshCatalogAsync(target);
+
+        for (int i = 0; i < plan.tableNames.Count; i = i + 1) {
+            string tblName = plan.tableNames[i];
+            TableConflictInfo info = new TableConflictInfo();
+            info.tableName = tblName;
+            info.sourceRows = await CrudEngine.CountRowsAsync(source, tblName, "");
+
+            TableMeta srcMeta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
+            if (srcMeta == null) { srcMeta = new TableMeta(tblName, "TABLE"); }
+            if (!srcMeta.detailLoaded || srcMeta.columns.Count == 0) {
+                await SchemaIntrospector.LoadTableDetailAsync(source, srcMeta);
+            }
+
+            TableMeta dstMeta = target.catalog != null ? target.catalog.FindObject(tblName) : null;
+            if (dstMeta == null || dstMeta.kind == "VIEW") {
+                info.targetExists = false;
+                info.targetExistingRows = 0L;
+                if (plan.mode == MigrationPlan.ModeAppend || plan.mode == MigrationPlan.ModeTruncateAndCopy) {
+                    info.severity = 3;
+                    info.advice = "目标表不存在，当前策略无法直接写入，请改选“建表并迁移”";
+                    res.schemaBlockedCount = res.schemaBlockedCount + 1;
+                } else {
+                    info.severity = 0;
+                    info.advice = "目标库无同名表，将安全新建并写入 " + Convert.ToString(info.sourceRows) + " 行";
+                    res.newTableCount = res.newTableCount + 1;
+                }
+                res.items.Add(info);
+                continue;
+            }
+
+            info.targetExists = true;
+            info.targetExistingRows = await CrudEngine.CountRowsAsync(target, tblName, "");
+            res.totalTargetExistingRows = res.totalTargetExistingRows + info.targetExistingRows;
+
+            if (!dstMeta.detailLoaded || dstMeta.columns.Count == 0) {
+                await SchemaIntrospector.LoadTableDetailAsync(target, dstMeta);
+            }
+
+            // 非删表重建模式下校验目标表是否缺失源表列
+            if (plan.mode != MigrationPlan.ModeDropRecreate && dstMeta.columns.Count > 0) {
+                StringBuilder miss = new StringBuilder();
+                int missCnt = 0;
+                for (int sc = 0; sc < srcMeta.columns.Count; sc = sc + 1) {
+                    string scn = srcMeta.columns[sc].name.ToLower();
+                    bool found = false;
+                    for (int dc = 0; dc < dstMeta.columns.Count; dc = dc + 1) {
+                        if (dstMeta.columns[dc].name.ToLower() == scn) { found = true; break; }
+                    }
+                    if (!found) {
+                        if (missCnt > 0) { miss.Append(", "); }
+                        miss.Append(srcMeta.columns[sc].name);
+                        missCnt = missCnt + 1;
+                    }
+                }
+                if (missCnt > 0) {
+                    info.missingTargetCols = miss.ToString();
+                    info.severity = 3;
+                    info.advice = "目标同名表缺失列 [" + info.missingTargetCols + "]，请切换为“删表重建并迁移”";
+                    res.schemaBlockedCount = res.schemaBlockedCount + 1;
+                    res.items.Add(info);
+                    continue;
+                }
+            }
+
+            if (plan.mode == MigrationPlan.ModeDropRecreate || plan.mode == MigrationPlan.ModeTruncateAndCopy) {
+                if (info.targetExistingRows > 0L) {
+                    info.severity = 2;
+                    string opName = plan.mode == MigrationPlan.ModeDropRecreate ? "DROP 重建" : "DELETE 清空";
+                    info.advice = "目标表已有 " + Convert.ToString(info.targetExistingRows) + " 行，执行 " + opName + " 将永久清除旧数据";
+                    res.destructiveTableCount = res.destructiveTableCount + 1;
+                } else {
+                    info.severity = 0;
+                    info.advice = "目标表已存在但为空（0 行），可安全重建/重写";
+                    res.newTableCount = res.newTableCount + 1;
+                }
+            } else {
+                // ModeCreateAndCopy 或 ModeAppend
+                if (info.targetExistingRows > 0L) {
+                    info.severity = 1;
+                    info.advice = "目标表已有 " + Convert.ToString(info.targetExistingRows)
+                        + " 行，若主键冲突将按「" + plan.ConflictPolicyLabel() + "」处理";
+                    res.conflictTableCount = res.conflictTableCount + 1;
+                } else {
+                    info.severity = 0;
+                    info.advice = "目标表已存在但为空（0 行），可直接写入 " + Convert.ToString(info.sourceRows) + " 行";
+                    res.newTableCount = res.newTableCount + 1;
+                }
+            }
+            res.items.Add(info);
+        }
+
+        res.summary = "预检完成：安全表 " + Convert.ToString(res.newTableCount)
+            + " 张 · 数据冲突提醒 " + Convert.ToString(res.conflictTableCount)
+            + " 张 · 覆盖清空提醒 " + Convert.ToString(res.destructiveTableCount)
+            + " 张 · 结构阻断 " + Convert.ToString(res.schemaBlockedCount) + " 张";
+        return res;
+    }
+
+    public static MigrationPrecheckResult PrecheckConflictsSync(
+            DbSession source, DbSession target, MigrationPlan plan) {
+        return await DataMigrator.PrecheckConflictsAsync(source, target, plan);
+    }
+
     public static async MigrationReport MigrateAsync(
             DbSession source, DbSession target, MigrationPlan plan,
             Action<string> onProgress) {
@@ -82,21 +212,18 @@ public class DataMigrator {
                     await target.sqlConn.ExecuteAsync("DELETE FROM " + qDst);
                 }
 
-                // 2) 分批读取源表并按事务写入目标表
+                // 2) 构建跨方言冲突策略写入 SQL
                 stat.sourceRows = await CrudEngine.CountRowsAsync(source, tblName, "");
 
-                StringBuilder colList = new StringBuilder();
-                StringBuilder qmList = new StringBuilder();
+                List<int> pkColIndices = new List<int>();
                 for (int c = 0; c < meta.columns.Count; c = c + 1) {
-                    if (c > 0) {
-                        colList.Append(", ");
-                        qmList.Append(", ");
-                    }
-                    colList.Append(Dialect.QuoteIdentifier(dstProv, meta.columns[c].name));
-                    qmList.Append("?");
+                    if (meta.columns[c].primaryKey) { pkColIndices.Add(c); }
                 }
-                string insertSql = "INSERT INTO " + Dialect.QuoteIdentifier(dstProv, tblName)
-                    + " (" + colList.ToString() + ") VALUES (" + qmList.ToString() + ")";
+
+                bool nativeConflictSql = false;
+                string writeSql = DataMigrator.BuildRowWriteSql(
+                    dstProv, tblName, meta.columns, pkColIndices, plan.conflictPolicy, out nativeConflictSql);
+                string fallbackPkDeleteSql = DataMigrator.BuildPkDeleteSql(dstProv, tblName, meta.columns, pkColIndices);
 
                 StringBuilder selectCols = new StringBuilder();
                 for (int c = 0; c < meta.columns.Count; c = c + 1) {
@@ -113,10 +240,15 @@ public class DataMigrator {
                     DbResult chunk = await source.sqlConn.QueryAsync(fetchSql);
                     if (chunk == null || chunk.RowCount() == 0) { break; }
 
-                    await target.sqlConn.BeginTransactionAsync();
+                    int rows = chunk.RowCount();
+                    int cols = meta.columns.Count;
+
+                    // 若需要通用逐行异常降级（非原生 IGNORE/UPSERT 方言），不用单大事务包裹以免单行冲突导致整批事务失效
+                    bool useBatchTx = nativeConflictSql || plan.conflictPolicy == MigrationPlan.ConflictAbort;
+                    if (useBatchTx) {
+                        await target.sqlConn.BeginTransactionAsync();
+                    }
                     try {
-                        int rows = chunk.RowCount();
-                        int cols = meta.columns.Count;
                         for (int r = 0; r < rows; r = r + 1) {
                             DbParams prms = new DbParams();
                             for (int c = 0; c < cols; c = c + 1) {
@@ -126,12 +258,43 @@ public class DataMigrator {
                                     prms.Add(chunk.GetString(r, c));
                                 }
                             }
-                            await target.sqlConn.ExecuteAsync(insertSql, prms);
-                            stat.transferredRows = stat.transferredRows + 1L;
+
+                            if (nativeConflictSql || plan.conflictPolicy == MigrationPlan.ConflictAbort) {
+                                int affected = await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                if (plan.conflictPolicy == MigrationPlan.ConflictSkip && affected == 0) {
+                                    stat.skippedConflictRows = stat.skippedConflictRows + 1L;
+                                } else {
+                                    stat.transferredRows = stat.transferredRows + 1L;
+                                }
+                            } else if (plan.conflictPolicy == MigrationPlan.ConflictSkip) {
+                                try {
+                                    await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                    stat.transferredRows = stat.transferredRows + 1L;
+                                } catch (Exception dupEx) {
+                                    stat.skippedConflictRows = stat.skippedConflictRows + 1L;
+                                }
+                            } else {
+                                // 通用覆盖模式：若有主键先按主键删除旧行再插入新行
+                                if (fallbackPkDeleteSql.Length > 0 && pkColIndices.Count > 0) {
+                                    DbParams delPrms = new DbParams();
+                                    for (int pk = 0; pk < pkColIndices.Count; pk = pk + 1) {
+                                        int ci = pkColIndices[pk];
+                                        if (chunk.IsNull(r, ci)) { delPrms.AddNull(); }
+                                        else { delPrms.Add(chunk.GetString(r, ci)); }
+                                    }
+                                    try { await target.sqlConn.ExecuteAsync(fallbackPkDeleteSql, delPrms); } catch (Exception dEx) { }
+                                }
+                                await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                stat.transferredRows = stat.transferredRows + 1L;
+                            }
                         }
-                        await target.sqlConn.CommitAsync();
+                        if (useBatchTx) {
+                            await target.sqlConn.CommitAsync();
+                        }
                     } catch (Exception batchEx) {
-                        try { await target.sqlConn.RollbackAsync(); } catch (Exception rbEx) { }
+                        if (useBatchTx) {
+                            try { await target.sqlConn.RollbackAsync(); } catch (Exception rbEx) { }
+                        }
                         throw batchEx;
                     }
 
@@ -159,7 +322,15 @@ public class DataMigrator {
                 }
 
                 stat.ok = true;
+                if (stat.skippedConflictRows > 0L) {
+                    stat.note = "跳过冲突 " + Convert.ToString(stat.skippedConflictRows) + " 行";
+                } else if (plan.conflictPolicy == MigrationPlan.ConflictOverwrite) {
+                    stat.note = "冲突覆盖模式";
+                } else {
+                    stat.note = "完成";
+                }
                 report.totalRowsTransferred = report.totalRowsTransferred + stat.transferredRows;
+                report.totalRowsSkipped = report.totalRowsSkipped + stat.skippedConflictRows;
             } catch (Exception ex) {
                 stat.ok = false;
                 stat.error = ex.Message;
@@ -171,11 +342,97 @@ public class DataMigrator {
         }
 
         report.totalElapsedMs = DateTime.GetCurrentUnixMilliseconds() - tAll;
-        report.summary = (report.ok ? "迁移完成" : "迁移部分失败")
+        string skipSuffix = report.totalRowsSkipped > 0L
+            ? (" · 跳过冲突 " + Convert.ToString(report.totalRowsSkipped) + " 行")
+            : "";
+        report.summary = (report.ok ? "迁移完成" : "迁移存在错误")
             + " · 表 " + Convert.ToString(report.tables.Count)
-            + " 张 · 共写入 " + Convert.ToString(report.totalRowsTransferred)
-            + " 行 · 耗时 " + Convert.ToString(report.totalElapsedMs) + " ms";
+            + " 张 · 写入/更新 " + Convert.ToString(report.totalRowsTransferred)
+            + " 行" + skipSuffix
+            + " · 耗时 " + Convert.ToString(report.totalElapsedMs) + " ms";
         return report;
+    }
+
+    static string BuildRowWriteSql(
+            int dstProv, string tblName, List<ColumnMeta> cols, List<int> pkIndices,
+            int conflictPolicy, out bool nativeHandled) {
+        nativeHandled = false;
+        StringBuilder colList = new StringBuilder();
+        StringBuilder qmList = new StringBuilder();
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            if (c > 0) {
+                colList.Append(", ");
+                qmList.Append(", ");
+            }
+            colList.Append(Dialect.QuoteIdentifier(dstProv, cols[c].name));
+            qmList.Append("?");
+        }
+        string qTbl = Dialect.QuoteIdentifier(dstProv, tblName);
+        string baseBody = qTbl + " (" + colList.ToString() + ") VALUES (" + qmList.ToString() + ")";
+
+        if (conflictPolicy == MigrationPlan.ConflictSkip) {
+            if (dstProv == DbProvider.SQLite) {
+                nativeHandled = true;
+                return "INSERT OR IGNORE INTO " + baseBody;
+            }
+            if (dstProv == DbProvider.MySQL) {
+                nativeHandled = true;
+                return "INSERT IGNORE INTO " + baseBody;
+            }
+            if (dstProv == DbProvider.PostgreSQL) {
+                nativeHandled = true;
+                return "INSERT INTO " + baseBody + " ON CONFLICT DO NOTHING";
+            }
+        } else if (conflictPolicy == MigrationPlan.ConflictOverwrite) {
+            if (dstProv == DbProvider.SQLite) {
+                nativeHandled = true;
+                return "INSERT OR REPLACE INTO " + baseBody;
+            }
+            if (dstProv == DbProvider.MySQL) {
+                nativeHandled = true;
+                return "REPLACE INTO " + baseBody;
+            }
+            if (dstProv == DbProvider.PostgreSQL && pkIndices.Count > 0) {
+                StringBuilder pkCols = new StringBuilder();
+                for (int p = 0; p < pkIndices.Count; p = p + 1) {
+                    if (p > 0) { pkCols.Append(", "); }
+                    pkCols.Append(Dialect.QuoteIdentifier(dstProv, cols[pkIndices[p]].name));
+                }
+                StringBuilder updSet = new StringBuilder();
+                int setCnt = 0;
+                for (int c = 0; c < cols.Count; c = c + 1) {
+                    bool isPk = false;
+                    for (int p = 0; p < pkIndices.Count; p = p + 1) {
+                        if (pkIndices[p] == c) { isPk = true; break; }
+                    }
+                    if (isPk) { continue; }
+                    if (setCnt > 0) { updSet.Append(", "); }
+                    string qc = Dialect.QuoteIdentifier(dstProv, cols[c].name);
+                    updSet.Append(qc + " = EXCLUDED." + qc);
+                    setCnt = setCnt + 1;
+                }
+                nativeHandled = true;
+                if (setCnt == 0) {
+                    return "INSERT INTO " + baseBody + " ON CONFLICT (" + pkCols.ToString() + ") DO NOTHING";
+                }
+                return "INSERT INTO " + baseBody + " ON CONFLICT (" + pkCols.ToString() + ") DO UPDATE SET " + updSet.ToString();
+            }
+        }
+        return "INSERT INTO " + baseBody;
+    }
+
+    static string BuildPkDeleteSql(int dstProv, string tblName, List<ColumnMeta> cols, List<int> pkIndices) {
+        if (pkIndices == null || pkIndices.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("DELETE FROM ");
+        sb.Append(Dialect.QuoteIdentifier(dstProv, tblName));
+        sb.Append(" WHERE ");
+        for (int i = 0; i < pkIndices.Count; i = i + 1) {
+            if (i > 0) { sb.Append(" AND "); }
+            sb.Append(Dialect.QuoteIdentifier(dstProv, cols[pkIndices[i]].name));
+            sb.Append(" = ?");
+        }
+        return sb.ToString();
     }
 
     public static MigrationReport MigrateSync(

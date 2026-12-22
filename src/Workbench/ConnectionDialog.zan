@@ -52,10 +52,14 @@ public class ConnectionDialog {
     }
 
     public void OpenNew() {
+        this.OpenNewInGroup("默认分组");
+    }
+
+    public void OpenNewInGroup(string groupName) {
         ConnectionProfile p = new ConnectionProfile();
         p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         p.name = "新建连接";
-        p.groupName = "默认分组";
+        p.groupName = (groupName != null && groupName.Trim().Length > 0) ? groupName.Trim() : "默认分组";
         p.engine = EngineKind.MySQL;
         p.host = "127.0.0.1";
         p.port = EngineKind.DefaultPort(p.engine);
@@ -63,9 +67,24 @@ public class ConnectionDialog {
         this.OpenEdit(p);
     }
 
+    public void OpenClone(ConnectionProfile src) {
+        if (src == null) {
+            this.OpenNew();
+            return;
+        }
+        ConnectionProfile copy = src.Clone();
+        copy.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        copy.name = src.name + " (副本)";
+        this.OpenEdit(copy);
+    }
+
     public void OpenEdit(ConnectionProfile profile) {
         this.editing = profile != null ? profile.Clone() : new ConnectionProfile();
-        this.modal = new Modal("连接配置");
+        string titleSuffix = (this.editing.name != null && this.editing.name.Length > 0)
+            ? (" · " + this.editing.name)
+            : "";
+        this.modal = new Modal("连接配置" + titleSuffix);
+        this.modal.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");

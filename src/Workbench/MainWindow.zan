@@ -7,14 +7,13 @@ using Zan.Gui;
 using Zan.Gui.DataTable;
 using Zan.Gui.Markup.Forms;
 using Zan.Gui.Platform.Common;
-using Zan.Gui.Tasks;
 using Zan.Gui.Testing;
 using Zan.Gui.Theme;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// ZanDBAdmin 主工作台窗口（商业级原生 ToolStrip + 皮肤偏好持久化 + Sequel Ace 筛选条 + 原地单元格直改 + 右侧行详情检视器 + 全表/树右键菜单）。
+// ZanDBAdmin 主工作台窗口（商业级原生 ToolStrip + 精准选中连接上下文 + 快速克隆/新增行 + 迁移冲突预检 + 零错乱补全 + 历史清理）。
 [ThreadSafe]
 public partial class MainWindow {
     Form form;
@@ -27,6 +26,8 @@ public partial class MainWindow {
 
     List<ConnectionProfile> profiles = new List<ConnectionProfile>();
     List<string> queryHistory = new List<string>();
+    Dictionary<string, bool> treeExpandedState = new Dictionary<string, bool>();
+    string selectedProfileId = "";
     string activeTableName = "";
     bool activeObjectIsView = false;
 
@@ -44,10 +45,13 @@ public partial class MainWindow {
     int tsSkin = -1;
     StatusBar statusBar;
 
-    // 左侧对象浏览器与活动连接状态卡
+    // 左侧对象浏览器与选中连接状态卡
     Label connBadge;
     Label roBadge;
     Label serverInfoLabel;
+    Button btnSideConnect;
+    Button btnSideEditConn;
+    Button btnSideDisconnect;
     SelectBox dbSelect;
     List<string> dbOptions = new List<string>();
     bool suppressDbSwitch = false;
@@ -92,17 +96,24 @@ public partial class MainWindow {
     int browsePageSize = 100;
     int selectedBrowseRow = -1;
 
-    // 右侧记录详情检视器（Record Detail Inspector）
+    // 右侧记录详情检视器（支持查看/修改现有行 + 内联新增/克隆行草稿模式）
     Panel inspectorPanel;
     Label inspTitleLabel;
+    Button btnInspNew;
+    Button btnInspClone;
+    Button btnInspCancel;
     Button btnInspSave;
+    bool inspectorInsertMode = false;
     ScrollColumn inspScroll;
     List<string> inspColNames = new List<string>();
+    List<bool> inspColIsPk = new List<bool>();
     List<Input> inspInputs = new List<Input>();
     List<Checkbox> inspNullChecks = new List<Checkbox>();
 
-    // 底部分页与 CRUD 操作条
+    // 底部分页与 CRUD / 克隆操作条
     Button btnAddRow;
+    Button btnCloneRow;
+    Button btnDirectCloneRow;
     Button btnEditRow;
     Button btnDeleteRow;
     Label totalRowsLabel;
@@ -123,6 +134,9 @@ public partial class MainWindow {
     int nextQueryTabSeq = 1;
     Tabs querySubTabs;
     bool suppressQueryTabSwitch = false;
+    SelectBox queryConnSelect;
+    List<string> queryConnIds = new List<string>();
+    bool suppressQueryConnSwitch = false;
     TextArea sqlEditor;
     Button btnRunQuery;
     Button btnRunAllQuery;
@@ -141,8 +155,17 @@ public partial class MainWindow {
     int acReplaceEnd = 0;
     bool autoRanInitialSample = false;
 
-    // 执行历史页
+    // 执行历史页（支持搜索、单条删除/复制与一键清空）
+    Input historySearchInput;
+    Label historyCountLabel;
+    Button btnClearHistory;
     ScrollColumn historyScroll;
+
+    // 统一弹窗持有字段（避免局部变量跨多个闭包捕获引发引用计数重入）
+    Modal activeModal = null;
+    Action pendingConfirmAction = null;
+    Input activeModalInput = null;
+    string pendingModalTarget = "";
 
     public MainWindow() { }
 
@@ -173,6 +196,7 @@ public partial class MainWindow {
             this.profiles.Add(SampleDatabase.CreateDefaultProfile(this.store.baseDir));
             this.store.SaveConnections(this.profiles);
         }
+        this.selectedProfileId = this.profiles[0].id;
 
         this.form = Form.Create("ZanDBAdmin", 1440, 880);
         this.app = this.form.GetApp();
@@ -188,7 +212,7 @@ public partial class MainWindow {
 
         shell.Add(this.BuildTopToolStrip());
 
-        SplitPanel split = new SplitPanel(0, 276);
+        SplitPanel split = new SplitPanel(0, 282);
         split.Grow();
         split.First().Add(this.BuildSidebar());
         split.Second().Add(this.BuildWorkspace());
@@ -196,7 +220,7 @@ public partial class MainWindow {
 
         this.statusBar = new StatusBar();
         this.statusBar.AddLeft("就绪");
-        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行 · Tab 补全 · 双击单元格直改 · 右键快捷菜单");
+        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行 · Tab 补全 · Cmd/Ctrl+D 复制新增行 · 双击单元格直改");
         this.statusBar.AddRight("活跃连接: 0");
         shell.Add(this.statusBar);
 
@@ -251,15 +275,11 @@ public partial class MainWindow {
             if (idx == this.tsNewConn) {
                 this.OpenNewConnectionDialog();
             } else if (idx == this.tsEditConn) {
-                this.OpenEditActiveConnectionDialog();
+                this.OpenEditTargetConnectionDialog();
             } else if (idx == this.tsRefresh) {
-                if (this.currentWorkspaceTab == 0 && this.activeTableName.Length > 0) {
-                    this.LoadActiveTableRows();
-                } else {
-                    this.RefreshActiveSchema();
-                }
+                this.RefreshOrConnectTarget();
             } else if (idx == this.tsDisconnect) {
-                this.DisconnectActive();
+                this.DisconnectTargetOrActive();
             } else if (idx == this.tsNewQuery) {
                 this.ShowWorkspaceTab(2);
                 this.AddNewQueryTab("");
@@ -283,7 +303,7 @@ public partial class MainWindow {
         side.AddClass("db-sidebar");
         side.Grow();
 
-        // 顶部当前连接与库切换器状态卡（紧凑内聚，不额外挤占工作区顶部高度）
+        // 顶部选中连接状态卡：始终精准镜像当前在左侧树中点选的连接（无论已连接还是未连接），杜绝按钮死绑第一个连接！
         Panel connCard = Panel.Column();
         connCard.AddClass("db-conn-card");
 
@@ -297,10 +317,29 @@ public partial class MainWindow {
         connTop.Add(this.roBadge);
         connCard.Add(connTop);
 
-        this.serverInfoLabel = new Label("点击下方连接或新建数据库连接");
+        this.serverInfoLabel = new Label("点击下方连接查看/切换，双击打开连接");
         this.serverInfoLabel.AddClass("db-subtle");
         this.serverInfoLabel.wrap = true;
         connCard.Add(this.serverInfoLabel);
+
+        Flex cardActs = Flex.Row().AlignCenter();
+        cardActs.AddClass("db-subbar");
+        this.btnSideConnect = new Button("立即连接").Primary().Small();
+        this.btnSideConnect.SetShown(false);
+        this.btnSideConnect.Click.Add(() => {
+            ConnectionProfile tp = this.ResolveTargetProfile();
+            if (tp != null) { this.ConnectProfile(tp); }
+        });
+        this.btnSideEditConn = new Button("编辑配置").Ghost().Small();
+        this.btnSideEditConn.Click.Add(() => { this.OpenEditTargetConnectionDialog(); });
+        this.btnSideDisconnect = new Button("断开").Ghost().Small();
+        this.btnSideDisconnect.SetShown(false);
+        this.btnSideDisconnect.Click.Add(() => { this.DisconnectTargetOrActive(); });
+
+        cardActs.Add(this.btnSideConnect);
+        cardActs.Add(this.btnSideEditConn);
+        cardActs.Add(this.btnSideDisconnect);
+        connCard.Add(cardActs);
 
         this.dbSelect = SelectBox.FromOptions(new List<string>(), "切换库 / Schema");
         this.dbSelect.SetShown(false);
@@ -319,7 +358,10 @@ public partial class MainWindow {
         this.objectTree.EmptyText("无匹配对象");
         this.objectTree.Grow();
         this.objectTree.OnSelect(() => { this.OnTreeSelected(); });
+        this.objectTree.OnActivate(() => { this.OnTreeActivated(); });
         this.objectTree.OnContext(() => { this.ShowObjectTreeContextMenu(); });
+        this.objectTree.OnExpand(() => { this.RecordTreeExpandState(); });
+        this.objectTree.OnCollapse(() => { this.RecordTreeExpandState(); });
         side.Add(this.objectTree);
 
         return side;
@@ -332,7 +374,11 @@ public partial class MainWindow {
 
         this.workspaceTabs = new Tabs(Tabs.Line());
         this.workspaceTabs.OptionsSource = "数据浏览|表结构|查询编辑器|性能监测|数据迁移|历史记录";
-        this.workspaceTabs.TabChanged.Add(() => { this.ShowWorkspaceTab(this.workspaceTabs.Active()); });
+        this.workspaceTabs.TabChanged.Add(() => {
+            if (!this.suppressWorkspaceTabEvent) {
+                this.ShowWorkspaceTab(this.workspaceTabs.Active());
+            }
+        });
         main.Add(this.workspaceTabs);
 
         this.paneData = this.BuildDataBrowserPane();
@@ -352,9 +398,15 @@ public partial class MainWindow {
         return main;
     }
 
+    bool suppressWorkspaceTabEvent = false;
+
     public void ShowWorkspaceTab(int idx) {
         this.currentWorkspaceTab = idx;
-        this.workspaceTabs.ActiveIndex.Set(idx);
+        if (this.workspaceTabs != null && this.workspaceTabs.Active() != idx) {
+            this.suppressWorkspaceTabEvent = true;
+            this.workspaceTabs.Select(idx);
+            this.suppressWorkspaceTabEvent = false;
+        }
         this.paneData.SetShown(idx == 0);
         this.paneStructure.SetShown(idx == 1);
         this.paneQuery.SetShown(idx == 2);
@@ -365,6 +417,8 @@ public partial class MainWindow {
             this.RefreshPerfMonitor();
         } else if (idx == 4) {
             this.RefreshMigrateSessionOptions();
+        } else if (idx == 5) {
+            this.RebuildHistoryView();
         }
         this.app.RequestRedraw();
     }
@@ -448,6 +502,14 @@ public partial class MainWindow {
         bool isNull = this.browseRowSource != null ? this.browseRowSource.IsCellNull(row, safeCol) : res.IsNull(row, safeCol);
         string cellVal = this.browseRowSource != null ? this.browseRowSource.RawValue(row, safeCol) : (isNull ? "" : res.GetString(row, safeCol));
 
+        if (allowInlineEdit) {
+            items.Add(TableContextMenuItem.Item("一键直接克隆此行", "copy", (s, ds, r, c) => {
+                this.DirectCloneRowAt(row);
+            }));
+            items.Add(TableContextMenuItem.Item("复制此行并编辑新增...", "plus", (s, ds, r, c) => {
+                this.OpenDuplicateRowAt(row);
+            }));
+        }
         items.Add(TableContextMenuItem.Item("按此格值筛选 (" + colName + ")", "filter", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NULL" : "=", cellVal);
         }));
@@ -553,8 +615,19 @@ public partial class MainWindow {
         return DataExporter.ToSqlInserts(one, tname, prov).Trim();
     }
 
+    void CloseActiveModal() {
+        if (this.activeModal != null) {
+            this.activeModal.Hide();
+            this.activeModal = null;
+        }
+    }
+
     void ConfirmDanger(string title, string message, string confirmLabel, Action onConfirm) {
+        this.pendingConfirmAction = onConfirm;
         Modal m = new Modal(title);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
         Panel body = Panel.Column();
         body.AddClass("db-confirm-body");
 
@@ -565,11 +638,16 @@ public partial class MainWindow {
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { m.Hide(); });
+        cancelBtn.Click.Add(() => {
+            this.pendingConfirmAction = null;
+            this.CloseActiveModal();
+        });
         Button okBtn = new Button(confirmLabel).Danger();
         okBtn.Click.Add(() => {
-            m.Hide();
-            if (onConfirm != null) { onConfirm(); }
+            Action act = this.pendingConfirmAction;
+            this.pendingConfirmAction = null;
+            this.CloseActiveModal();
+            if (act != null) { act(); }
         });
         footer.Add(cancelBtn);
         footer.Add(okBtn);

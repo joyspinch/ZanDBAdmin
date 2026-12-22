@@ -4,15 +4,13 @@ using System.Collections.Generic;
 namespace ZanDBAdmin;
 
 // 确定性上下文感知自动补全引擎（零 AI、零幻觉）：
-// 1. SQL 子句识别（FROM/JOIN/INTO/UPDATE 优先推表与视图；SELECT/WHERE/ON/ORDER BY 优先推相关列与函数）；
-// 2. 表别名解析（FROM orders o JOIN users u -> 输入 `o.` 精准补全 orders 列，`u.` 补全 users 列）；
-// 3. 限定符点号补全（`table.` -> 列，`db.` -> 表/视图）；
-// 4. Redis 命令与已扫描 Key 补全；
-// 5. 前缀/子序列确定性打分排序。
+// 1. SQL 完整子句与谓词状态机（句首 -> 表名 -> 表后子句 -> 列名 -> 比较运算符 -> 右值/关联列 -> 逻辑连接/排序 -> 排序方向）；
+// 2. 表别名解析（FROM orders o JOIN users u -> 输入 `o.` 精准补全 orders 列）；
+// 3. 严格限制整句模板片段仅在空编辑器或新语句句首出现，连续连点 1~10 次均保持语法合法不乱拼；
+// 4. Redis 命令与已扫描 Key 上下文补全。
 public class CompletionEngine {
     public static int MaxResults = 24;
 
-    // 计算当前光标处的候选补全列表，并输出被替换的前缀起止偏移（字节索引）。
     public static List<CompletionItem> Complete(
             string text, int cursorPos, int engine, SchemaCatalog catalog,
             out int replaceStart, out int replaceEnd) {
@@ -26,7 +24,6 @@ public class CompletionEngine {
         if (pos > len) { pos = len; }
         replaceEnd = pos;
 
-        // 回溯当前词元（字母/数字/下划线/冒号，Redis key 含冒号）
         bool isRedis = EngineKind.IsRedis(engine);
         int start = pos;
         while (start > 0 && CompletionEngine.IsWordChar(text[start - 1] & 255, isRedis)) {
@@ -40,7 +37,7 @@ public class CompletionEngine {
             return CompletionEngine.CompleteRedis(text, start, prefixLower, catalog);
         }
 
-        // 检查前缀紧邻左侧是否是 '.'（如 `o.`、`users.em`、`main.ord`）
+        // 检查前缀紧邻左侧是否是 '.'（如 `o.`、`users.em`）
         string qualifier = "";
         if (start > 0 && (text[start - 1] & 255) == 46) {
             int qEnd = start - 1;
@@ -53,7 +50,6 @@ public class CompletionEngine {
             }
         }
 
-        // 从整条 SQL 中提取表别名映射（aliasLower -> tableNameLower）与涉及的表集合
         Dictionary<string, string> aliasMap = new Dictionary<string, string>();
         List<string> referencedTables = new List<string>();
         CompletionEngine.ExtractTableAliases(text, catalog, aliasMap, referencedTables);
@@ -80,7 +76,6 @@ public class CompletionEngine {
                 }
                 return CompletionEngine.SortAndTrim(results);
             }
-            // 若限定符匹配数据库名，推荐该库下的所有表和视图
             for (int d = 0; d < catalog.databases.Count; d = d + 1) {
                 if (catalog.databases[d].ToLower() == qLower) {
                     List<TableMeta> objs = catalog.AllObjects();
@@ -97,29 +92,101 @@ public class CompletionEngine {
             }
         }
 
-        // 场景 B：依据光标前的 SQL 子句决定上下文权重
-        string before = text.Substring(0, start);
-        int ctx = CompletionEngine.DetectSqlContext(before);
-        // ctx: 1 = ExpectTable (FROM/JOIN/INTO/UPDATE/TABLE), 2 = ExpectColumn (SELECT/WHERE/ON/SET/GROUP/ORDER), 0 = General
+        // 场景 B：依据当前语句光标前词法状态推进补全
+        // ctx:
+        //   0 = StatementStart (空白/分号后句首)
+        //   1 = ExpectTable (FROM/JOIN/INTO/UPDATE 后)
+        //   2 = ExpectColumn (SELECT/WHERE/AND/OR/ON/SET/HAVING/BY 后)
+        //   3 = ExpectPostTableClause (FROM tbl 后 -> WHERE / ORDER BY / LIMIT / JOIN)
+        //   4 = ExpectOperator (WHERE col 后 -> = / != / > / IS NOT NULL / LIKE / IN)
+        //   5 = ExpectRhsValue (WHERE col = 后 -> 匹配类型的字面量或关联列)
+        //   6 = ExpectOrderDir (ORDER BY col 后 -> DESC / ASC / LIMIT)
+        //   7 = ExpectPostPredicate (WHERE col = 1 后 -> AND / OR / ORDER BY / GROUP BY / LIMIT)
+        //   8 = ExpectLimitNum (LIMIT / OFFSET 后 -> 50 / 100 / 500)
+        string before = start > 0 ? text.Substring(0, start) : "";
+        string after = pos < len ? text.Substring(pos, len - pos) : "";
+        string lhsIdent = "";
+        string activeClause = "";
+        int ctx = CompletionEngine.DetectSqlContextEx(before, out lhsIdent, out activeClause);
+        bool editorEmptyOrNewLineAfterSemi = CompletionEngine.CanOfferFullSnippets(before, after, prefixLower);
 
-        if (catalog != null) {
-            // 1) 表与视图（FROM/JOIN 子句最高权重；空光标通用位置也高于零散关键字）
-            int tableBase = ctx == 1 ? 1100 : (prefixLower.Length == 0 ? 860 : 680);
-            List<TableMeta> objs = catalog.AllObjects();
-            for (int i = 0; i < objs.Count; i = i + 1) {
-                TableMeta obj = objs[i];
-                int m = CompletionEngine.MatchScore(obj.name, prefixLower);
+        if (ctx == 3) {
+            List<string> clauses = SqlKeywords.PostTableClauses();
+            for (int i = 0; i < clauses.Count; i = i + 1) {
+                string cl = clauses[i];
+                int m = CompletionEngine.MatchScore(cl, prefixLower);
                 if (m < 0) { continue; }
-                int k = obj.kind == "VIEW" ? CompletionItem.KindView : CompletionItem.KindTable;
-                string rowHint = obj.rowCountEstimate >= 0L ? (" · " + Convert.ToString(obj.rowCountEstimate) + " 行") : "";
-                string detail = obj.kind + " (" + Convert.ToString(obj.columns.Count) + " 列" + rowHint + ")";
                 CompletionEngine.AddUnique(results, seen,
-                    new CompletionItem(obj.name, obj.name, k, detail, tableBase + m));
+                    new CompletionItem(cl, cl, CompletionItem.KindKeyword, "SQL 子句", 1180 - i * 5 + m));
             }
+        } else if (ctx == 4 && prefixLower.Length == 0) {
+            if (activeClause == "SET") {
+                CompletionEngine.AddUnique(results, seen,
+                    new CompletionItem("=", "=", CompletionItem.KindKeyword, "赋值运算符", 1200));
+            } else {
+                List<CompletionItem> ops = CompletionEngine.ComparisonOperators();
+                for (int i = 0; i < ops.Count; i = i + 1) {
+                    CompletionEngine.AddUnique(results, seen, ops[i]);
+                }
+            }
+        } else if (ctx == 5 && prefixLower.Length == 0) {
+            bool isOnJoin = activeClause == "ON" && referencedTables.Count >= 2;
+            bool lhsIsText = CompletionEngine.IsTextColumn(catalog, referencedTables, lhsIdent);
+            if (!isOnJoin) {
+                if (lhsIsText) {
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem("''", "'$0'", CompletionItem.KindKeyword, "字符串条件值", 1190));
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem("'paid'", "'paid'", CompletionItem.KindKeyword, "示例文本值", 1180));
+                } else {
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem("1", "1", CompletionItem.KindKeyword, "数值条件值", 1190));
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem("0", "0", CompletionItem.KindKeyword, "数值条件值", 1185));
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem("''", "'$0'", CompletionItem.KindKeyword, "字符串条件值", 1175));
+                }
+            }
+        } else if (ctx == 6) {
+            List<string> dirs = new List<string>();
+            dirs.Add("DESC");
+            dirs.Add("ASC");
+            dirs.Add("LIMIT");
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                string d = dirs[i];
+                int m = CompletionEngine.MatchScore(d, prefixLower);
+                if (m >= 0) {
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem(d, d, CompletionItem.KindKeyword, "排序与分页", 1180 - i * 10 + m));
+                }
+            }
+        } else if (ctx == 7) {
+            List<string> nextClauses = new List<string>();
+            nextClauses.Add("AND");
+            nextClauses.Add("OR");
+            nextClauses.Add("ORDER BY");
+            nextClauses.Add("GROUP BY");
+            nextClauses.Add("LIMIT");
+            for (int i = 0; i < nextClauses.Count; i = i + 1) {
+                string nc = nextClauses[i];
+                int m = CompletionEngine.MatchScore(nc, prefixLower);
+                if (m >= 0) {
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem(nc, nc, CompletionItem.KindKeyword, "后续逻辑/子句", 1180 - i * 10 + m));
+                }
+            }
+        } else if (ctx == 8 && prefixLower.Length == 0) {
+            CompletionEngine.AddUnique(results, seen, new CompletionItem("50", "50", CompletionItem.KindKeyword, "行数上限", 1180));
+            CompletionEngine.AddUnique(results, seen, new CompletionItem("100", "100", CompletionItem.KindKeyword, "行数上限", 1175));
+            CompletionEngine.AddUnique(results, seen, new CompletionItem("500", "500", CompletionItem.KindKeyword, "行数上限", 1170));
+        }
 
-            // 2) 当前查询已引用表的列（SELECT/WHERE/ON/ORDER BY 最高优先级）
+        bool suppressSchemaItems = (ctx == 3 || ctx == 4 || ctx == 6 || ctx == 7 || ctx == 8) && prefixLower.Length == 0;
+        if (catalog != null && !suppressSchemaItems) {
+            // 1) 当前查询已引用表的列（ctx==2 / ON 右值 ctx==5 最高优先级，绝对高于表名）
             if (ctx != 1) {
-                int refColBase = ctx == 2 ? 1120 : 820;
+                int refColBase = (ctx == 2 || (ctx == 5 && activeClause == "ON")) ? 1160 : (ctx == 5 ? 920 : 830);
+                string recentLower = lhsIdent != null ? lhsIdent.ToLower() : "";
                 for (int r = 0; r < referencedTables.Count; r = r + 1) {
                     TableMeta rt = catalog.FindObject(referencedTables[r]);
                     if (rt == null) { continue; }
@@ -127,16 +194,18 @@ public class CompletionEngine {
                         ColumnMeta col = rt.columns[c];
                         int m = CompletionEngine.MatchScore(col.name, prefixLower);
                         if (m < 0) { continue; }
+                        // 避免 `AND ` 或 `ON a.id = ` 之后再次把刚用过的同名列排第一
+                        int repeatPenalty = (prefixLower.Length == 0 && recentLower.Length > 0 && col.name.ToLower() == recentLower) ? 45 : 0;
                         string detail = rt.name + " · " + col.dataType + (col.primaryKey ? " [PK]" : "");
                         CompletionEngine.AddUnique(results, seen,
-                            new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, refColBase + m));
+                            new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, refColBase + m - c - repeatPenalty));
                     }
                 }
 
-                // 若尚未写 FROM，在用户输入前缀时按前缀匹配全库列名
                 if (referencedTables.Count == 0 && prefixLower.Length >= 1) {
-                    for (int i = 0; i < objs.Count; i = i + 1) {
-                        TableMeta obj = objs[i];
+                    List<TableMeta> allForCols = catalog.AllObjects();
+                    for (int i = 0; i < allForCols.Count; i = i + 1) {
+                        TableMeta obj = allForCols[i];
                         for (int c = 0; c < obj.columns.Count; c = c + 1) {
                             ColumnMeta col = obj.columns[c];
                             int m = CompletionEngine.MatchScore(col.name, prefixLower);
@@ -146,6 +215,22 @@ public class CompletionEngine {
                                 new CompletionItem(col.name, col.name, CompletionItem.KindColumn, detail, 700 + m));
                         }
                     }
+                }
+            }
+
+            // 2) 表与视图（ctx==1 最高权重；ctx==2 且已有引用表列时排在列后面）
+            if (ctx == 1 || ctx == 0 || prefixLower.Length > 0) {
+                int tableBase = ctx == 1 ? 1160 : (prefixLower.Length == 0 ? 840 : 700);
+                List<TableMeta> objs = catalog.AllObjects();
+                for (int i = 0; i < objs.Count; i = i + 1) {
+                    TableMeta obj = objs[i];
+                    int m = CompletionEngine.MatchScore(obj.name, prefixLower);
+                    if (m < 0) { continue; }
+                    int k = obj.kind == "VIEW" ? CompletionItem.KindView : CompletionItem.KindTable;
+                    string rowHint = obj.rowCountEstimate >= 0L ? (" · " + Convert.ToString(obj.rowCountEstimate) + " 行") : "";
+                    string detail = obj.kind + " (" + Convert.ToString(obj.columns.Count) + " 列" + rowHint + ")";
+                    CompletionEngine.AddUnique(results, seen,
+                        new CompletionItem(obj.name, obj.name, k, detail, tableBase + m));
                 }
             }
 
@@ -161,9 +246,9 @@ public class CompletionEngine {
             }
         }
 
-        // 4) 语句模板片段（在空光标或句首优先呈现高频查询骨架，消除冷僻关键字噪音）
-        if (ctx == 0) {
-            int snipBase = prefixLower.Length == 0 ? 940 : 720;
+        // 4) 整句模板片段（严格仅在空白编辑器、或分号后独立新行句首才推荐，绝不在已有语句中间或尾部胡乱插入整条 SELECT）
+        if (ctx == 0 && editorEmptyOrNewLineAfterSemi) {
+            int snipBase = prefixLower.Length == 0 ? 960 : 760;
             List<CompletionItem> snips = SqlKeywords.Snippets(engine);
             for (int i = 0; i < snips.Count; i = i + 1) {
                 CompletionItem sn = snips[i];
@@ -172,10 +257,21 @@ public class CompletionEngine {
                 CompletionEngine.AddUnique(results, seen,
                     new CompletionItem(sn.label, sn.insertText, sn.kind, sn.detail, snipBase + m));
             }
+        } else if (ctx == 0 && prefixLower.Length == 0) {
+            List<string> starters = new List<string>();
+            starters.Add("SELECT");
+            starters.Add("EXPLAIN");
+            starters.Add("INSERT INTO");
+            starters.Add("UPDATE");
+            for (int i = 0; i < starters.Count; i = i + 1) {
+                string stw = starters[i];
+                CompletionEngine.AddUnique(results, seen,
+                    new CompletionItem(stw, stw, CompletionItem.KindKeyword, "新语句关键字", 900 - i * 5));
+            }
         }
 
         // 5) 方言函数（SELECT/WHERE 子句或已有输入前缀时推荐）
-        if (ctx != 1 && (prefixLower.Length > 0 || ctx == 2)) {
+        if ((ctx == 2 || prefixLower.Length > 0) && ctx != 1) {
             int fnBase = ctx == 2 ? 780 : 560;
             List<CompletionItem> fns = SqlKeywords.DialectFunctions(engine);
             for (int i = 0; i < fns.Count; i = i + 1) {
@@ -187,7 +283,7 @@ public class CompletionEngine {
             }
         }
 
-        // 6) 方言专属关键字 & ANSI SQL 关键字（仅当用户开始键入字母前缀时展开，避免空光标弹出 PRAGMA/AUTOINCREMENT 噪音）
+        // 6) 方言专属关键字 & ANSI SQL 关键字（仅在用户输入前缀时展开）
         if (prefixLower.Length > 0) {
             int kwBase = ctx == 0 ? 740 : 520;
             List<string> dkw = SqlKeywords.DialectKeywords(engine);
@@ -212,6 +308,59 @@ public class CompletionEngine {
         return CompletionEngine.SortAndTrim(results);
     }
 
+    static List<CompletionItem> ComparisonOperators() {
+        List<CompletionItem> ops = new List<CompletionItem>();
+        ops.Add(new CompletionItem("=", "=", CompletionItem.KindKeyword, "等于比较", 1190));
+        ops.Add(new CompletionItem("!=", "!=", CompletionItem.KindKeyword, "不等于比较", 1185));
+        ops.Add(new CompletionItem(">", ">", CompletionItem.KindKeyword, "大于比较", 1180));
+        ops.Add(new CompletionItem(">=", ">=", CompletionItem.KindKeyword, "大于等于", 1175));
+        ops.Add(new CompletionItem("<", "<", CompletionItem.KindKeyword, "小于比较", 1170));
+        ops.Add(new CompletionItem("IS NOT NULL", "IS NOT NULL", CompletionItem.KindKeyword, "非空判断", 1165));
+        ops.Add(new CompletionItem("IS NULL", "IS NULL", CompletionItem.KindKeyword, "为空判断", 1160));
+        ops.Add(new CompletionItem("LIKE", "LIKE '%$0%'", CompletionItem.KindKeyword, "模糊匹配", 1155));
+        ops.Add(new CompletionItem("IN (...)", "IN ($0)", CompletionItem.KindKeyword, "集合匹配", 1150));
+        return ops;
+    }
+
+    static bool IsTextColumn(SchemaCatalog cat, List<string> referencedTables, string lhsIdent) {
+        if (cat == null || lhsIdent == null || lhsIdent.Length == 0) { return false; }
+        string colName = lhsIdent;
+        int dot = colName.IndexOf(".", 0);
+        if (dot >= 0 && dot + 1 < colName.Length) {
+            colName = colName.Substring(dot + 1, colName.Length - dot - 1);
+        }
+        string low = CompletionEngine.StripQuotes(colName).ToLower();
+        for (int r = 0; r < referencedTables.Count; r = r + 1) {
+            TableMeta tm = cat.FindObject(referencedTables[r]);
+            if (tm == null) { continue; }
+            for (int c = 0; c < tm.columns.Count; c = c + 1) {
+                if (tm.columns[c].name.ToLower() == low) {
+                    string dt = tm.columns[c].dataType != null ? tm.columns[c].dataType.ToUpper() : "";
+                    return dt.IndexOf("CHAR", 0) >= 0 || dt.IndexOf("TEXT", 0) >= 0 || dt.IndexOf("CLOB", 0) >= 0 || dt.IndexOf("STR", 0) >= 0;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool CanOfferFullSnippets(string before, string after, string prefixLower) {
+        string bTrim = before != null ? before.Trim() : "";
+        string aTrim = after != null ? after.Trim() : "";
+        if (bTrim.Length == 0 && aTrim.Length == 0) {
+            return true;
+        }
+        if (bTrim.EndsWith(";") && aTrim.Length == 0) {
+            int lastSemi = before.LastIndexOf(";");
+            if (lastSemi >= 0) {
+                string gap = before.Substring(lastSemi + 1, before.Length - lastSemi - 1);
+                if (gap.IndexOf("\n", 0) >= 0 || prefixLower.Length >= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static List<CompletionItem> CompleteRedis(string text, int tokenStart, string prefixLower, SchemaCatalog catalog) {
         List<CompletionItem> results = new List<CompletionItem>();
         Dictionary<string, bool> seen = new Dictionary<string, bool>();
@@ -228,7 +377,6 @@ public class CompletionEngine {
                     new CompletionItem(c.label, c.insertText, c.kind, c.detail, 1000 + m));
             }
         } else if (catalog != null) {
-            // 非首词元：补全已扫描到的 Redis Key
             for (int i = 0; i < catalog.tables.Count; i = i + 1) {
                 string k = catalog.tables[i].name;
                 int m = CompletionEngine.MatchScore(k, prefixLower);
@@ -240,23 +388,91 @@ public class CompletionEngine {
         return CompletionEngine.SortAndTrim(results);
     }
 
-    static int DetectSqlContext(string before) {
-        List<string> toks = CompletionEngine.TokenizeWords(before);
-        if (toks.Count == 0) { return 0; }
-        // 向前看最后 1~2 个关键字
-        for (int i = toks.Count - 1; i >= 0; i = i - 1) {
+    static bool IsComparisonOpToken(string u) {
+        return u == "=" || u == "!=" || u == "<>" || u == ">" || u == ">=" || u == "<" || u == "<=" || u == "LIKE";
+    }
+
+    static int DetectSqlContextEx(string before, out string lhsIdent, out string activeClause) {
+        lhsIdent = "";
+        activeClause = "";
+        List<string> allToks = CompletionEngine.TokenizeWords(before);
+        if (allToks.Count == 0) { return 0; }
+
+        // 截取最后一个 `;` 之后的当前语句 token
+        int stmtStart = 0;
+        for (int i = allToks.Count - 1; i >= 0; i = i - 1) {
+            if (allToks[i] == ";") {
+                stmtStart = i + 1;
+                break;
+            }
+        }
+        if (stmtStart >= allToks.Count) { return 0; }
+
+        List<string> toks = new List<string>();
+        for (int i = stmtStart; i < allToks.Count; i = i + 1) {
+            toks.Add(allToks[i]);
+        }
+        int n = toks.Count;
+        string lastUp = toks[n - 1].ToUpper();
+
+        // 若末尾是二元比较符（如 `WHERE id = `）-> ctx=5 (期待右值)
+        if (CompletionEngine.IsComparisonOpToken(lastUp)) {
+            if (n >= 2) { lhsIdent = toks[n - 2]; }
+            for (int k = n - 2; k >= 0; k = k - 1) {
+                string ku = toks[k].ToUpper();
+                if (ku == "ON" || ku == "WHERE" || ku == "AND" || ku == "OR" || ku == "SET" || ku == "HAVING") {
+                    activeClause = ku == "AND" || ku == "OR" ? "WHERE" : ku;
+                    break;
+                }
+            }
+            return 5;
+        }
+
+        for (int i = n - 1; i >= 0; i = i - 1) {
             string u = toks[i].ToUpper();
             if (u == "FROM" || u == "JOIN" || u == "INTO" || u == "UPDATE"
-                || u == "TABLE" || u == "DESCRIBE" || u == "DESC") {
-                // 如果紧跟在 FROM/JOIN 后面已经写了表名且尚未遇到逗号，退回通用上下文
-                if (i == toks.Count - 1) { return 1; }
+                || u == "TABLE" || u == "DESCRIBE" || (u == "DESC" && i == 0)) {
+                activeClause = u;
+                if (i == n - 1) { return 1; }
+                if (i >= n - 3) { return 3; }
                 return 0;
             }
-            if (u == "SELECT" || u == "WHERE" || u == "AND" || u == "OR"
-                || u == "ON" || u == "SET" || u == "HAVING" || u == "BY") {
+            if (u == "WHERE" || u == "AND" || u == "OR" || u == "ON" || u == "SET" || u == "HAVING") {
+                activeClause = u;
+                int afterCnt = n - 1 - i;
+                if (afterCnt == 0) {
+                    // 若是 `AND ` / `OR `，记录前一个条件的列名以便优先推荐其它列
+                    if ((u == "AND" || u == "OR") && i >= 3) {
+                        lhsIdent = toks[i - 3];
+                    }
+                    return 2;
+                }
+                if (afterCnt == 1) {
+                    lhsIdent = toks[i + 1];
+                    return 4;
+                }
+                // `WHERE col IS ` -> 提示 NOT NULL / NULL；`WHERE col IS NOT NULL ` / `WHERE col = 1 ` -> ctx=7
+                string second = toks[i + 2].ToUpper();
+                if (second == "IS" && afterCnt == 2) {
+                    return 4;
+                }
+                return 7;
+            }
+            if (u == "BY") {
+                activeClause = "BY";
+                int afterCnt = n - 1 - i;
+                if (afterCnt == 0) { return 2; }
+                if (afterCnt == 1) { return 6; }
+                return 7;
+            }
+            if (u == "LIMIT" || u == "OFFSET") {
+                activeClause = u;
+                return (i == n - 1) ? 8 : 0;
+            }
+            if (u == "SELECT") {
+                activeClause = "SELECT";
                 return 2;
             }
-            if (u == ";") { return 0; }
         }
         return 0;
     }
@@ -282,7 +498,6 @@ public class CompletionEngine {
                 }
                 aliasMap[tblLower] = tblLower;
 
-                // 检查可选别名：`FROM orders AS o` 或 `FROM orders o`
                 int nextIdx = i + 2;
                 if (nextIdx < n && toks[nextIdx].ToUpper() == "AS") {
                     nextIdx = nextIdx + 1;
@@ -298,7 +513,7 @@ public class CompletionEngine {
         }
     }
 
-    static bool IsClauseKeyword(string u) {
+    public static bool IsClauseKeyword(string u) {
         return u == "WHERE" || u == "ON" || u == "JOIN" || u == "INNER" || u == "LEFT"
             || u == "RIGHT" || u == "FULL" || u == "CROSS" || u == "GROUP" || u == "ORDER"
             || u == "HAVING" || u == "LIMIT" || u == "OFFSET" || u == "SET" || u == "VALUES"
@@ -328,12 +543,45 @@ public class CompletionEngine {
                 i = i + 1;
                 while (i < n && (s[i] & 255) != 39) { i = i + 1; }
                 if (i < n) { i = i + 1; }
+                toks.Add("'lit'");
+                continue;
+            }
+            // 独立切分比较运算符（=, !=, <>, >=, <=, >, <）
+            if (c == 61) {
+                toks.Add("=");
+                i = i + 1;
+                continue;
+            }
+            if (c == 33 && i + 1 < n && (s[i + 1] & 255) == 61) {
+                toks.Add("!=");
+                i = i + 2;
+                continue;
+            }
+            if (c == 60) {
+                if (i + 1 < n && ((s[i + 1] & 255) == 61 || (s[i + 1] & 255) == 62)) {
+                    toks.Add(s.Substring(i, 2));
+                    i = i + 2;
+                } else {
+                    toks.Add("<");
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == 62) {
+                if (i + 1 < n && (s[i + 1] & 255) == 61) {
+                    toks.Add(">=");
+                    i = i + 2;
+                } else {
+                    toks.Add(">");
+                    i = i + 1;
+                }
                 continue;
             }
             int start = i;
             while (i < n) {
                 int ch = s[i] & 255;
-                if (ch <= 32 || ch == 44 || ch == 40 || ch == 41 || ch == 59) { break; }
+                if (ch <= 32 || ch == 44 || ch == 40 || ch == 41 || ch == 59
+                    || ch == 61 || ch == 60 || ch == 62 || ch == 33 || ch == 39) { break; }
                 i = i + 1;
             }
             if (i > start) {
@@ -343,7 +591,7 @@ public class CompletionEngine {
         return toks;
     }
 
-    static bool IsWordChar(int c, bool isRedis) {
+    public static bool IsWordChar(int c, bool isRedis) {
         if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
             return true;
         }
@@ -353,7 +601,6 @@ public class CompletionEngine {
         return false;
     }
 
-    // 确定性匹配打分：空前缀 10，完全相等 200，前缀命中 140，包含命中 60，不匹配 -1。
     static int MatchScore(string candidate, string prefixLower) {
         if (candidate == null || candidate.Length == 0) { return -1; }
         if (prefixLower == null || prefixLower.Length == 0) { return 10; }
@@ -378,7 +625,6 @@ public class CompletionEngine {
     }
 
     static List<CompletionItem> SortAndTrim(List<CompletionItem> list) {
-        // 稳定插入排序（候选集小，按 score 降序、label 字典序升序）
         int n = list.Count;
         for (int i = 1; i < n; i = i + 1) {
             CompletionItem cur = list[i];

@@ -43,6 +43,7 @@ public class TableDesignerDialog {
         this.colActive.Clear();
 
         this.modal = new Modal("新建表 · " + EngineKind.DisplayName(this.session.profile.engine));
+        this.modal.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
@@ -104,6 +105,7 @@ public class TableDesignerDialog {
 
     public void OpenAddColumn(string tableName) {
         this.modal = new Modal("添加字段 · " + tableName);
+        this.modal.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
@@ -153,6 +155,7 @@ public class TableDesignerDialog {
 
     public void OpenCreateIndex(string tableName) {
         this.modal = new Modal("新建索引 · " + tableName);
+        this.modal.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 

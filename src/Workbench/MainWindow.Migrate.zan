@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Zan.Data;
 using Zan.Gui;
 using Zan.Gui.Widget;
@@ -8,27 +9,36 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // MainWindow 跨库数据迁移与整库 SQL Dump 工作区页签：
-// 支持在多活跃连接之间选择源库与目标库，自动跨方言翻译建表 DDL、分批事务写入、二级索引重建与迁移后行数核验。
+// - 支持迁移前全表冲突预检（同名表存在性、已有行数、字段缺失阻断与覆盖清空预警）；
+// - 支持三级行级冲突处理（跳过冲突行保留旧数据 / 覆盖更新冲突行 UPSERT / 遇冲突中止回滚）；
+// - 执行迁移前若检测到冲突或覆盖风险，自动弹出结构化预提醒与一键策略切换确认框。
 public partial class MainWindow {
     SelectBox migSourceSelect;
     SelectBox migTargetSelect;
     SelectBox migModeSelect;
+    SelectBox migConflictSelect;
     Input migTablesInput;
     Input migBatchInput;
     Checkbox migIdxCheck;
     Checkbox migVerifyCheck;
+    Button btnPrecheckMigrate;
     Button btnRunMigrate;
     Button btnDumpSql;
     Label migStatusLabel;
     Panel migReportHost;
     List<string> migSessionIds = new List<string>();
+    DbSession pendingMigSrc = null;
+    DbSession pendingMigDst = null;
+    MigrationPlan pendingMigPlan = null;
+    MigrationPrecheckResult lastPrecheckResult = null;
+    MigrationReport lastMigReport = null;
 
     Panel BuildMigratePane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
-        Card cfgCard = new Card("跨库数据迁移与整库 SQL Dump");
+        Card cfgCard = new Card("跨库数据迁移、冲突预检与整库 SQL Dump");
 
         Flex row1 = Flex.Row().AlignCenter();
         row1.AddClass("db-bar");
@@ -57,28 +67,40 @@ public partial class MainWindow {
 
         Flex row2 = Flex.Row().AlignCenter();
         row2.AddClass("db-bar");
-        Label lMode = new Label("写入策略");
+        Label lMode = new Label("表级策略");
         lMode.AddClass("db-muted");
         List<string> modes = new List<string>();
         modes.Add("建表并迁移 (IF NOT EXISTS)");
         modes.Add("删表重建并迁移 (DROP & CREATE)");
         modes.Add("清空目标表后写入 (DELETE & COPY)");
         modes.Add("直接追加写入 (APPEND)");
-        this.migModeSelect = SelectBox.FromOptions(modes, "写入策略");
+        this.migModeSelect = SelectBox.FromOptions(modes, "表级策略");
         this.migModeSelect.SetIndex(0);
+
+        Label lConf = new Label("主键冲突处理");
+        lConf.AddClass("db-muted");
+        List<string> policies = new List<string>();
+        policies.Add("跳过冲突行 (保留目标旧数据)");
+        policies.Add("覆盖冲突行 (以源库数据更新)");
+        policies.Add("遇冲突中止并回滚");
+        this.migConflictSelect = SelectBox.FromOptions(policies, "冲突处理");
+        this.migConflictSelect.SetIndex(0);
 
         Label lBatch = new Label("批大小");
         lBatch.AddClass("db-muted");
         this.migBatchInput = new Input("500");
         this.migBatchInput.SetText("500");
+        this.migBatchInput.InlineStyle("width: 84px;");
 
-        this.migIdxCheck = new Checkbox("迁移二级索引");
+        this.migIdxCheck = new Checkbox("迁移索引");
         this.migIdxCheck.SetChecked(true);
-        this.migVerifyCheck = new Checkbox("迁移后核验行数");
+        this.migVerifyCheck = new Checkbox("核验行数");
         this.migVerifyCheck.SetChecked(true);
 
         row2.Add(lMode);
         row2.Add(this.migModeSelect);
+        row2.Add(lConf);
+        row2.Add(this.migConflictSelect);
         row2.Add(lBatch);
         row2.Add(this.migBatchInput);
         row2.Add(this.migIdxCheck);
@@ -93,22 +115,27 @@ public partial class MainWindow {
         this.migTablesInput.Clearable = true;
         this.migTablesInput.Grow();
 
+        this.btnPrecheckMigrate = new Button("冲突预检").Secondary().Small();
+        this.btnPrecheckMigrate.Tip = "在正式写入前检测目标库同名表、已有行数与字段兼容性";
+        this.btnPrecheckMigrate.Click.Add(() => { this.RunMigrationPrecheckOnly(); });
+
         this.btnRunMigrate = new Button("开始跨库迁移").Primary().Small();
         this.btnRunMigrate.Icon = "play";
-        this.btnRunMigrate.Click.Add(() => { this.StartMigration(); });
+        this.btnRunMigrate.Click.Add(() => { this.StartMigrationWithPrecheck(); });
 
         this.btnDumpSql = new Button("整库导出 SQL Dump").Ghost().Small();
         this.btnDumpSql.Click.Add(() => { this.RunDatabaseSqlDump(); });
 
         row3.Add(lTbls);
         row3.Add(this.migTablesInput);
+        row3.Add(this.btnPrecheckMigrate);
         row3.Add(this.btnRunMigrate);
         row3.Add(this.btnDumpSql);
         cfgCard.Add(row3);
 
         pane.Add(cfgCard);
 
-        this.migStatusLabel = new Label("提示：在左侧点击多个连接可同时保持活跃，然后在此选择源库与目标库执行跨引擎迁移。");
+        this.migStatusLabel = new Label("提示：执行迁移前会自动预检目标库同名表与已有数据冲突，也可点击“冲突预检”先行评估影响范围。");
         this.migStatusLabel.AddClass("db-status-ok");
         pane.Add(this.migStatusLabel);
 
@@ -180,23 +207,16 @@ public partial class MainWindow {
         return list;
     }
 
-    void StartMigration() {
-        DbSession src = this.SelectedMigrationSession(this.migSourceSelect);
-        DbSession dst = this.SelectedMigrationSession(this.migTargetSelect);
-        if (src == null || dst == null) {
-            this.migStatusLabel.Text = "请先在左侧至少连接源库与目标库（可在连接配置中新建一个 SQLite 目标库进行本地迁移演练）。";
-            this.app.RequestRedraw();
-            return;
-        }
-        if (src.profile.id == dst.profile.id) {
-            this.migStatusLabel.Text = "源连接与目标连接不能相同，请选择两个不同的连接。";
-            this.app.RequestRedraw();
-            return;
-        }
-
+    MigrationPlan CollectMigrationPlan(DbSession src) {
         MigrationPlan plan = new MigrationPlan();
         int mIdx = this.migModeSelect.SelectedIndex;
         plan.mode = mIdx >= 0 ? (mIdx + 1) : MigrationPlan.ModeCreateAndCopy;
+
+        int cIdx = this.migConflictSelect != null ? this.migConflictSelect.SelectedIndex : 0;
+        if (cIdx == 0) { plan.conflictPolicy = MigrationPlan.ConflictSkip; }
+        else if (cIdx == 1) { plan.conflictPolicy = MigrationPlan.ConflictOverwrite; }
+        else { plan.conflictPolicy = MigrationPlan.ConflictAbort; }
+
         try {
             plan.batchSize = Convert.ToInt(this.migBatchInput.GetText().Trim());
         } catch (Exception e) {
@@ -206,29 +226,231 @@ public partial class MainWindow {
         plan.migrateIndexes = this.migIdxCheck.IsChecked();
         plan.verifyRowCount = this.migVerifyCheck.IsChecked();
         plan.tableNames = this.ResolveMigrationTables(src);
+        return plan;
+    }
 
+    bool CheckMigrationEndpoints(DbSession src, DbSession dst) {
+        if (src == null || dst == null) {
+            this.migStatusLabel.Text = "请先连接源库与目标库（可点击右上“+ 新建本地目标库”一键创建本地目标库演练）。";
+            Toast.Show(this.app, "请先同时连接源库与目标库");
+            this.app.RequestRedraw();
+            return false;
+        }
+        if (src.profile.id == dst.profile.id) {
+            this.migStatusLabel.Text = "源连接与目标连接不能为同一个库，请选择两个不同的连接。";
+            Toast.Show(this.app, "源连接与目标连接不能相同");
+            this.app.RequestRedraw();
+            return false;
+        }
+        return true;
+    }
+
+    void RunMigrationPrecheckOnly() {
+        DbSession src = this.SelectedMigrationSession(this.migSourceSelect);
+        DbSession dst = this.SelectedMigrationSession(this.migTargetSelect);
+        if (!this.CheckMigrationEndpoints(src, dst)) { return; }
+        MigrationPlan plan = this.CollectMigrationPlan(src);
         if (plan.tableNames.Count == 0) {
             this.migStatusLabel.Text = "源库中没有可迁移的表。";
             this.app.RequestRedraw();
             return;
         }
 
-        this.btnRunMigrate.Disabled.Set(true);
-        string runMsg = "正在迁移 " + Convert.ToString(plan.tableNames.Count) + " 张表（"
-            + src.profile.name + " -> " + dst.profile.name + "）...";
-        this.migStatusLabel.Text = runMsg;
-        this.SetStatus(runMsg);
+        this.pendingMigSrc = src;
+        this.pendingMigDst = dst;
+        this.pendingMigPlan = plan;
+        this.lastPrecheckResult = null;
+        this.btnPrecheckMigrate.Disabled.Set(true);
+        this.migStatusLabel.Text = "正在扫描目标库检测表名、现有数据量与列结构冲突...";
         this.app.RequestRedraw();
 
-        MigrationReport report = null;
         this.workQueue.Submit(this.app, () => {
-            report = DataMigrator.MigrateSync(src, dst, plan, null);
-            SchemaIntrospector.RefreshCatalogSync(dst);
+            this.lastPrecheckResult = DataMigrator.PrecheckConflictsSync(this.pendingMigSrc, this.pendingMigDst, this.pendingMigPlan);
+        }, (Exception ex) => {
+            this.btnPrecheckMigrate.Disabled.Set(false);
+            MigrationPrecheckResult pre = this.lastPrecheckResult;
+            if (ex != null) {
+                this.migStatusLabel.Text = "预检异常: " + ex.Message;
+            } else if (pre != null) {
+                this.migStatusLabel.Text = pre.summary;
+                this.SetStatus(pre.summary);
+                this.RenderPrecheckTable(pre);
+                Toast.Show(this.app, pre.NeedsUserConfirmation() ? "预检发现潜在冲突，请查看下方清单" : "预检通过：无表或数据冲突");
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void StartMigrationWithPrecheck() {
+        DbSession src = this.SelectedMigrationSession(this.migSourceSelect);
+        DbSession dst = this.SelectedMigrationSession(this.migTargetSelect);
+        if (!this.CheckMigrationEndpoints(src, dst)) { return; }
+        MigrationPlan plan = this.CollectMigrationPlan(src);
+        if (plan.tableNames.Count == 0) {
+            this.migStatusLabel.Text = "源库中没有可迁移的表。";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        this.pendingMigSrc = src;
+        this.pendingMigDst = dst;
+        this.pendingMigPlan = plan;
+        this.lastPrecheckResult = null;
+        this.btnRunMigrate.Disabled.Set(true);
+        this.migStatusLabel.Text = "正在执行迁移前冲突预检...";
+        this.app.RequestRedraw();
+
+        this.workQueue.Submit(this.app, () => {
+            this.lastPrecheckResult = DataMigrator.PrecheckConflictsSync(this.pendingMigSrc, this.pendingMigDst, this.pendingMigPlan);
         }, (Exception ex) => {
             this.btnRunMigrate.Disabled.Set(false);
+            MigrationPrecheckResult pre = this.lastPrecheckResult;
+            if (ex != null || pre == null || !pre.ok) {
+                string err = ex != null ? ex.Message : (pre != null ? pre.summary : "预检失败");
+                this.migStatusLabel.Text = "预检未通过: " + err;
+                Toast.Show(this.app, err);
+                this.app.RequestRedraw();
+                return;
+            }
+
+            if (pre.NeedsUserConfirmation()) {
+                this.migStatusLabel.Text = pre.summary;
+                this.RenderPrecheckTable(pre);
+                this.ShowMigrationConflictModal(pre);
+                this.app.RequestRedraw();
+                return;
+            }
+
+            this.ExecuteVerifiedMigration();
+        });
+    }
+
+    void ShowMigrationConflictModal(MigrationPrecheckResult pre) {
+        DbSession dst = this.pendingMigDst;
+        MigrationPlan plan = this.pendingMigPlan;
+        if (dst == null || plan == null || pre == null) { return; }
+
+        Modal m = new Modal("迁移冲突预提醒与处理确认");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("目标库「" + dst.profile.name + "」预检发现以下冲突或覆盖项：\n");
+        int shown = 0;
+        for (int i = 0; i < pre.items.Count; i = i + 1) {
+            TableConflictInfo it = pre.items[i];
+            if (it.severity == 0) { continue; }
+            if (shown < 6) {
+                sb.Append("• [" + it.SeverityLabel() + "] " + it.tableName + "：" + it.advice + "\n");
+            }
+            shown = shown + 1;
+        }
+        if (shown > 6) {
+            sb.Append("• ... 以及其余 " + Convert.ToString(shown - 6) + " 张表（详见背景预检报告表）\n");
+        }
+
+        Label detailLbl = new Label(sb.ToString().Trim());
+        detailLbl.wrap = true;
+        body.Add(detailLbl);
+
+        if (pre.schemaBlockedCount > 0) {
+            Label blockTip = new Label("检测到结构不兼容阻断（目标表缺失列或尚未创建）。你可以一键切换为「删表重建并迁移」，或取消后调整配置。");
+            blockTip.AddClass("db-status-err");
+            blockTip.wrap = true;
+            body.Add(blockTip);
+
+            Flex footer = Flex.Row().End().AlignCenter();
+            footer.AddClass("db-bar");
+            Button cancelBtn = new Button("取消").Ghost();
+            cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+            Button dropRebuildBtn = new Button("改用删表重建并继续迁移").Danger();
+            dropRebuildBtn.Click.Add(() => {
+                this.CloseActiveModal();
+                this.migModeSelect.SetIndex(1);
+                if (this.pendingMigPlan != null) {
+                    this.pendingMigPlan.mode = MigrationPlan.ModeDropRecreate;
+                }
+                this.ExecuteVerifiedMigration();
+            });
+            footer.Add(cancelBtn);
+            footer.Add(dropRebuildBtn);
+            body.Add(footer);
+        } else {
+            Flex footer = Flex.Row().Between().AlignCenter();
+            footer.AddClass("db-bar");
+
+            Button cancelBtn = new Button("取消").Ghost();
+            cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+
+            Flex actBtns = Flex.Row().AlignCenter();
+            actBtns.AddClass("db-subbar");
+
+            if (pre.conflictTableCount > 0 && plan.mode != MigrationPlan.ModeDropRecreate && plan.mode != MigrationPlan.ModeTruncateAndCopy) {
+                Button skipBtn = new Button("跳过冲突行继续").Secondary();
+                skipBtn.Click.Add(() => {
+                    this.CloseActiveModal();
+                    this.migConflictSelect.SetIndex(0);
+                    if (this.pendingMigPlan != null) {
+                        this.pendingMigPlan.conflictPolicy = MigrationPlan.ConflictSkip;
+                    }
+                    this.ExecuteVerifiedMigration();
+                });
+                Button upsertBtn = new Button("覆盖冲突行继续").Primary();
+                upsertBtn.Click.Add(() => {
+                    this.CloseActiveModal();
+                    this.migConflictSelect.SetIndex(1);
+                    if (this.pendingMigPlan != null) {
+                        this.pendingMigPlan.conflictPolicy = MigrationPlan.ConflictOverwrite;
+                    }
+                    this.ExecuteVerifiedMigration();
+                });
+                actBtns.Add(skipBtn);
+                actBtns.Add(upsertBtn);
+            } else {
+                Button confirmOverwriteBtn = new Button("确认清除旧数据并迁移").Danger();
+                confirmOverwriteBtn.Click.Add(() => {
+                    this.CloseActiveModal();
+                    this.ExecuteVerifiedMigration();
+                });
+                actBtns.Add(confirmOverwriteBtn);
+            }
+
+            footer.Add(cancelBtn);
+            footer.Add(actBtns);
+            body.Add(footer);
+        }
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void ExecuteVerifiedMigration() {
+        DbSession src = this.pendingMigSrc;
+        DbSession dst = this.pendingMigDst;
+        MigrationPlan plan = this.pendingMigPlan;
+        if (src == null || dst == null || plan == null) { return; }
+
+        this.btnRunMigrate.Disabled.Set(true);
+        string runMsg = "正在迁移 " + Convert.ToString(plan.tableNames.Count) + " 张表（"
+            + src.profile.name + " -> " + dst.profile.name + " · " + plan.ConflictPolicyLabel() + "）...";
+        this.migStatusLabel.Text = runMsg;
+        this.SetStatus(runMsg);
+        this.lastMigReport = null;
+        this.app.RequestRedraw();
+
+        this.workQueue.Submit(this.app, () => {
+            this.lastMigReport = DataMigrator.MigrateSync(this.pendingMigSrc, this.pendingMigDst, this.pendingMigPlan, null);
+            SchemaIntrospector.RefreshCatalogSync(this.pendingMigDst);
+        }, (Exception ex) => {
+            this.btnRunMigrate.Disabled.Set(false);
+            MigrationReport report = this.lastMigReport;
             if (ex != null) {
                 this.migStatusLabel.Text = "迁移异常: " + ex.Message;
                 this.SetStatus("迁移异常: " + ex.Message);
+                Toast.Show(this.app, "迁移异常: " + ex.Message);
                 this.app.RequestRedraw();
                 return;
             }
@@ -236,22 +458,47 @@ public partial class MainWindow {
                 this.migStatusLabel.Text = report.summary;
                 this.SetStatus(report.summary);
                 this.RenderMigrationReport(report);
+                this.SyncActiveSessionHeader();
                 this.RebuildObjectTree();
+                Toast.Show(this.app, report.summary);
             }
             this.app.RequestRedraw();
         });
     }
 
-    void RenderMigrationReport(MigrationReport report) {
+    void RenderPrecheckTable(MigrationPrecheckResult pre) {
         DbResult r = new DbResult();
-        r.SetColumnCount(7);
+        r.SetColumnCount(5);
         r.AddColumnName("表名");
         r.AddColumnName("源表行数");
-        r.AddColumnName("已写入行数");
-        r.AddColumnName("目标校验行数");
+        r.AddColumnName("目标现有行数");
+        r.AddColumnName("预检状态");
+        r.AddColumnName("冲突说明与处理预案");
+
+        for (int i = 0; i < pre.items.Count; i = i + 1) {
+            TableConflictInfo it = pre.items[i];
+            List<string> row = new List<string>();
+            row.Add(it.tableName);
+            row.Add(Convert.ToString(it.sourceRows));
+            row.Add(it.targetExists ? Convert.ToString(it.targetExistingRows) : "不存在");
+            row.Add(it.SeverityLabel());
+            row.Add(it.advice);
+            r.AddRow(row);
+        }
+        this.MountGrid(this.migReportHost, r, false);
+    }
+
+    void RenderMigrationReport(MigrationReport report) {
+        DbResult r = new DbResult();
+        r.SetColumnCount(8);
+        r.AddColumnName("表名");
+        r.AddColumnName("源表行数");
+        r.AddColumnName("写入/覆盖行数");
+        r.AddColumnName("跳过冲突行");
+        r.AddColumnName("目标核验行数");
         r.AddColumnName("耗时(ms)");
         r.AddColumnName("状态");
-        r.AddColumnName("错误信息");
+        r.AddColumnName("备注 / 错误");
 
         for (int i = 0; i < report.tables.Count; i = i + 1) {
             TableMigrationStat t = report.tables[i];
@@ -259,10 +506,11 @@ public partial class MainWindow {
             row.Add(t.tableName);
             row.Add(Convert.ToString(t.sourceRows));
             row.Add(Convert.ToString(t.transferredRows));
+            row.Add(Convert.ToString(t.skippedConflictRows));
             row.Add(Convert.ToString(t.verifiedTargetRows));
             row.Add(Convert.ToString(t.elapsedMs));
             row.Add(t.ok ? "PASS" : "FAIL");
-            row.Add(t.error);
+            row.Add(t.ok ? t.note : t.error);
             r.AddRow(row);
         }
         this.MountGrid(this.migReportHost, r, false);
@@ -283,6 +531,7 @@ public partial class MainWindow {
             return;
         }
 
+        this.pendingMigSrc = src;
         this.btnDumpSql.Disabled.Set(true);
         this.migStatusLabel.Text = "正在导出整库 SQL Dump...";
         this.app.RequestRedraw();
@@ -290,7 +539,7 @@ public partial class MainWindow {
         string dumpText = "";
         int prov = src.ProviderId();
         this.workQueue.Submit(this.app, () => {
-            dumpText = DataMigrator.DumpDatabaseSqlSync(src, tables, prov);
+            dumpText = DataMigrator.DumpDatabaseSqlSync(this.pendingMigSrc, tables, prov);
         }, (Exception ex) => {
             this.btnDumpSql.Disabled.Set(false);
             if (ex != null) {
@@ -304,9 +553,10 @@ public partial class MainWindow {
             }
             string path = exportDir + "/dump_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
             File.WriteAllText(path, dumpText);
-            string doneMsg = "整库 SQL Dump 完成（" + Convert.ToString(tables.Count) + " 张表）-> " + path;
+            string doneMsg = "整库 SQL Dump 完成 -> " + path;
             this.migStatusLabel.Text = doneMsg;
             this.SetStatus(doneMsg);
+            Toast.Show(this.app, "已导出整库 SQL Dump");
             this.app.RequestRedraw();
         });
     }

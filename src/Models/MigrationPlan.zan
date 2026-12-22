@@ -3,15 +3,58 @@ using System.Collections.Generic;
 
 namespace ZanDBAdmin;
 
+// 迁移前单表冲突预检诊断项。
+[ThreadSafe]
+public class TableConflictInfo {
+    public string tableName = "";
+    public long sourceRows = 0L;
+    public bool targetExists = false;
+    public long targetExistingRows = 0L;
+    public string missingTargetCols = "";
+    // 0 = 无冲突(新建表), 1 = 数据潜在冲突(追加/跳过/覆盖), 2 = 高危清空/删表覆盖, 3 = 结构不兼容(阻断)
+    public int severity = 0;
+    public string advice = "";
+
+    public TableConflictInfo() { }
+
+    public string SeverityLabel() {
+        if (this.severity == 3) { return "结构阻断"; }
+        if (this.severity == 2) { return "高危覆盖"; }
+        if (this.severity == 1) { return "数据冲突"; }
+        return "安全新建";
+    }
+}
+
+// 跨库迁移前整体预检汇总。
+[ThreadSafe]
+public class MigrationPrecheckResult {
+    public bool ok = true;
+    public int newTableCount = 0;
+    public int conflictTableCount = 0;
+    public int destructiveTableCount = 0;
+    public int schemaBlockedCount = 0;
+    public long totalTargetExistingRows = 0L;
+    public string summary = "";
+    public List<TableConflictInfo> items = new List<TableConflictInfo>();
+
+    public MigrationPrecheckResult() { }
+
+    public bool NeedsUserConfirmation() {
+        return this.conflictTableCount > 0 || this.destructiveTableCount > 0 || this.schemaBlockedCount > 0;
+    }
+}
+
 // 单表迁移统计与校验结果。
 [ThreadSafe]
 public class TableMigrationStat {
     public string tableName = "";
     public long sourceRows = 0L;
     public long transferredRows = 0L;
+    public long skippedConflictRows = 0L;
     public long verifiedTargetRows = 0L;
     public long elapsedMs = 0L;
     public bool ok = false;
+    public string note = "";
     public string error = "";
 
     public TableMigrationStat() { }
@@ -29,19 +72,32 @@ public class MigrationPlan {
     public static int ModeTruncateAndCopy = 3; // 清空目标表后写入
     public static int ModeAppend = 4;          // 直接追加写入
 
+    // 行级主键/唯一索引冲突策略
+    public static int ConflictAbort = 0;       // 遇冲突中止并回滚当前批次
+    public static int ConflictSkip = 1;        // 跳过冲突行，保留目标已有数据 (IGNORE / DO NOTHING)
+    public static int ConflictOverwrite = 2;   // 覆盖冲突行，更新为源库新数据 (REPLACE / UPSERT)
+
     public int mode = 1;
+    public int conflictPolicy = 1;
     public int batchSize = 500;
     public bool migrateIndexes = true;
     public bool verifyRowCount = true;
     public List<string> tableNames = new List<string>();
 
     public MigrationPlan() { }
+
+    public string ConflictPolicyLabel() {
+        if (this.conflictPolicy == MigrationPlan.ConflictSkip) { return "跳过冲突行 (保留目标旧数据)"; }
+        if (this.conflictPolicy == MigrationPlan.ConflictOverwrite) { return "覆盖冲突行 (以源库数据为准)"; }
+        return "遇冲突中止并回滚";
+    }
 }
 
 [ThreadSafe]
 public class MigrationReport {
     public bool ok = true;
     public long totalRowsTransferred = 0L;
+    public long totalRowsSkipped = 0L;
     public long totalElapsedMs = 0L;
     public string summary = "";
     public List<TableMigrationStat> tables = new List<TableMigrationStat>();

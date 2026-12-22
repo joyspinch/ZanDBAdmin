@@ -2,12 +2,11 @@ using System;
 using System.Collections.Generic;
 using Zan.Data;
 using Zan.Gui;
-using Zan.Gui.Tasks;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 行级数据新增 / 编辑弹窗（参数化 CrudEngine 写入，支持逐列 NULL 标记与只读保护）。
+// 行级数据新增 / 克隆新增 / 编辑弹窗（参数化 CrudEngine 写入，支持逐列 NULL 标记、自增主键自动置空与只读保护）。
 [ThreadSafe]
 public class RowEditorDialog {
     App app;
@@ -18,8 +17,10 @@ public class RowEditorDialog {
 
     Modal modal;
     bool isInsert = true;
+    bool isDuplicate = false;
     List<string> colNames = new List<string>();
     List<bool> colIsPk = new List<bool>();
+    List<bool> colAutoIncCandidate = new List<bool>();
     List<string> origValues = new List<string>();
     List<bool> origNulls = new List<bool>();
     List<Input> valueInputs = new List<Input>();
@@ -37,8 +38,10 @@ public class RowEditorDialog {
 
     public void OpenInsert() {
         this.isInsert = true;
+        this.isDuplicate = false;
         this.colNames.Clear();
         this.colIsPk.Clear();
+        this.colAutoIncCandidate.Clear();
         this.origValues.Clear();
         this.origNulls.Clear();
 
@@ -47,17 +50,21 @@ public class RowEditorDialog {
                 ColumnMeta c = this.tableMeta.columns[i];
                 this.colNames.Add(c.name);
                 this.colIsPk.Add(c.primaryKey);
-                this.origValues.Add("");
+                this.colAutoIncCandidate.Add(RowEditorDialog.LooksAutoIncrementPk(c));
+                this.origValues.Add(c.defaultValue != null ? c.defaultValue : "");
                 this.origNulls.Add(false);
             }
         }
         this.BuildAndShow("新增数据行 · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
-    public void OpenEdit(DbResult res, int rowIndex) {
-        this.isInsert = false;
+    // 基于现有行快速克隆新增：自动复制全部非自增主键字段，将整型自增主键置空以避免主键冲突。
+    public void OpenDuplicate(DbResult res, int rowIndex, DbResultRowSource src) {
+        this.isInsert = true;
+        this.isDuplicate = true;
         this.colNames.Clear();
         this.colIsPk.Clear();
+        this.colAutoIncCandidate.Clear();
         this.origValues.Clear();
         this.origNulls.Clear();
 
@@ -65,8 +72,44 @@ public class RowEditorDialog {
             int colCount = res.ColumnCount();
             for (int c = 0; c < colCount; c = c + 1) {
                 string cn = res.GetColumnName(c);
+                ColumnMeta cm = this.FindColumnMeta(cn);
+                bool pk = cm != null ? cm.primaryKey : false;
+                bool autoPk = RowEditorDialog.LooksAutoIncrementPk(cm);
                 this.colNames.Add(cn);
-                this.colIsPk.Add(this.IsPrimaryKey(cn));
+                this.colIsPk.Add(pk);
+                this.colAutoIncCandidate.Add(autoPk);
+
+                bool isN = src != null ? src.IsCellNull(rowIndex, c) : res.IsNull(rowIndex, c);
+                string raw = src != null ? src.RawValue(rowIndex, c) : (isN ? "" : res.GetString(rowIndex, c));
+                if (autoPk) {
+                    this.origNulls.Add(false);
+                    this.origValues.Add("");
+                } else {
+                    this.origNulls.Add(isN);
+                    this.origValues.Add(raw);
+                }
+            }
+        }
+        this.BuildAndShow("复制并新增行 · " + (this.tableMeta != null ? this.tableMeta.name : ""));
+    }
+
+    public void OpenEdit(DbResult res, int rowIndex) {
+        this.isInsert = false;
+        this.isDuplicate = false;
+        this.colNames.Clear();
+        this.colIsPk.Clear();
+        this.colAutoIncCandidate.Clear();
+        this.origValues.Clear();
+        this.origNulls.Clear();
+
+        if (res != null && rowIndex >= 0 && rowIndex < res.RowCount()) {
+            int colCount = res.ColumnCount();
+            for (int c = 0; c < colCount; c = c + 1) {
+                string cn = res.GetColumnName(c);
+                ColumnMeta cm = this.FindColumnMeta(cn);
+                this.colNames.Add(cn);
+                this.colIsPk.Add(cm != null && cm.primaryKey);
+                this.colAutoIncCandidate.Add(RowEditorDialog.LooksAutoIncrementPk(cm));
                 bool isN = res.IsNull(rowIndex, c);
                 this.origNulls.Add(isN);
                 this.origValues.Add(isN ? "" : res.GetString(rowIndex, c));
@@ -75,33 +118,35 @@ public class RowEditorDialog {
         this.BuildAndShow("编辑数据行 #" + Convert.ToString(rowIndex + 1) + " · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
-    bool IsPrimaryKey(string colName) {
-        if (this.tableMeta == null || colName == null) { return false; }
+    ColumnMeta FindColumnMeta(string colName) {
+        if (this.tableMeta == null || colName == null) { return null; }
         string low = colName.ToLower();
         for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
-            if (this.tableMeta.columns[i].primaryKey && this.tableMeta.columns[i].name.ToLower() == low) {
-                return true;
+            if (this.tableMeta.columns[i].name.ToLower() == low) {
+                return this.tableMeta.columns[i];
             }
         }
-        return false;
+        return null;
+    }
+
+    public static bool LooksAutoIncrementPk(ColumnMeta c) {
+        if (c == null || !c.primaryKey) { return false; }
+        string dt = c.dataType != null ? c.dataType.ToUpper() : "";
+        if (dt.Length == 0) { return c.name.ToLower() == "id"; }
+        return dt.IndexOf("INT", 0) >= 0 || dt.IndexOf("SERIAL", 0) >= 0 || dt.IndexOf("IDENTITY", 0) >= 0;
     }
 
     string ColumnTypeHint(string colName) {
-        if (this.tableMeta == null || colName == null) { return ""; }
-        string low = colName.ToLower();
-        for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
-            ColumnMeta c = this.tableMeta.columns[i];
-            if (c.name.ToLower() == low) {
-                return c.dataType + (c.primaryKey ? " PK" : "");
-            }
-        }
-        return "";
+        ColumnMeta c = this.FindColumnMeta(colName);
+        if (c == null) { return ""; }
+        return c.dataType + (c.primaryKey ? " PK" : "");
     }
 
     void BuildAndShow(string title) {
         this.valueInputs.Clear();
         this.nullChecks.Clear();
         this.modal = new Modal(title);
+        this.modal.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
@@ -117,7 +162,7 @@ public class RowEditorDialog {
             Label lbl = new Label(hint.Length > 0 ? (cn + " (" + hint + ")") : cn);
             lbl.AddClass("db-crud-label");
 
-            string ph = this.isInsert && this.colIsPk[i] ? "留空由数据库自增" : "输入值";
+            string ph = (this.isInsert && this.colIsPk[i]) ? "留空自动生成/自增，或手动填写新主键" : "输入字段值";
             Input inp = new Input(ph);
             inp.SetText(this.origValues[i]);
             inp.Disabled.Set(this.origNulls[i]);
@@ -142,7 +187,10 @@ public class RowEditorDialog {
         }
         body.Add(fields);
 
-        this.statusLabel = new Label("所有写入均采用参数化绑定，自动防注入。");
+        string tip = this.isDuplicate
+            ? "已从选中行克隆全部字段（整型自增主键已自动清空；若表含唯一索引字段如编号/邮箱，微调后点击确认插入）。"
+            : "所有写入均采用参数化绑定，自动防注入。";
+        this.statusLabel = new Label(tip);
         this.statusLabel.AddClass("db-muted");
         this.statusLabel.wrap = true;
         body.Add(this.statusLabel);
@@ -170,7 +218,6 @@ public class RowEditorDialog {
             for (int i = 0; i < this.colNames.Count; i = i + 1) {
                 string txt = this.valueInputs[i].GetText();
                 bool isN = this.nullChecks[i].IsChecked();
-                // 新增行时，若主键留空且未勾选 NULL，则跳过该列交由数据库自增
                 if (this.colIsPk[i] && !isN && txt.Trim().Length == 0) {
                     continue;
                 }

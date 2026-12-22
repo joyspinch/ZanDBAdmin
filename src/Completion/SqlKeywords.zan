@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace ZanDBAdmin;
 
-// 确定性 SQL 词库：ANSI SQL 关键字 + 各方言专属关键字/函数 + 常用语句模板片段。
+// 确定性 SQL 词库：ANSI SQL 关键字 + 各方言专属关键字/函数 + 带精准光标落点 ($0) 的常用模板片段。
 public class SqlKeywords {
     public static List<string> AnsiKeywords() {
         List<string> kw = new List<string>();
@@ -25,6 +25,18 @@ public class SqlKeywords {
         kw.Add("PRIMARY KEY"); kw.Add("FOREIGN KEY"); kw.Add("REFERENCES");
         kw.Add("UNIQUE"); kw.Add("NOT NULL"); kw.Add("DEFAULT"); kw.Add("CHECK");
         kw.Add("EXPLAIN"); kw.Add("CAST"); kw.Add("OVER"); kw.Add("PARTITION BY");
+        return kw;
+    }
+
+    // 表名就位后的高频后续子句（支持鼠标连点丝滑推进查询构建）
+    public static List<string> PostTableClauses() {
+        List<string> kw = new List<string>();
+        kw.Add("WHERE");
+        kw.Add("ORDER BY");
+        kw.Add("LIMIT");
+        kw.Add("JOIN");
+        kw.Add("LEFT JOIN");
+        kw.Add("GROUP BY");
         return kw;
     }
 
@@ -65,75 +77,74 @@ public class SqlKeywords {
 
     public static List<CompletionItem> DialectFunctions(int engine) {
         List<CompletionItem> fns = new List<CompletionItem>();
-        // 通用聚合与窗口函数
         fns.Add(new CompletionItem("COUNT()", "COUNT(*)", CompletionItem.KindFunction, "聚合计数", 0));
-        fns.Add(new CompletionItem("SUM()", "SUM()", CompletionItem.KindFunction, "聚合求和", 0));
-        fns.Add(new CompletionItem("AVG()", "AVG()", CompletionItem.KindFunction, "聚合均值", 0));
-        fns.Add(new CompletionItem("MIN()", "MIN()", CompletionItem.KindFunction, "最小值", 0));
-        fns.Add(new CompletionItem("MAX()", "MAX()", CompletionItem.KindFunction, "最大值", 0));
-        fns.Add(new CompletionItem("COALESCE()", "COALESCE(, )", CompletionItem.KindFunction, "返回首个非空值", 0));
-        fns.Add(new CompletionItem("NULLIF()", "NULLIF(, )", CompletionItem.KindFunction, "相等时返回 NULL", 0));
-        fns.Add(new CompletionItem("LOWER()", "LOWER()", CompletionItem.KindFunction, "转小写", 0));
-        fns.Add(new CompletionItem("UPPER()", "UPPER()", CompletionItem.KindFunction, "转大写", 0));
-        fns.Add(new CompletionItem("TRIM()", "TRIM()", CompletionItem.KindFunction, "去首尾空白", 0));
-        fns.Add(new CompletionItem("LENGTH()", "LENGTH()", CompletionItem.KindFunction, "字符串长度", 0));
-        fns.Add(new CompletionItem("SUBSTR()", "SUBSTR(, 1, )", CompletionItem.KindFunction, "截取子串", 0));
-        fns.Add(new CompletionItem("REPLACE()", "REPLACE(, '', '')", CompletionItem.KindFunction, "替换子串", 0));
-        fns.Add(new CompletionItem("ROUND()", "ROUND(, 2)", CompletionItem.KindFunction, "四舍五入", 0));
-        fns.Add(new CompletionItem("ABS()", "ABS()", CompletionItem.KindFunction, "绝对值", 0));
-        fns.Add(new CompletionItem("ROW_NUMBER()", "ROW_NUMBER() OVER (ORDER BY )", CompletionItem.KindFunction, "窗口行号", 0));
-        fns.Add(new CompletionItem("RANK()", "RANK() OVER (ORDER BY )", CompletionItem.KindFunction, "窗口排名", 0));
-        fns.Add(new CompletionItem("DENSE_RANK()", "DENSE_RANK() OVER (ORDER BY )", CompletionItem.KindFunction, "稠密排名", 0));
-        fns.Add(new CompletionItem("LAG()", "LAG(, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "前一行值", 0));
-        fns.Add(new CompletionItem("LEAD()", "LEAD(, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "后一行值", 0));
+        fns.Add(new CompletionItem("SUM()", "SUM($0)", CompletionItem.KindFunction, "聚合求和", 0));
+        fns.Add(new CompletionItem("AVG()", "AVG($0)", CompletionItem.KindFunction, "聚合均值", 0));
+        fns.Add(new CompletionItem("MIN()", "MIN($0)", CompletionItem.KindFunction, "最小值", 0));
+        fns.Add(new CompletionItem("MAX()", "MAX($0)", CompletionItem.KindFunction, "最大值", 0));
+        fns.Add(new CompletionItem("COALESCE()", "COALESCE($0, '')", CompletionItem.KindFunction, "返回首个非空值", 0));
+        fns.Add(new CompletionItem("NULLIF()", "NULLIF($0, '')", CompletionItem.KindFunction, "相等时返回 NULL", 0));
+        fns.Add(new CompletionItem("LOWER()", "LOWER($0)", CompletionItem.KindFunction, "转小写", 0));
+        fns.Add(new CompletionItem("UPPER()", "UPPER($0)", CompletionItem.KindFunction, "转大写", 0));
+        fns.Add(new CompletionItem("TRIM()", "TRIM($0)", CompletionItem.KindFunction, "去首尾空白", 0));
+        fns.Add(new CompletionItem("LENGTH()", "LENGTH($0)", CompletionItem.KindFunction, "字符串长度", 0));
+        fns.Add(new CompletionItem("SUBSTR()", "SUBSTR($0, 1, 10)", CompletionItem.KindFunction, "截取子串", 0));
+        fns.Add(new CompletionItem("REPLACE()", "REPLACE($0, '', '')", CompletionItem.KindFunction, "替换子串", 0));
+        fns.Add(new CompletionItem("ROUND()", "ROUND($0, 2)", CompletionItem.KindFunction, "四舍五入", 0));
+        fns.Add(new CompletionItem("ABS()", "ABS($0)", CompletionItem.KindFunction, "绝对值", 0));
+        fns.Add(new CompletionItem("ROW_NUMBER()", "ROW_NUMBER() OVER (ORDER BY $0)", CompletionItem.KindFunction, "窗口行号", 0));
+        fns.Add(new CompletionItem("RANK()", "RANK() OVER (ORDER BY $0)", CompletionItem.KindFunction, "窗口排名", 0));
+        fns.Add(new CompletionItem("DENSE_RANK()", "DENSE_RANK() OVER (ORDER BY $0)", CompletionItem.KindFunction, "稠密排名", 0));
+        fns.Add(new CompletionItem("LAG()", "LAG($0, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "前一行值", 0));
+        fns.Add(new CompletionItem("LEAD()", "LEAD($0, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "后一行值", 0));
 
         if (engine == EngineKind.SQLite) {
-            fns.Add(new CompletionItem("datetime()", "datetime(, 'unixepoch')", CompletionItem.KindFunction, "SQLite 时间格式化", 0));
-            fns.Add(new CompletionItem("strftime()", "strftime('%Y-%m-%d %H:%M:%S', )", CompletionItem.KindFunction, "SQLite 自定义时间格式", 0));
-            fns.Add(new CompletionItem("json_extract()", "json_extract(, '$.')", CompletionItem.KindFunction, "SQLite JSON 取值", 0));
-            fns.Add(new CompletionItem("group_concat()", "group_concat(, ', ')", CompletionItem.KindFunction, "SQLite 分组拼接", 0));
-            fns.Add(new CompletionItem("ifnull()", "ifnull(, )", CompletionItem.KindFunction, "SQLite 空值回退", 0));
+            fns.Add(new CompletionItem("datetime()", "datetime($0, 'unixepoch')", CompletionItem.KindFunction, "SQLite 时间格式化", 0));
+            fns.Add(new CompletionItem("strftime()", "strftime('%Y-%m-%d %H:%M:%S', $0)", CompletionItem.KindFunction, "SQLite 自定义时间格式", 0));
+            fns.Add(new CompletionItem("json_extract()", "json_extract($0, '$.')", CompletionItem.KindFunction, "SQLite JSON 取值", 0));
+            fns.Add(new CompletionItem("group_concat()", "group_concat($0, ', ')", CompletionItem.KindFunction, "SQLite 分组拼接", 0));
+            fns.Add(new CompletionItem("ifnull()", "ifnull($0, '')", CompletionItem.KindFunction, "SQLite 空值回退", 0));
             fns.Add(new CompletionItem("sqlite_version()", "sqlite_version()", CompletionItem.KindFunction, "SQLite 版本", 0));
         } else if (EngineKind.IsMySqlFamily(engine)) {
             fns.Add(new CompletionItem("NOW()", "NOW()", CompletionItem.KindFunction, "MySQL 当前时间", 0));
-            fns.Add(new CompletionItem("DATE_FORMAT()", "DATE_FORMAT(, '%Y-%m-%d %H:%i:%s')", CompletionItem.KindFunction, "MySQL 日期格式化", 0));
-            fns.Add(new CompletionItem("IFNULL()", "IFNULL(, )", CompletionItem.KindFunction, "MySQL 空值回退", 0));
-            fns.Add(new CompletionItem("GROUP_CONCAT()", "GROUP_CONCAT( SEPARATOR ', ')", CompletionItem.KindFunction, "MySQL 分组拼接", 0));
-            fns.Add(new CompletionItem("JSON_EXTRACT()", "JSON_EXTRACT(, '$.')", CompletionItem.KindFunction, "MySQL JSON 取值", 0));
-            fns.Add(new CompletionItem("CONCAT()", "CONCAT(, )", CompletionItem.KindFunction, "MySQL 字符串拼接", 0));
+            fns.Add(new CompletionItem("DATE_FORMAT()", "DATE_FORMAT($0, '%Y-%m-%d %H:%i:%s')", CompletionItem.KindFunction, "MySQL 日期格式化", 0));
+            fns.Add(new CompletionItem("IFNULL()", "IFNULL($0, '')", CompletionItem.KindFunction, "MySQL 空值回退", 0));
+            fns.Add(new CompletionItem("GROUP_CONCAT()", "GROUP_CONCAT($0 SEPARATOR ', ')", CompletionItem.KindFunction, "MySQL 分组拼接", 0));
+            fns.Add(new CompletionItem("JSON_EXTRACT()", "JSON_EXTRACT($0, '$.')", CompletionItem.KindFunction, "MySQL JSON 取值", 0));
+            fns.Add(new CompletionItem("CONCAT()", "CONCAT($0, '')", CompletionItem.KindFunction, "MySQL 字符串拼接", 0));
         } else if (EngineKind.IsPgFamily(engine)) {
             fns.Add(new CompletionItem("NOW()", "NOW()", CompletionItem.KindFunction, "PG 当前时间戳", 0));
-            fns.Add(new CompletionItem("DATE_TRUNC()", "DATE_TRUNC('day', )", CompletionItem.KindFunction, "PG 时间截断", 0));
-            fns.Add(new CompletionItem("STRING_AGG()", "STRING_AGG(, ', ')", CompletionItem.KindFunction, "PG 分组拼接", 0));
-            fns.Add(new CompletionItem("JSONB_AGG()", "JSONB_AGG()", CompletionItem.KindFunction, "PG JSONB 聚合", 0));
-            fns.Add(new CompletionItem("TO_CHAR()", "TO_CHAR(, 'YYYY-MM-DD HH24:MI:SS')", CompletionItem.KindFunction, "PG 格式化输出", 0));
+            fns.Add(new CompletionItem("DATE_TRUNC()", "DATE_TRUNC('day', $0)", CompletionItem.KindFunction, "PG 时间截断", 0));
+            fns.Add(new CompletionItem("STRING_AGG()", "STRING_AGG($0, ', ')", CompletionItem.KindFunction, "PG 分组拼接", 0));
+            fns.Add(new CompletionItem("JSONB_AGG()", "JSONB_AGG($0)", CompletionItem.KindFunction, "PG JSONB 聚合", 0));
+            fns.Add(new CompletionItem("TO_CHAR()", "TO_CHAR($0, 'YYYY-MM-DD HH24:MI:SS')", CompletionItem.KindFunction, "PG 格式化输出", 0));
             fns.Add(new CompletionItem("GENERATE_SERIES()", "GENERATE_SERIES(1, 10)", CompletionItem.KindFunction, "PG 序列生成", 0));
         } else if (engine == EngineKind.SqlServer) {
             fns.Add(new CompletionItem("GETDATE()", "GETDATE()", CompletionItem.KindFunction, "MSSQL 当前时间", 0));
-            fns.Add(new CompletionItem("ISNULL()", "ISNULL(, )", CompletionItem.KindFunction, "MSSQL 空值回退", 0));
+            fns.Add(new CompletionItem("ISNULL()", "ISNULL($0, '')", CompletionItem.KindFunction, "MSSQL 空值回退", 0));
             fns.Add(new CompletionItem("DATEADD()", "DATEADD(day, -7, GETDATE())", CompletionItem.KindFunction, "MSSQL 日期偏移", 0));
-            fns.Add(new CompletionItem("DATEDIFF()", "DATEDIFF(day, , GETDATE())", CompletionItem.KindFunction, "MSSQL 日期差", 0));
-            fns.Add(new CompletionItem("STRING_AGG()", "STRING_AGG(, ', ')", CompletionItem.KindFunction, "MSSQL 分组拼接", 0));
+            fns.Add(new CompletionItem("DATEDIFF()", "DATEDIFF(day, $0, GETDATE())", CompletionItem.KindFunction, "MSSQL 日期差", 0));
+            fns.Add(new CompletionItem("STRING_AGG()", "STRING_AGG($0, ', ')", CompletionItem.KindFunction, "MSSQL 分组拼接", 0));
         } else if (engine == EngineKind.TDengine) {
-            fns.Add(new CompletionItem("FIRST()", "FIRST()", CompletionItem.KindFunction, "TDengine 首条记录", 0));
-            fns.Add(new CompletionItem("LAST()", "LAST()", CompletionItem.KindFunction, "TDengine 末条记录", 0));
-            fns.Add(new CompletionItem("SPREAD()", "SPREAD()", CompletionItem.KindFunction, "TDengine 极差", 0));
-            fns.Add(new CompletionItem("TWA()", "TWA()", CompletionItem.KindFunction, "TDengine 时间加权均值", 0));
+            fns.Add(new CompletionItem("FIRST()", "FIRST($0)", CompletionItem.KindFunction, "TDengine 首条记录", 0));
+            fns.Add(new CompletionItem("LAST()", "LAST($0)", CompletionItem.KindFunction, "TDengine 末条记录", 0));
+            fns.Add(new CompletionItem("SPREAD()", "SPREAD($0)", CompletionItem.KindFunction, "TDengine 极差", 0));
+            fns.Add(new CompletionItem("TWA()", "TWA($0)", CompletionItem.KindFunction, "TDengine 时间加权均值", 0));
         }
         return fns;
     }
 
     public static List<CompletionItem> Snippets(int engine) {
         List<CompletionItem> s = new List<CompletionItem>();
-        s.Add(new CompletionItem("sel (SELECT * FROM)", "SELECT * FROM  LIMIT 100;", CompletionItem.KindSnippet, "快速查询模板", 0));
-        s.Add(new CompletionItem("selc (SELECT COUNT)", "SELECT COUNT(*) AS total FROM ;", CompletionItem.KindSnippet, "统计行数模板", 0));
-        s.Add(new CompletionItem("selg (GROUP BY)", "SELECT col, COUNT(*) AS cnt FROM  GROUP BY col ORDER BY cnt DESC LIMIT 50;", CompletionItem.KindSnippet, "分组统计模板", 0));
-        s.Add(new CompletionItem("selj (LEFT JOIN)", "SELECT a.*, b.* FROM table_a a LEFT JOIN table_b b ON a.id = b.a_id LIMIT 100;", CompletionItem.KindSnippet, "关联查询模板", 0));
-        s.Add(new CompletionItem("ins (INSERT INTO)", "INSERT INTO table_name (col1, col2) VALUES ('val1', 'val2');", CompletionItem.KindSnippet, "插入数据模板", 0));
-        s.Add(new CompletionItem("upd (UPDATE SET)", "UPDATE table_name SET col1 = 'val' WHERE id = 1;", CompletionItem.KindSnippet, "更新数据模板", 0));
         if (engine == EngineKind.SqlServer) {
-            s.Add(new CompletionItem("top (SELECT TOP)", "SELECT TOP 100 * FROM ;", CompletionItem.KindSnippet, "SQL Server 前 N 行", 0));
+            s.Add(new CompletionItem("top (SELECT TOP 100)", "SELECT TOP 100 *\nFROM $0;", CompletionItem.KindSnippet, "查询前 100 行模板", 0));
+        } else {
+            s.Add(new CompletionItem("sel (SELECT * FROM)", "SELECT *\nFROM $0\nLIMIT 100;", CompletionItem.KindSnippet, "查询前 100 行模板", 0));
         }
+        s.Add(new CompletionItem("selc (SELECT COUNT)", "SELECT COUNT(*) AS total\nFROM $0;", CompletionItem.KindSnippet, "统计行数模板", 0));
+        s.Add(new CompletionItem("selw (SELECT WHERE)", "SELECT *\nFROM $0\nWHERE id = 1;", CompletionItem.KindSnippet, "条件查询模板", 0));
+        s.Add(new CompletionItem("ins (INSERT INTO)", "INSERT INTO $0 (col1, col2)\nVALUES ('val1', 'val2');", CompletionItem.KindSnippet, "插入数据模板", 0));
+        s.Add(new CompletionItem("upd (UPDATE SET)", "UPDATE $0\nSET col1 = 'val'\nWHERE id = 1;", CompletionItem.KindSnippet, "更新数据模板", 0));
         return s;
     }
 }

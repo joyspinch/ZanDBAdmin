@@ -4,18 +4,18 @@ using System.IO;
 using System.Text;
 using Zan.Data;
 using Zan.Gui;
+using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 商业级多标签页 SQL/Redis 编辑器、智能多类型 Redis Key 检视、SQL 格式化、Tab 首项高亮补全与历史回填分片。
+// MainWindow 多标签页查询编辑器（内置目标连接快切下拉框 + 防错乱确定性智能补全 + 一键清空/复制 SQL + 全功能历史记录检索/运行/删除/清空）。
 public partial class MainWindow {
     Panel BuildQueryPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
-        // 紧凑一体式查询页头：左多标签页（查询 1 | 查询 2 + ×），右执行 / EXPLAIN / 格式化 / 导出
         Flex headerRow = Flex.Row().Between().AlignCenter();
         headerRow.AddClass("db-bar");
 
@@ -30,18 +30,42 @@ public partial class MainWindow {
             }
         });
         Button btnNewTab = new Button("+").Ghost().Small();
-        btnNewTab.Tip = "Cmd/Ctrl+T 新建查询标签页";
+        btnNewTab.Tip = "Cmd/Ctrl+T 新建空白查询标签页";
         btnNewTab.Click.Add(() => { this.AddNewQueryTab(""); });
+        Button btnCopySql = new Button("复制").Ghost().Small();
+        btnCopySql.Tip = "复制当前编辑器全部语句";
+        btnCopySql.Click.Add(() => {
+            NativeClipboard.SetText(this.sqlEditor.GetText());
+            Toast.Show(this.app, "已复制编辑器语句");
+        });
+        Button btnClearSql = new Button("清空").Ghost().Small();
+        btnClearSql.Tip = "清空当前编辑器内容";
+        btnClearSql.Click.Add(() => {
+            this.sqlEditor.SetText("");
+            this.sqlEditor.cursorPos = 0;
+            this.sqlEditor.ClampCursor();
+            this.SaveCurrentQueryTabState();
+            this.sqlEditor.Focus();
+            this.RefreshCompletions();
+        });
         Button btnCloseTab = new Button("×").Ghost().Small();
         btnCloseTab.Tip = "关闭当前查询标签页";
         btnCloseTab.Click.Add(() => { this.CloseCurrentQueryTab(); });
 
         tabGroup.Add(this.querySubTabs);
         tabGroup.Add(btnNewTab);
+        tabGroup.Add(btnCopySql);
+        tabGroup.Add(btnClearSql);
         tabGroup.Add(btnCloseTab);
 
         Flex actGroup = Flex.Row().AlignCenter();
         actGroup.AddClass("db-subbar");
+
+        // 查询工具栏内置目标活跃连接直选框（多库切换无需回左侧树翻找）
+        this.queryConnSelect = SelectBox.FromOptions(new List<string>(), "执行连接");
+        this.queryConnSelect.InlineStyle("min-width: 176px;");
+        this.queryConnSelect.SetShown(false);
+        this.queryConnSelect.Change.Add(() => { this.OnQueryConnSelectChanged(); });
 
         this.btnRunQuery = new Button("运行当前").Primary().Small();
         this.btnRunQuery.Icon = "play";
@@ -67,6 +91,7 @@ public partial class MainWindow {
         this.btnExportSql = new Button("SQL").Ghost().Small();
         this.btnExportSql.Click.Add(() => { this.ExportResult("sql", this.lastQueryResult, "query_result"); });
 
+        actGroup.Add(this.queryConnSelect);
         actGroup.Add(this.btnRunQuery);
         actGroup.Add(this.btnRunAllQuery);
         actGroup.Add(this.btnExplainQuery);
@@ -79,7 +104,6 @@ public partial class MainWindow {
         headerRow.Add(actGroup);
         pane.Add(headerRow);
 
-        // 垂直可拖拽 SplitPanel：上区编辑与确定性自动补全条，下区状态与结果集表格
         SplitPanel vSplit = new SplitPanel(1, 224);
         vSplit.Grow();
 
@@ -87,12 +111,16 @@ public partial class MainWindow {
         topBox.AddClass("db-pane");
         topBox.Grow();
 
-        this.sqlEditor = new TextArea("输入 SQL 或 Redis 命令（Cmd/Ctrl+Enter 运行，Tab 采纳高亮候选）...");
+        this.sqlEditor = new TextArea("输入 SQL 或 Redis 命令（Cmd/Ctrl+Enter 运行，Tab 或点击候选词连续构建查询）...");
         this.sqlEditor.AddClass("db-editor");
         this.sqlEditor.Grow();
         this.sqlEditor.Change.Add(() => {
             this.SaveCurrentQueryTabState();
             this.RefreshCompletions();
+        });
+        this.sqlEditor.Click.Add(() => {
+            this.SaveCurrentQueryTabState();
+            this.ScheduleCompletionRefresh();
         });
         topBox.Add(this.sqlEditor);
 
@@ -124,16 +152,64 @@ public partial class MainWindow {
         vSplit.Second().Add(bottomBox);
         pane.Add(vSplit);
 
-        // 初始化默认查询标签页
         string sampleSql = "SELECT o.order_no, u.username, u.city, o.status, o.total_cents\nFROM orders o\nJOIN users u ON o.user_id = u.id\nORDER BY o.id DESC\nLIMIT 50;";
         this.queryTabs.Clear();
-        this.queryTabs.Add(new QueryTabModel("查询 1", sampleSql));
+        QueryTabModel firstTab = new QueryTabModel("查询 1", sampleSql);
+        firstTab.cursorPos = sampleSql.Length;
+        this.queryTabs.Add(firstTab);
         this.nextQueryTabSeq = 2;
         this.activeQueryTabIdx = 0;
         this.RebuildQueryTabOptions();
         this.sqlEditor.SetText(sampleSql);
+        this.sqlEditor.cursorPos = sampleSql.Length;
+        this.sqlEditor.ClampCursor();
 
         return pane;
+    }
+
+    void RefreshQueryConnSelector() {
+        if (this.queryConnSelect == null) { return; }
+        this.suppressQueryConnSwitch = true;
+        this.queryConnIds.Clear();
+        this.queryConnSelect.ClearOptions();
+
+        List<DbSession> open = this.sessionMgr.ConnectedSessions();
+        if (open.Count <= 1) {
+            this.queryConnSelect.SetShown(false);
+            this.suppressQueryConnSwitch = false;
+            return;
+        }
+        int activeIdx = 0;
+        for (int i = 0; i < open.Count; i = i + 1) {
+            DbSession s = open[i];
+            this.queryConnIds.Add(s.profile.id);
+            this.queryConnSelect.AddOption("[" + EngineKind.ShortBadge(s.profile.engine) + "] " + s.profile.name);
+            if (s.profile.id == this.sessionMgr.activeId) {
+                activeIdx = i;
+            }
+        }
+        this.queryConnSelect.SetIndex(activeIdx);
+        this.queryConnSelect.SetShown(true);
+        this.suppressQueryConnSwitch = false;
+    }
+
+    void OnQueryConnSelectChanged() {
+        if (this.suppressQueryConnSwitch || this.queryConnSelect == null) { return; }
+        int idx = this.queryConnSelect.SelectedIndex;
+        if (idx < 0 || idx >= this.queryConnIds.Count) { return; }
+        string cid = this.queryConnIds[idx];
+        if (cid != this.sessionMgr.activeId) {
+            this.selectedProfileId = cid;
+            this.sessionMgr.SetActive(cid);
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            this.RefreshCompletions();
+            DbSession act = this.ActiveSession();
+            if (act != null) {
+                Toast.Show(this.app, "当前查询连接已切换为：" + act.profile.name);
+                this.SetStatus("当前查询连接：" + act.profile.name);
+            }
+        }
     }
 
     Panel BuildHistoryPane() {
@@ -141,12 +217,43 @@ public partial class MainWindow {
         pane.AddClass("db-pane");
         pane.Grow();
 
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-filter-strip");
+
+        this.historySearchInput = new Input("搜索历史 SQL 或 Redis 命令...");
+        this.historySearchInput.Clearable = true;
+        this.historySearchInput.Grow();
+        this.historySearchInput.Change.Add(() => { this.RebuildHistoryView(); });
+
+        Flex right = Flex.Row().AlignCenter();
+        right.AddClass("db-subbar");
+        this.historyCountLabel = new Label("共 0 条");
+        this.historyCountLabel.AddClass("db-muted");
+
+        this.btnClearHistory = new Button("清空全部历史").Ghost().Small();
+        this.btnClearHistory.Click.Add(() => { this.PromptClearAllHistory(); });
+
+        right.Add(this.historyCountLabel);
+        right.Add(this.btnClearHistory);
+
+        bar.Add(this.historySearchInput);
+        bar.Add(right);
+        pane.Add(bar);
+
         this.historyScroll = new ScrollColumn();
         this.historyScroll.AddClass("db-history-scroll");
         this.historyScroll.Grow();
         pane.Add(this.historyScroll);
 
         return pane;
+    }
+
+    public void ScheduleCompletionRefresh() {
+        if (this.app == null) { return; }
+        this.app.TryPost(() => {
+            this.SaveCurrentQueryTabState();
+            this.RefreshCompletions();
+        });
     }
 
     void SaveCurrentQueryTabState() {
@@ -173,7 +280,9 @@ public partial class MainWindow {
         this.SaveCurrentQueryTabState();
         string title = "查询 " + Convert.ToString(this.nextQueryTabSeq);
         this.nextQueryTabSeq = this.nextQueryTabSeq + 1;
-        QueryTabModel m = new QueryTabModel(title, initialSql != null ? initialSql : "");
+        string initText = initialSql != null ? initialSql : "";
+        QueryTabModel m = new QueryTabModel(title, initText);
+        m.cursorPos = initText.Length;
         this.queryTabs.Add(m);
         this.activeQueryTabIdx = this.queryTabs.Count - 1;
         this.RebuildQueryTabOptions();
@@ -183,6 +292,8 @@ public partial class MainWindow {
     void CloseCurrentQueryTab() {
         if (this.queryTabs.Count <= 1) {
             this.sqlEditor.SetText("");
+            this.sqlEditor.cursorPos = 0;
+            this.sqlEditor.ClampCursor();
             this.SaveCurrentQueryTabState();
             this.RefreshCompletions();
             return;
@@ -205,8 +316,13 @@ public partial class MainWindow {
     void ApplyActiveQueryTabToView() {
         if (this.activeQueryTabIdx < 0 || this.activeQueryTabIdx >= this.queryTabs.Count) { return; }
         QueryTabModel cur = this.queryTabs[this.activeQueryTabIdx];
-        this.sqlEditor.SetText(cur.sql);
-        this.sqlEditor.cursorPos = cur.cursorPos;
+        string txt = cur.sql != null ? cur.sql : "";
+        this.sqlEditor.SetText(txt);
+        int targetPos = cur.cursorPos >= 0 && cur.cursorPos <= txt.Length ? cur.cursorPos : txt.Length;
+        this.sqlEditor.cursorPos = targetPos;
+        this.sqlEditor.selAnchor = -1;
+        this.sqlEditor.ClampCursor();
+
         this.queryStatusLabel.Text = cur.statusText;
         this.lastQueryResult = cur.lastResult;
         if (cur.lastResult != null) {
@@ -223,12 +339,14 @@ public partial class MainWindow {
         DbSession sess = this.ActiveSession();
         if (sess == null) { return; }
         if (EngineKind.IsRedis(sess.profile.engine)) {
-            this.sqlEditor.SetText("SCAN 0 MATCH * COUNT 50");
+            string rcmd = "SCAN 0 MATCH * COUNT 50";
+            this.sqlEditor.SetText(rcmd);
+            this.sqlEditor.cursorPos = rcmd.Length;
+            this.sqlEditor.ClampCursor();
             this.SaveCurrentQueryTabState();
         }
     }
 
-    // 智能多类型 Redis Key 检视（自动识别 string/hash/list/set/zset + TTL，彻底告别对非 string key 执行 GET 的 WRONGTYPE 报错）
     void InspectRedisKeyInWorkspace(string connId, string key) {
         this.ActivateConnectionSilent(connId);
         DbSession sess = this.ActiveSession();
@@ -249,6 +367,8 @@ public partial class MainWindow {
             } else if (outcome != null) {
                 if (outcome.sql != null && outcome.sql.Length > 0) {
                     this.sqlEditor.SetText(outcome.sql);
+                    this.sqlEditor.cursorPos = outcome.sql.Length;
+                    this.sqlEditor.ClampCursor();
                     this.SaveCurrentQueryTabState();
                 }
                 this.queryStatusLabel.Text = outcome.SummaryText();
@@ -298,6 +418,8 @@ public partial class MainWindow {
         string formatted = SqlFormatter.Format(this.sqlEditor.GetText());
         if (formatted.Length > 0) {
             this.sqlEditor.SetText(formatted);
+            this.sqlEditor.cursorPos = formatted.Length;
+            this.sqlEditor.ClampCursor();
             this.SaveCurrentQueryTabState();
             Toast.Show(this.app, "已格式化 SQL");
             this.SetStatus("已格式化 SQL");
@@ -309,6 +431,9 @@ public partial class MainWindow {
         if (this.sqlEditor == null || this.acListHost == null) { return; }
         string text = this.sqlEditor.GetText();
         int caret = this.sqlEditor.cursorPos;
+        if (caret < 0) { caret = 0; }
+        if (caret > text.Length) { caret = text.Length; }
+
         DbSession sess = this.ActiveSession();
         int engine = sess != null ? sess.profile.engine : EngineKind.SQLite;
         SchemaCatalog cat = sess != null ? sess.catalog : null;
@@ -338,20 +463,97 @@ public partial class MainWindow {
     }
 
     public void AcceptCompletion(int index) {
-        if (index < 0 || index >= this.currentCompletions.Count) { return; }
+        if (index < 0 || index >= this.currentCompletions.Count || this.sqlEditor == null) { return; }
         CompletionItem item = this.currentCompletions[index];
+
+        this.sqlEditor.ClampCursor();
         string text = this.sqlEditor.GetText();
-        int start = this.acReplaceStart;
-        int end = this.acReplaceEnd;
-        if (start < 0) { start = 0; }
-        if (end > text.Length) { end = text.Length; }
-        if (start > end) { start = end; }
+        int pos = this.sqlEditor.cursorPos;
+        if (pos < 0) { pos = 0; }
+        if (pos > text.Length) { pos = text.Length; }
+
+        DbSession sess = this.ActiveSession();
+        bool isRedis = sess != null && EngineKind.IsRedis(sess.profile.engine);
+
+        int start = pos;
+        int end = pos;
+        if (this.sqlEditor.HasSel()) {
+            start = this.sqlEditor.SelStart();
+            end = this.sqlEditor.SelEnd();
+        } else {
+            while (start > 0 && CompletionEngine.IsWordChar(text[start - 1] & 255, isRedis)) {
+                start = start - 1;
+            }
+        }
 
         string left = start > 0 ? text.Substring(0, start) : "";
         string right = end < text.Length ? text.Substring(end, text.Length - end) : "";
-        string next = left + item.insertText + right;
+
+        string rawIns = item.insertText != null ? item.insertText : item.label;
+        int markerPos = rawIns.IndexOf("$0", 0);
+        string cleanIns = markerPos >= 0
+            ? (rawIns.Substring(0, markerPos) + rawIns.Substring(markerPos + 2, rawIns.Length - markerPos - 2))
+            : rawIns;
+        int caretOffsetInIns = markerPos >= 0 ? markerPos : -1;
+
+        string prefixPad = "";
+        string suffixPad = "";
+
+        if (item.kind == CompletionItem.KindSnippet) {
+            if (left.Trim().Length > 0) {
+                if (left.EndsWith("\n\n")) { prefixPad = ""; }
+                else if (left.EndsWith("\n")) { prefixPad = "\n"; }
+                else { prefixPad = "\n\n"; }
+            }
+            if (right.Trim().Length > 0 && !right.StartsWith("\n")) {
+                suffixPad = "\n";
+            }
+        } else {
+            if (left.Length > 0) {
+                int prevCh = left[left.Length - 1] & 255;
+                if (prevCh == 59) {
+                    prefixPad = "\n";
+                } else if (prevCh > 32 && prevCh != 46 && prevCh != 40) {
+                    prefixPad = " ";
+                }
+            }
+            bool autoTrailSpace = caretOffsetInIns < 0
+                && (item.kind == CompletionItem.KindKeyword
+                    || item.kind == CompletionItem.KindTable
+                    || item.kind == CompletionItem.KindView
+                    || item.kind == CompletionItem.KindColumn
+                    || item.kind == CompletionItem.KindRedisCmd);
+            if (autoTrailSpace) {
+                if (right.Length == 0) {
+                    suffixPad = " ";
+                } else {
+                    int nextCh = right[0] & 255;
+                    if (nextCh == 10 || nextCh == 13
+                        || (nextCh > 32 && nextCh != 46 && nextCh != 44 && nextCh != 59 && nextCh != 41)) {
+                        suffixPad = " ";
+                    }
+                }
+            }
+        }
+
+        string insertedBlock = prefixPad + cleanIns + suffixPad;
+        string next = left + insertedBlock + right;
+
+        int targetCaret = caretOffsetInIns >= 0
+            ? (left.Length + prefixPad.Length + caretOffsetInIns)
+            : (left.Length + insertedBlock.Length);
+        if (caretOffsetInIns < 0 && suffixPad.Length == 0 && right.Length > 0 && (right[0] & 255) == 32
+            && (item.kind == CompletionItem.KindKeyword
+                || item.kind == CompletionItem.KindTable
+                || item.kind == CompletionItem.KindView
+                || item.kind == CompletionItem.KindColumn)) {
+            targetCaret = targetCaret + 1;
+        }
+
         this.sqlEditor.SetText(next);
-        this.sqlEditor.cursorPos = left.Length + item.insertText.Length;
+        this.sqlEditor.cursorPos = targetCaret;
+        this.sqlEditor.selAnchor = -1;
+        this.sqlEditor.ClampCursor();
         this.SaveCurrentQueryTabState();
         this.sqlEditor.Focus();
         this.RefreshCompletions();
@@ -490,31 +692,126 @@ public partial class MainWindow {
         this.app.RequestRedraw();
     }
 
+    // ---- 执行历史检索、一键运行、单条删除、复制与一键清空 ----
+
+    void PromptClearAllHistory() {
+        if (this.queryHistory.Count == 0) {
+            Toast.Show(this.app, "当前没有历史记录可清理");
+            return;
+        }
+        int total = this.queryHistory.Count;
+        this.ConfirmDanger(
+            "确认清空执行历史",
+            "即将清空全部 " + Convert.ToString(total) + " 条 SQL / Redis 执行历史记录，此操作不可撤销。",
+            "确认清空",
+            () => {
+                this.store.ClearHistory(this.queryHistory);
+                this.RebuildHistoryView();
+                Toast.Show(this.app, "已清空全部执行历史");
+                this.SetStatus("已清空全部执行历史");
+                this.app.RequestRedraw();
+            }
+        );
+    }
+
+    void DeleteHistoryAt(int idx) {
+        if (idx >= 0 && idx < this.queryHistory.Count) {
+            this.queryHistory.RemoveAt(idx);
+            this.store.SaveHistory(this.queryHistory);
+            this.RebuildHistoryView();
+            Toast.Show(this.app, "已删除该条历史记录");
+            this.app.RequestRedraw();
+        }
+    }
+
     void RebuildHistoryView() {
         if (this.historyScroll == null) { return; }
         this.ClearHost(this.historyScroll);
-        if (this.queryHistory.Count == 0) {
-            Label empty = new Label("暂无执行历史");
-            empty.AddClass("db-muted");
-            this.historyScroll.Add(empty);
+
+        string q = this.historySearchInput != null ? this.historySearchInput.GetText().Trim().ToLower() : "";
+        int total = this.queryHistory.Count;
+        if (this.btnClearHistory != null) {
+            this.btnClearHistory.Disabled.Set(total == 0);
+        }
+
+        if (total == 0) {
+            if (this.historyCountLabel != null) { this.historyCountLabel.Text = "共 0 条"; }
+            Empty emp = new Empty("暂无执行历史");
+            emp.WithIcon("clock");
+            emp.Description("在查询编辑器中执行的 SQL 与 Redis 命令会自动记录在此，支持检索、一键复跑与清理。");
+            this.historyScroll.Add(emp);
             return;
         }
-        for (int i = 0; i < this.queryHistory.Count; i = i + 1) {
+
+        int matched = 0;
+        for (int i = 0; i < total; i = i + 1) {
             string itemSql = this.queryHistory[i];
+            if (q.Length > 0 && itemSql.ToLower().IndexOf(q, 0) < 0) { continue; }
+            matched = matched + 1;
+
             Flex row = Flex.Row().Between().AlignCenter();
             row.AddClass("db-history-item");
+
             Label lbl = new Label(itemSql);
             lbl.wrap = true;
             lbl.Grow();
-            Button loadBtn = new Button("在新标签打开").Ghost().Small();
-            string captured = itemSql;
-            loadBtn.Click.Add(() => {
-                this.ShowWorkspaceTab(2);
-                this.AddNewQueryTab(captured);
+
+            Flex acts = Flex.Row().AlignCenter();
+            acts.AddClass("db-subbar");
+
+            int histIdx = i;
+            Button runBtn = new Button("立即运行").Primary().Small();
+            runBtn.Click.Add(() => {
+                if (histIdx >= 0 && histIdx < this.queryHistory.Count) {
+                    string s = this.queryHistory[histIdx];
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab(s);
+                    this.ExecuteEditorQuery(false);
+                }
             });
+
+            Button openBtn = new Button("编辑").Ghost().Small();
+            openBtn.Click.Add(() => {
+                if (histIdx >= 0 && histIdx < this.queryHistory.Count) {
+                    string s = this.queryHistory[histIdx];
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab(s);
+                }
+            });
+
+            Button copyBtn = new Button("复制").Ghost().Small();
+            copyBtn.Click.Add(() => {
+                if (histIdx >= 0 && histIdx < this.queryHistory.Count) {
+                    NativeClipboard.SetText(this.queryHistory[histIdx]);
+                    Toast.Show(this.app, "已复制 SQL 到剪贴板");
+                }
+            });
+
+            Button delBtn = new Button("删除").Ghost().Small();
+            delBtn.Click.Add(() => {
+                this.DeleteHistoryAt(histIdx);
+            });
+
+            acts.Add(runBtn);
+            acts.Add(openBtn);
+            acts.Add(copyBtn);
+            acts.Add(delBtn);
+
             row.Add(lbl);
-            row.Add(loadBtn);
+            row.Add(acts);
             this.historyScroll.Add(row);
+        }
+
+        if (this.historyCountLabel != null) {
+            this.historyCountLabel.Text = q.Length > 0
+                ? ("匹配 " + Convert.ToString(matched) + " / 共 " + Convert.ToString(total) + " 条")
+                : ("共 " + Convert.ToString(total) + " 条");
+        }
+        if (matched == 0) {
+            Empty noMatch = new Empty("未找到匹配的历史记录");
+            noMatch.WithIcon("search");
+            noMatch.Description("请尝试更换搜索关键词。");
+            this.historyScroll.Add(noMatch);
         }
     }
 }
