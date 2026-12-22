@@ -53,7 +53,7 @@ public class BrowseChangeSet {
         return this.deletedRows.Contains(row);
     }
 
-    public StagedCellEdit FindCellEdit(int row, int col) {
+    public StagedCellEdit? FindCellEdit(int row, int col) {
         for (int i = 0; i < this.cellEdits.Count; i = i + 1) {
             StagedCellEdit e = this.cellEdits[i];
             if (e.row == row && e.col == col) {
@@ -185,7 +185,7 @@ public class BrowseChangeSet {
             StringBuilder setSb = new StringBuilder();
             int sc = 0;
             for (int c = 0; c < colNames.Count; c = c + 1) {
-                StagedCellEdit ed = this.FindCellEdit(row, c);
+                StagedCellEdit? ed = this.FindCellEdit(row, c);
                 if (ed == null) { continue; }
                 if (sc > 0) { setSb.Append(", "); }
                 setSb.Append(Dialect.QuoteIdentifier(providerId, colNames[c]));

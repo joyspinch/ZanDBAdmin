@@ -50,20 +50,20 @@ public class MonitorAutoTimer : AppLoopParticipant {
 // - 核心指标栏采用标准 `Grid.Of(3)` 严格三等宽列排版；
 // - 本地查询剖析日志表格支持右键一键装入查询编辑器并执行 EXPLAIN 分析。
 public partial class MainWindow {
-    Label monSummaryLabel;
-    SelectBox monAutoSelect;
+    Label? monSummaryLabel = null;
+    SelectBox? monAutoSelect = null;
     int monAutoIntervalMs = 0;
     bool monRefreshing = false;
-    Label kpiConnsVal;
-    Label kpiMemVal;
-    Label kpiHitVal;
-    Label kpiTpsVal;
-    Label kpiLatencyVal;
-    Label kpiSlowVal;
-    Button btnMonRefresh;
-    Tabs monSubTabs;
-    Panel monGridHost;
-    PerfSnapshot lastPerfSnapshot = null;
+    Label? kpiConnsVal = null;
+    Label? kpiMemVal = null;
+    Label? kpiHitVal = null;
+    Label? kpiTpsVal = null;
+    Label? kpiLatencyVal = null;
+    Label? kpiSlowVal = null;
+    Button? btnMonRefresh = null;
+    Tabs? monSubTabs = null;
+    Panel? monGridHost = null;
+    PerfSnapshot? lastPerfSnapshot = null;
 
     public int ActiveMonitorAutoIntervalMs() {
         if (this.currentWorkspaceTab != 3 || this.monAutoIntervalMs <= 0) {
@@ -87,7 +87,7 @@ public partial class MainWindow {
         bar.AddClass("db-toolbar-strip");
 
         this.monSummaryLabel = new Label("点击右侧“采集指标”或开启定时轮询刷新当前活跃数据库运行状态");
-        this.monSummaryLabel.AddClass("db-muted");
+        this.monSummaryLabel!.AddClass("db-muted");
 
         Flex right = Flex.Row().AlignCenter();
         right.AddClass("db-subbar");
@@ -98,17 +98,17 @@ public partial class MainWindow {
         autoOpts.Add("自动 5 秒");
         autoOpts.Add("自动 10 秒");
         this.monAutoSelect = SelectBox.FromOptions(autoOpts, "自动刷新");
-        this.monAutoSelect.InlineStyle("width: 108px; flex-shrink: 0;");
-        this.monAutoSelect.SetIndex(0);
-        this.monAutoSelect.Change.Add(() => {
-            int idx = this.monAutoSelect.SelectedIndex;
+        this.monAutoSelect!.InlineStyle("width: 108px; flex-shrink: 0;");
+        this.monAutoSelect!.SetIndex(0);
+        this.monAutoSelect!.Change.Add(() => {
+            int idx = this.monAutoSelect!.SelectedIndex;
             if (idx == 1) { this.monAutoIntervalMs = 3000; }
             else if (idx == 2) { this.monAutoIntervalMs = 5000; }
             else if (idx == 3) { this.monAutoIntervalMs = 10000; }
             else { this.monAutoIntervalMs = 0; }
             if (this.monAutoIntervalMs > 0) {
                 this.RefreshPerfMonitor();
-                if (this.app != null) { this.app.Wake(); }
+                if (this.app != null) { this.app!.Wake(); }
             }
         });
 
@@ -119,9 +119,9 @@ public partial class MainWindow {
             this.RefreshPerfMonitor();
         });
         this.btnMonRefresh = new Button("采集指标").Primary().Small();
-        this.btnMonRefresh.AddClass("db-no-shrink");
-        this.btnMonRefresh.Icon = "refresh";
-        this.btnMonRefresh.Click.Add(() => { this.RefreshPerfMonitor(); });
+        this.btnMonRefresh!.AddClass("db-no-shrink");
+        this.btnMonRefresh!.Icon = "refresh";
+        this.btnMonRefresh!.Click.Add(() => { this.RefreshPerfMonitor(); });
 
         right.Add(this.monAutoSelect);
         right.Add(btnClearLog);
@@ -144,14 +144,14 @@ public partial class MainWindow {
         pane.Add(kpiGrid);
 
         this.monSubTabs = new Tabs(Tabs.Line());
-        this.monSubTabs.AddClass("db-no-shrink");
-        this.monSubTabs.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志 (右键可 EXPLAIN)";
-        this.monSubTabs.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs.Active()); });
+        this.monSubTabs!.AddClass("db-no-shrink");
+        this.monSubTabs!.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志 (右键可 EXPLAIN)";
+        this.monSubTabs!.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs!.Active()); });
         pane.Add(this.monSubTabs);
 
         this.monGridHost = Panel.Column();
-        this.monGridHost.AddClass("db-grid-host");
-        this.monGridHost.Grow();
+        this.monGridHost!.AddClass("db-grid-host");
+        this.monGridHost!.Grow();
         pane.Add(this.monGridHost);
 
         return pane;
@@ -159,30 +159,30 @@ public partial class MainWindow {
 
     void ShowMonitorSubTab(int idx) {
         if (this.monSubTabs == null) { return; }
-        this.monSubTabs.ActiveIndex.Set(idx);
+        this.monSubTabs!.ActiveIndex.Set(idx);
         this.MountCurrentMonitorGrid(idx);
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     void MountCurrentMonitorGrid(int idx) {
         if (this.lastPerfSnapshot == null || this.monGridHost == null) { return; }
-        DbResult target = null;
-        if (idx == 0) { target = this.lastPerfSnapshot.metricsTable; }
-        else if (idx == 1) { target = this.lastPerfSnapshot.sessionsTable; }
-        else { target = this.lastPerfSnapshot.slowLogTable; }
+        DbResult? target = null;
+        if (idx == 0) { target = this.lastPerfSnapshot!.metricsTable; }
+        else if (idx == 1) { target = this.lastPerfSnapshot!.sessionsTable; }
+        else { target = this.lastPerfSnapshot!.slowLogTable; }
 
         if (target == null) {
-            this.ClearHost(this.monGridHost);
+            this.ClearHost(this.monGridHost!);
             return;
         }
 
         if (idx != 2) {
-            this.MountGrid(this.monGridHost, target, false);
+            this.MountGrid(this.monGridHost!, target, false);
             return;
         }
 
         // 本地查询剖析日志：挂载定制右键菜单，支持一键装入查询编辑器并立即 EXPLAIN 诊断慢 SQL
-        this.ClearHost(this.monGridHost);
+        this.ClearHost(this.monGridHost!);
         List<DataColumn> cols = DbResultRowSource.BuildColumns(target, false);
         DbResultRowSource src = new DbResultRowSource(target);
         DataTableState st = new DataTableState();
@@ -225,7 +225,7 @@ public partial class MainWindow {
         tbl.RowHeightPx = 28;
         tbl.AddClass("db-grid");
         tbl.Grow();
-        this.monGridHost.Add(tbl);
+        this.monGridHost!.Add(tbl);
     }
 
     Label AddKpiCard(Control gridHost, string title) {
@@ -243,21 +243,21 @@ public partial class MainWindow {
 
     void RefreshPerfMonitor() {
         if (this.monRefreshing) { return; }
-        DbSession sess = this.sessionMgr.GetActive();
+        DbSession? sess = this.sessionMgr.GetActive();
         this.monRefreshing = true;
-        this.btnMonRefresh.Disabled.Set(true);
-        this.monSummaryLabel.Text = "正在采集实时性能快照...";
-        this.app.RequestRedraw();
+        this.btnMonRefresh!.Disabled.Set(true);
+        this.monSummaryLabel!.Text = "正在采集实时性能快照...";
+        this.app!.RequestRedraw();
 
-        PerfSnapshot snap = null;
-        this.workQueue.Submit(this.app, () => {
-            snap = this.perfMonitor.CollectSync(sess);
+        PerfSnapshot? snap = null;
+        this.workQueue.Submit(this.app!, () => {
+            snap = this.perfMonitor.CollectSync(sess!);
         }, (Exception ex) => {
             this.monRefreshing = false;
-            this.btnMonRefresh.Disabled.Set(false);
+            this.btnMonRefresh!.Disabled.Set(false);
             if (ex != null) {
-                this.monSummaryLabel.Text = "采集失败: " + ex.Message;
-                this.app.RequestRedraw();
+                this.monSummaryLabel!.Text = "采集失败: " + ex.Message;
+                this.app!.RequestRedraw();
                 return;
             }
             if (snap == null) { return; }
@@ -266,23 +266,23 @@ public partial class MainWindow {
                 ? snap.serverVersion
                 : (snap.engineLabel != null ? snap.engineLabel : "");
             string sumText = snap.statusSummary != null ? snap.statusSummary : "";
-            this.monSummaryLabel.Text = (engineTitle.Length > 0 && sumText.Length > 0)
+            this.monSummaryLabel!.Text = (engineTitle.Length > 0 && sumText.Length > 0)
                 ? (engineTitle + " · " + sumText)
                 : (engineTitle + sumText);
-            this.kpiConnsVal.Text = Convert.ToString(snap.activeConnections);
-            this.kpiMemVal.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
-            this.kpiHitVal.Text = snap.CacheHitText();
-            this.kpiTpsVal.Text = (snap.throughputText != null && snap.throughputText.Length > 0) ? snap.throughputText : "-";
+            this.kpiConnsVal!.Text = Convert.ToString(snap.activeConnections);
+            this.kpiMemVal!.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
+            this.kpiHitVal!.Text = snap.CacheHitText();
+            this.kpiTpsVal!.Text = (snap.throughputText != null && snap.throughputText.Length > 0) ? snap.throughputText : "-";
 
             long avgTenths = (long)(snap.avgLatencyMs * 10.0 + 0.5);
             string avgStr = Convert.ToString(avgTenths / 10L) + "." + Convert.ToString(avgTenths % 10L) + "ms";
-            this.kpiLatencyVal.Text = avgStr + " / " + Convert.ToString(snap.p95LatencyMs) + "ms";
-            this.kpiSlowVal.Text = Convert.ToString(snap.slowQueryCount) + " / " + Convert.ToString(snap.totalQueriesLocal);
+            this.kpiLatencyVal!.Text = avgStr + " / " + Convert.ToString(snap.p95LatencyMs) + "ms";
+            this.kpiSlowVal!.Text = Convert.ToString(snap.slowQueryCount) + " / " + Convert.ToString(snap.totalQueriesLocal);
 
-            int activeSub = this.monSubTabs != null ? this.monSubTabs.Active() : 0;
+            int activeSub = this.monSubTabs != null ? this.monSubTabs!.Active() : 0;
             this.MountCurrentMonitorGrid(activeSub);
             this.SetStatus("性能采集完成 · " + (snap.statusSummary != null ? snap.statusSummary : ""));
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 }

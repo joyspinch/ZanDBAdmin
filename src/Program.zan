@@ -139,13 +139,15 @@ public class Program {
         dstProf.engine = EngineKind.SQLite;
         dstProf.filePath = tmpDir + "/target_migrated.db";
 
-        DbSession src = await mgr.OpenAndActivateAsync(srcProf);
-        DbSession dst = await mgr.OpenAndActivateAsync(dstProf);
-        if (src == null || !src.IsConnected() || dst == null || !dst.IsConnected() || mgr.ConnectedCount() != 2) {
+        DbSession? srcOpt = await mgr.OpenAndActivateAsync(srcProf);
+        DbSession? dstOpt = await mgr.OpenAndActivateAsync(dstProf);
+        if (srcOpt == null || !srcOpt.IsConnected() || dstOpt == null || !dstOpt.IsConnected() || mgr.ConnectedCount() != 2) {
             Console.WriteLine("FAIL: SessionManager expected 2 active sessions");
             mgr.CloseAll();
             return 1;
         }
+        DbSession src = srcOpt;
+        DbSession dst = dstOpt;
         mgr.SetActive(srcProf.id);
         SchemaCatalog cat = src.catalog;
         if (cat.tables.Count < 4 || cat.views.Count < 1) {
@@ -166,7 +168,7 @@ public class Program {
         // 2. 真实 SQL JOIN + 服务端 ORDER BY 排序分页 + 多语句批量执行（多结果集收集）
         QueryOutcome qo = await src.RunCommandAsync(
             "SELECT o.order_no, u.username, o.status, o.total_cents FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.id");
-        if (!qo.ok || qo.result == null || qo.result.RowCount() != 5) {
+        if (!qo.ok || qo.result == null || qo.result!.RowCount() != 5) {
             Console.WriteLine("FAIL: join query expected 5 rows");
             mgr.CloseAll();
             return 1;
@@ -178,8 +180,8 @@ public class Program {
             mgr.CloseAll();
             return 1;
         }
-        int topCents = Convert.ToInt(sortedDesc.result.GetString(0, sortedDesc.result.GetColumnIndex("total_cents")));
-        int lowCents = Convert.ToInt(sortedAsc.result.GetString(0, sortedAsc.result.GetColumnIndex("total_cents")));
+        int topCents = Convert.ToInt(sortedDesc.result!.GetString(0, sortedDesc.result!.GetColumnIndex("total_cents")));
+        int lowCents = Convert.ToInt(sortedAsc.result!.GetString(0, sortedAsc.result!.GetColumnIndex("total_cents")));
         if (topCents <= lowCents) {
             Console.WriteLine("FAIL: BrowseTableSortedAsync DESC vs ASC ordering mismatch");
             mgr.CloseAll();
@@ -215,9 +217,9 @@ public class Program {
         QueryOutcome tab2See = await src.RunTabCommandAsync("qtab-2", "SELECT COUNT(*) FROM users");
         QueryOutcome tab1Rb = await src.TabRollbackTxAsync("qtab-1");
         if (!tab1Ins.ok || !tab1Rb.ok || src.IsTabInTransaction("qtab-1")
-            || tab1See.result.GetLong(0, 0) != usersBaseCount + 1L
+            || tab1See.result!.GetLong(0, 0) != usersBaseCount + 1L
             || browseCountDuringTab1Tx != usersBaseCount
-            || tab2See.result.GetLong(0, 0) != usersBaseCount) {
+            || tab2See.result!.GetLong(0, 0) != usersBaseCount) {
             Console.WriteLine("FAIL: Per-tab physical connection transaction isolation failed");
             mgr.CloseAll();
             return 1;
@@ -245,25 +247,25 @@ public class Program {
         }
         // 验证中断后同一查询槽位依然健康可用
         QueryOutcome afterCancelCheck = await src.RunTabCommandAsync("qtab-cancel", "SELECT COUNT(*) FROM orders");
-        if (!afterCancelCheck.ok || afterCancelCheck.result == null || afterCancelCheck.result.GetLong(0, 0) != 5L) {
+        if (!afterCancelCheck.ok || afterCancelCheck.result == null || afterCancelCheck.result!.GetLong(0, 0) != 5L) {
             Console.WriteLine("FAIL: QueryTabSlot unhealthy after sqlite3_interrupt");
             mgr.CloseAll();
             return 1;
         }
         // 模拟主浏览连接空闲断线（手动关闭底层 sqlConn），验证 BrowseTableSortedAsync 透明自动重连恢复
-        src.sqlConn.Close();
+        src.sqlConn!.Close();
         QueryOutcome autoReconnBrowse = await src.BrowseTableSortedAsync("users", "", "id", false, 10, 0);
-        if (!autoReconnBrowse.ok || autoReconnBrowse.result == null || autoReconnBrowse.result.RowCount() < 4) {
+        if (!autoReconnBrowse.ok || autoReconnBrowse.result == null || autoReconnBrowse.result!.RowCount() < 4) {
             Console.WriteLine("FAIL: BrowseTableSortedAsync transparent auto-reconnect failed");
             mgr.CloseAll();
             return 1;
         }
 
-        string csv = DataExporter.ToCsv(qo.result);
-        string tsv = DataExporter.ToTsv(qo.result);
-        string mdTbl = DataExporter.ToMarkdownTable(qo.result);
-        string json = DataExporter.ToJson(qo.result);
-        string ins = DataExporter.ToSqlInserts(qo.result, "orders", DbProvider.MySQL);
+        string csv = DataExporter.ToCsv(qo.result!);
+        string tsv = DataExporter.ToTsv(qo.result!);
+        string mdTbl = DataExporter.ToMarkdownTable(qo.result!);
+        string json = DataExporter.ToJson(qo.result!);
+        string ins = DataExporter.ToSqlInserts(qo.result!, "orders", DbProvider.MySQL);
         if (csv.IndexOf("ORD-2026-0001", 0) < 0 || tsv.IndexOf("ORD-2026-0001\t", 0) < 0
             || mdTbl.IndexOf("| order_no |", 0) < 0 || mdTbl.IndexOf("---:", 0) < 0
             || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
@@ -284,7 +286,7 @@ public class Program {
         }
 
         // 3. 参数化行级 CRUD + TablePlus 多格草稿预览/单事务原子提交 + 无主键表重复行误改拦截
-        TableMeta usersTbl = cat.FindObject("users");
+        TableMeta usersTbl = cat.FindObject("users")!;
         ColumnMeta idColMeta = usersTbl != null && usersTbl.columns.Count > 0 ? usersTbl.columns[0] : null;
         if (!RowEditorDialog.LooksAutoIncrementPk(idColMeta) || idColMeta.nullable) {
             Console.WriteLine("FAIL: expected users.id to be auto-increment PK and non-nullable");
@@ -306,22 +308,22 @@ public class Program {
 
         // 3.1 TablePlus 多格修改 + 待删除草稿 -> SQL 预览生成 -> 单事务原子提交验证
         QueryOutcome stageBase = await src.RunCommandAsync("SELECT id, username, email, city, tier FROM users ORDER BY id");
-        int newRowPos = stageBase.result.RowCount() - 1;
+        int newRowPos = stageBase.result!.RowCount() - 1;
         BrowseChangeSet stageSet = new BrowseChangeSet();
-        int cityColIdx = stageBase.result.GetColumnIndex("city");
-        int tierColIdx = stageBase.result.GetColumnIndex("tier");
-        stageSet.StageCellEdit(stageBase.result, newRowPos, cityColIdx, "Chongqing", false);
-        stageSet.StageCellEdit(stageBase.result, newRowPos, tierColIdx, "enterprise", false);
-        string previewSql = stageSet.BuildPreviewSql(src.ProviderId(), "users", usersTbl, stageBase.result);
+        int cityColIdx = stageBase.result!.GetColumnIndex("city");
+        int tierColIdx = stageBase.result!.GetColumnIndex("tier");
+        stageSet.StageCellEdit(stageBase.result!, newRowPos, cityColIdx, "Chongqing", false);
+        stageSet.StageCellEdit(stageBase.result!, newRowPos, tierColIdx, "enterprise", false);
+        string previewSql = stageSet.BuildPreviewSql(src.ProviderId(), "users", usersTbl, stageBase.result!);
         if (stageSet.CellEditCount() != 2 || stageSet.TotalOperationCount() != 1
             || previewSql.IndexOf("BEGIN TRANSACTION;", 0) < 0 || previewSql.IndexOf("'Chongqing'", 0) < 0) {
             Console.WriteLine("FAIL: BrowseChangeSet preview SQL generation failed");
             mgr.CloseAll();
             return 1;
         }
-        QueryOutcome commitStage1 = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase.result, stageSet);
+        QueryOutcome commitStage1 = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase.result!, stageSet);
         QueryOutcome verifyStagedUpd = await src.RunCommandAsync("SELECT city, tier FROM users WHERE username = 'crud_test_user'");
-        if (!commitStage1.ok || verifyStagedUpd.result.GetString(0, 0) != "Chongqing" || verifyStagedUpd.result.GetString(0, 1) != "enterprise") {
+        if (!commitStage1.ok || verifyStagedUpd.result!.GetString(0, 0) != "Chongqing" || verifyStagedUpd.result!.GetString(0, 1) != "enterprise") {
             Console.WriteLine("FAIL: CrudEngine.CommitStagedChangesAsync multi-column update failed");
             mgr.CloseAll();
             return 1;
@@ -329,8 +331,8 @@ public class Program {
         // 暂存整行删除并原子提交恢复原行数
         QueryOutcome stageBase2 = await src.RunCommandAsync("SELECT id, username, email, city, tier FROM users ORDER BY id");
         BrowseChangeSet delStage = new BrowseChangeSet();
-        delStage.ToggleRowDeleted(stageBase2.result.RowCount() - 1);
-        QueryOutcome commitStageDel = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase2.result, delStage);
+        delStage.ToggleRowDeleted(stageBase2.result!.RowCount() - 1);
+        QueryOutcome commitStageDel = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase2.result!, delStage);
         long countAfterDel = await CrudEngine.CountRowsAsync(src, "users", "");
         if (!commitStageDel.ok || countAfterDel != countBefore) {
             Console.WriteLine("FAIL: CrudEngine.CommitStagedChangesAsync staged delete failed");
@@ -389,11 +391,11 @@ public class Program {
         mon.Record("SQLite", "SELECT * FROM users", 140L, 4, true);
         PerfSnapshot snap = await mon.CollectAsync(src);
         QueryOutcome expOut = await PerfMonitor.ExplainAsync(src, "SELECT * FROM orders WHERE user_id = 1");
-        if (snap.metricsTable == null || snap.metricsTable.RowCount() < 5
-            || snap.sessionsTable == null || snap.sessionsTable.RowCount() < 4
+        if (snap.metricsTable == null || snap.metricsTable!.RowCount() < 5
+            || snap.sessionsTable == null || snap.sessionsTable!.RowCount() < 4
             || snap.slowQueryCount != 1L || snap.p95LatencyMs < 140L
             || snap.statusSummary.StartsWith("SQLite")
-            || !expOut.ok || expOut.result == null || expOut.result.RowCount() == 0) {
+            || !expOut.ok || expOut.result == null || expOut.result!.RowCount() == 0) {
             Console.WriteLine("FAIL: PerfMonitor or EXPLAIN verification failed");
             mgr.CloseAll();
             return 1;
@@ -539,21 +541,21 @@ public class Program {
         }
         ImportReport impUpsert = await DataImporter.ImportIntoTableAsync(src, "imported_skus", false, MigrationPlan.ConflictOverwrite, parsedJson);
         QueryOutcome checkSku2 = await src.RunCommandAsync("SELECT code, amount FROM imported_skus WHERE id = 2");
-        if (!impUpsert.ok || !checkSku2.ok || checkSku2.result == null || checkSku2.result.GetString(0, 0) != "SKU-B-NEW") {
+        if (!impUpsert.ok || !checkSku2.ok || checkSku2.result == null || checkSku2.result!.GetString(0, 0) != "SKU-B-NEW") {
             Console.WriteLine("FAIL: DataImporter ConflictOverwrite did not update existing row: " + impUpsert.summary);
             mgr.CloseAll();
             return 1;
         }
 
         // 10. 只读连接写拦截保护
-        TableMeta ordMeta = cat.FindObject("orders");
+        TableMeta ordMeta = cat.FindObject("orders")!;
         QueryOutcome ordRow = await src.RunCommandAsync("SELECT id, order_no, user_id, status, total_cents FROM orders WHERE id = 1");
-        List<string> oCols = ordRow.result.GetColumnNames();
+        List<string> oCols = ordRow.result!.GetColumnNames();
         List<string> oOrig = new List<string>();
         List<bool> oNulls = new List<bool>();
         for (int oc = 0; oc < oCols.Count; oc = oc + 1) {
-            oNulls.Add(ordRow.result.IsNull(0, oc));
-            oOrig.Add(ordRow.result.GetString(0, oc));
+            oNulls.Add(ordRow.result!.IsNull(0, oc));
+            oOrig.Add(ordRow.result!.GetString(0, oc));
         }
         src.profile.readOnly = true;
         QueryOutcome roBlock = await CrudEngine.DeleteRowAsync(src, usersTbl, rowColsOrNames(usersTbl), insVals, insNulls);

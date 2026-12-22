@@ -12,8 +12,8 @@ namespace ZanDBAdmin;
 [ThreadSafe]
 public partial class DbSession {
     public ConnectionProfile profile;
-    public IDbConnection sqlConn = null;
-    public RedisClient redisClient = null;
+    public IDbConnection? sqlConn = null;
+    public RedisClient? redisClient = null;
     public SchemaCatalog catalog = new SchemaCatalog();
     public bool connected = false;
     public bool inTransaction = false;
@@ -28,11 +28,11 @@ public partial class DbSession {
         if (EngineKind.IsRedis(this.profile.engine)) {
             return this.redisClient != null;
         }
-        return this.sqlConn != null && this.sqlConn.IsConnected();
+        return this.sqlConn != null && this.sqlConn!.IsConnected();
     }
 
     public int ProviderId() {
-        if (this.sqlConn != null) { return this.sqlConn.GetProvider(); }
+        if (this.sqlConn != null) { return this.sqlConn!.GetProvider(); }
         return EngineKind.ToDbProvider(this.profile.engine);
     }
 
@@ -41,15 +41,15 @@ public partial class DbSession {
         this.CloseAllTabSlots();
         if (this.sqlConn != null) {
             if (this.inTransaction) {
-                try { this.sqlConn.Rollback(); } catch (Exception re) { }
+                try { this.sqlConn!.Rollback(); } catch (Exception re) { }
             }
             this.inTransaction = false;
-            try { this.sqlConn.Close(); } catch (Exception e) { }
+            try { this.sqlConn!.Close(); } catch (Exception e) { }
             this.sqlConn = null;
         }
         this.inTransaction = false;
         if (this.redisClient != null) {
-            try { this.redisClient.Close(); } catch (Exception e) { }
+            try { this.redisClient!.Close(); } catch (Exception e) { }
             this.redisClient = null;
         }
     }
@@ -67,7 +67,7 @@ public partial class DbSession {
             return QueryOutcome.Exec("BEGIN", 0, 0L);
         }
         try {
-            await this.sqlConn.BeginTransactionAsync();
+            await this.sqlConn!.BeginTransactionAsync();
             this.inTransaction = true;
             return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -81,7 +81,7 @@ public partial class DbSession {
             return QueryOutcome.Fail("COMMIT", "当前连接未打开", 0L);
         }
         try {
-            await this.sqlConn.CommitAsync();
+            await this.sqlConn!.CommitAsync();
             this.inTransaction = false;
             return QueryOutcome.Exec("COMMIT", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -95,7 +95,7 @@ public partial class DbSession {
             return QueryOutcome.Fail("ROLLBACK", "当前连接未打开", 0L);
         }
         try {
-            await this.sqlConn.RollbackAsync();
+            await this.sqlConn!.RollbackAsync();
             this.inTransaction = false;
             return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -120,11 +120,11 @@ public partial class DbSession {
     public QueryOutcome InspectRedisKeySync(string key) {
         return await this.InspectRedisKeyAsync(key);
     }
-    public async RedisReply ExecRedisArgsAsync(List<string> args) {
+    public async RedisReply? ExecRedisArgsAsync(List<string> args) {
         if (this.redisClient == null || args == null || args.Count == 0) { return null; }
-        return await this.redisClient.CommandAsync(args);
+        return await this.redisClient!.CommandAsync(args);
     }
-    public RedisReply ExecRedisArgsSync(List<string> args) {
+    public RedisReply? ExecRedisArgsSync(List<string> args) {
         return await this.ExecRedisArgsAsync(args);
     }
 
@@ -155,7 +155,7 @@ public partial class DbSession {
             batch.statementSqls.Add(oneSql);
             batch.outcomes.Add(outOne);
 
-            int rows = (outOne.hasResultSet && outOne.result != null) ? outOne.result.RowCount() : outOne.affectedRows;
+            int rows = (outOne.hasResultSet && outOne.result != null) ? outOne.result!.RowCount() : outOne.affectedRows;
             List<string> logRow = new List<string>();
             logRow.Add(Convert.ToString(i + 1));
             logRow.Add(outOne.ok ? "OK" : "ERROR");
@@ -171,7 +171,7 @@ public partial class DbSession {
             if (outOne.ok) {
                 batch.succeededStatements = batch.succeededStatements + 1;
                 if (outOne.hasResultSet && outOne.result != null) {
-                    string title = "结果集 " + Convert.ToString(rsSeq) + " (" + Convert.ToString(outOne.result.RowCount()) + " 行)";
+                    string title = "结果集 " + Convert.ToString(rsSeq) + " (" + Convert.ToString(outOne.result!.RowCount()) + " 行)";
                     rsSeq = rsSeq + 1;
                     batch.resultTabTitles.Add(title);
                     batch.resultTables.Add(outOne.result);
@@ -234,11 +234,11 @@ public partial class DbSession {
 
         try {
             if (DbSession.ExpectsResultSet(cmd)) {
-                DbResult res = await this.sqlConn.QueryAsync(cmd, new DbParams());
+                DbResult res = await this.sqlConn!.QueryAsync(cmd, new DbParams());
                 long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
                 return QueryOutcome.Rows(cmd, res, dt);
             }
-            int affected = await this.sqlConn.ExecuteAsync(cmd, new DbParams());
+            int affected = await this.sqlConn!.ExecuteAsync(cmd, new DbParams());
             long dtExec = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Exec(cmd, affected, dtExec);
         } catch (Exception ex) {
@@ -293,16 +293,16 @@ public partial class DbSession {
 
         await this.EnsureBrowseConnAliveAsync();
         try {
-            DbResult res = await this.sqlConn.QueryAsync(sql, new DbParams());
+            DbResult res = await this.sqlConn!.QueryAsync(sql, new DbParams());
             long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Rows(sql, res, dt);
         } catch (Exception ex) {
             if (!this.inTransaction && this.connected) {
                 try {
-                    if (this.sqlConn != null) { try { this.sqlConn.Close(); } catch (Exception ce) { } }
+                    if (this.sqlConn != null) { try { this.sqlConn!.Close(); } catch (Exception ce) { } }
                     this.sqlConn = null;
                     if (await this.EnsureBrowseConnAliveAsync()) {
-                        DbResult retryRes = await this.sqlConn.QueryAsync(sql, new DbParams());
+                        DbResult retryRes = await this.sqlConn!.QueryAsync(sql, new DbParams());
                         long dtRetry = DateTime.GetCurrentUnixMilliseconds() - t0;
                         return QueryOutcome.Rows(sql, retryRes, dtRetry);
                     }
@@ -320,26 +320,26 @@ public partial class DbSession {
             return QueryOutcome.Fail("", "Redis 未连接或 Key 为空", 0L);
         }
         try {
-            RedisReply typeRep = await this.redisClient.CommandAsync("TYPE", key);
+            RedisReply typeRep = await this.redisClient!.CommandAsync("TYPE", key);
             string ktype = typeRep != null ? typeRep.AsString().ToLower() : "string";
-            RedisReply ttlRep = await this.redisClient.CommandAsync("TTL", key);
+            RedisReply ttlRep = await this.redisClient!.CommandAsync("TTL", key);
             long ttl = ttlRep != null ? ttlRep.integer64 : -1L;
             string ttlText = ttl < 0L ? "永不过期" : (Convert.ToString(ttl) + "s");
 
             if (ktype == "hash") {
-                RedisReply hrep = await this.redisClient.CommandAsync("HGETALL", key);
+                RedisReply hrep = await this.redisClient!.CommandAsync("HGETALL", key);
                 DbResult tbl = DbSession.RedisReplyToTable("HGETALL", hrep);
                 return QueryOutcome.Redis("HGETALL " + key + "  [hash · TTL: " + ttlText + "]",
                     DbSession.FormatRedisReply(hrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
             if (ktype == "list") {
-                RedisReply lrep = await this.redisClient.CommandAsync("LRANGE", key, "0", "199");
+                RedisReply lrep = await this.redisClient!.CommandAsync("LRANGE", key, "0", "199");
                 DbResult tbl = DbSession.RedisReplyToTable("LRANGE", lrep);
                 return QueryOutcome.Redis("LRANGE " + key + " 0 199  [list · TTL: " + ttlText + "]",
                     DbSession.FormatRedisReply(lrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
             if (ktype == "set") {
-                RedisReply srep = await this.redisClient.CommandAsync("SMEMBERS", key);
+                RedisReply srep = await this.redisClient!.CommandAsync("SMEMBERS", key);
                 DbResult tbl = DbSession.RedisReplyToTable("SMEMBERS", srep);
                 return QueryOutcome.Redis("SMEMBERS " + key + "  [set · TTL: " + ttlText + "]",
                     DbSession.FormatRedisReply(srep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -351,12 +351,12 @@ public partial class DbSession {
                 zargs.Add("0");
                 zargs.Add("199");
                 zargs.Add("WITHSCORES");
-                RedisReply zrep = await this.redisClient.CommandAsync(zargs);
+                RedisReply zrep = await this.redisClient!.CommandAsync(zargs);
                 DbResult tbl = DbSession.RedisReplyToTable("HGETALL", zrep);
                 return QueryOutcome.Redis("ZRANGE " + key + " 0 199 WITHSCORES  [zset · TTL: " + ttlText + "]",
                     DbSession.FormatRedisReply(zrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
-            RedisReply grep = await this.redisClient.CommandAsync("GET", key);
+            RedisReply grep = await this.redisClient!.CommandAsync("GET", key);
             DbResult gtbl = new DbResult();
             gtbl.SetColumnCount(4);
             gtbl.AddColumnName("Key");
@@ -386,7 +386,7 @@ public partial class DbSession {
                 DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         try {
-            RedisReply reply = await this.redisClient.CommandAsync(args);
+            RedisReply reply = await this.redisClient!.CommandAsync(args);
             long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
             if (reply != null && reply.IsError()) {
                 return QueryOutcome.Fail(cmd, reply.AsString(), dt);

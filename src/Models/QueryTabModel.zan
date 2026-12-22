@@ -18,7 +18,7 @@ public class QueryTabModel {
     public string sql = "";
     public int cursorPos = 0;
     public string statusText = "就绪 · Cmd/Ctrl+Enter 运行当前或选中语句";
-    public DbResult lastResult = null;
+    public DbResult? lastResult = null;
     public List<string> resultTitles = new List<string>();
     public List<DbResult> resultSets = new List<DbResult>();
     public int activeResultIdx = 0;

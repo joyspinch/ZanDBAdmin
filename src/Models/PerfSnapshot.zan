@@ -43,9 +43,9 @@ public class PerfSnapshot {
     public long p95LatencyMs = 0L;
     public long maxLatencyMs = 0L;
 
-    public DbResult metricsTable = null;    // 关键运行指标键值表
-    public DbResult sessionsTable = null;   // 活跃连接 / Processlist / 表统计
-    public DbResult slowLogTable = null;    // 慢查询 / 本地剖析明细
+    public DbResult? metricsTable = null;    // 关键运行指标键值表
+    public DbResult? sessionsTable = null;   // 活跃连接 / Processlist / 表统计
+    public DbResult? slowLogTable = null;    // 慢查询 / 本地剖析明细
 
     public PerfSnapshot() { }
 

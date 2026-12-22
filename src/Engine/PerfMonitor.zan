@@ -98,7 +98,7 @@ public class PerfMonitor {
             explainSql = "EXPLAIN QUERY PLAN " + trimmed;
         }
         try {
-            DbResult res = await sess.sqlConn.QueryAsync(explainSql, new DbParams());
+            DbResult res = await sess.sqlConn!.QueryAsync(explainSql, new DbParams());
             return QueryOutcome.Rows(explainSql, res, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(explainSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -181,27 +181,27 @@ public class PerfMonitor {
         string syncMode = "2";
 
         try {
-            DbResult r1 = await sess.sqlConn.QueryAsync("PRAGMA page_count");
+            DbResult r1 = await sess.sqlConn!.QueryAsync("PRAGMA page_count");
             if (r1 != null && r1.RowCount() > 0) { pageCount = r1.GetLong(0, 0); }
         } catch (Exception e) { }
         try {
-            DbResult r2 = await sess.sqlConn.QueryAsync("PRAGMA page_size");
+            DbResult r2 = await sess.sqlConn!.QueryAsync("PRAGMA page_size");
             if (r2 != null && r2.RowCount() > 0) { pageSize = r2.GetLong(0, 0); }
         } catch (Exception e) { }
         try {
-            DbResult r3 = await sess.sqlConn.QueryAsync("PRAGMA freelist_count");
+            DbResult r3 = await sess.sqlConn!.QueryAsync("PRAGMA freelist_count");
             if (r3 != null && r3.RowCount() > 0) { freelist = r3.GetLong(0, 0); }
         } catch (Exception e) { }
         try {
-            DbResult r4 = await sess.sqlConn.QueryAsync("PRAGMA journal_mode");
+            DbResult r4 = await sess.sqlConn!.QueryAsync("PRAGMA journal_mode");
             if (r4 != null && r4.RowCount() > 0) { journal = r4.GetString(0, 0); }
         } catch (Exception e) { }
         try {
-            DbResult r5 = await sess.sqlConn.QueryAsync("PRAGMA cache_size");
+            DbResult r5 = await sess.sqlConn!.QueryAsync("PRAGMA cache_size");
             if (r5 != null && r5.RowCount() > 0) { cacheSize = r5.GetString(0, 0); }
         } catch (Exception e) { }
         try {
-            DbResult r6 = await sess.sqlConn.QueryAsync("PRAGMA synchronous");
+            DbResult r6 = await sess.sqlConn!.QueryAsync("PRAGMA synchronous");
             if (r6 != null && r6.RowCount() > 0) { syncMode = r6.GetString(0, 0); }
         } catch (Exception e) { }
 
@@ -252,7 +252,7 @@ public class PerfMonitor {
     static async bool CollectMySqlAsync(DbSession sess, PerfSnapshot snap) {
         Dictionary<string, string> st = new Dictionary<string, string>();
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(
+            DbResult r = await sess.sqlConn!.QueryAsync(
                 "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Questions','Queries','Slow_queries','Uptime','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Bytes_received','Bytes_sent')");
             if (r != null) {
                 for (int i = 0; i < r.RowCount(); i = i + 1) {
@@ -296,7 +296,7 @@ public class PerfMonitor {
         snap.metricsTable = kv;
 
         try {
-            snap.sessionsTable = await sess.sqlConn.QueryAsync("SHOW FULL PROCESSLIST");
+            snap.sessionsTable = await sess.sqlConn!.QueryAsync("SHOW FULL PROCESSLIST");
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
         }
@@ -305,7 +305,7 @@ public class PerfMonitor {
 
     static async bool CollectPgAsync(DbSession sess, PerfSnapshot snap) {
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(
+            DbResult r = await sess.sqlConn!.QueryAsync(
                 "SELECT numbackends, xact_commit, xact_rollback, blks_read, blks_hit, deadlocks FROM pg_stat_database WHERE datname = current_database()");
             if (r != null && r.RowCount() > 0) {
                 snap.activeConnections = r.GetInt(0, 0);
@@ -337,7 +337,7 @@ public class PerfMonitor {
         }
 
         try {
-            snap.sessionsTable = await sess.sqlConn.QueryAsync(
+            snap.sessionsTable = await sess.sqlConn!.QueryAsync(
                 "SELECT pid, usename, state, wait_event_type, query FROM pg_stat_activity ORDER BY backend_start DESC LIMIT 50");
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
@@ -347,10 +347,10 @@ public class PerfMonitor {
 
     static async bool CollectSqlServerAsync(DbSession sess, PerfSnapshot snap) {
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(
+            DbResult r = await sess.sqlConn!.QueryAsync(
                 "SELECT session_id, login_name, status, cpu_time, reads, writes FROM sys.dm_exec_sessions WHERE is_user_process = 1");
             snap.sessionsTable = r != null ? r : DbResult.Empty();
-            snap.activeConnections = snap.sessionsTable.RowCount();
+            snap.activeConnections = snap.sessionsTable!.RowCount();
             snap.statusSummary = "运行中 · 用户会话 " + Convert.ToString(snap.activeConnections);
         } catch (Exception e) {
             snap.sessionsTable = DbResult.Empty();
@@ -362,7 +362,7 @@ public class PerfMonitor {
     static async bool CollectRedisAsync(DbSession sess, PerfSnapshot snap) {
         Dictionary<string, string> info = new Dictionary<string, string>();
         try {
-            RedisReply rep = await sess.redisClient.CommandAsync("INFO");
+            RedisReply rep = await sess.redisClient!.CommandAsync("INFO");
             string raw = rep != null ? rep.AsString() : "";
             List<string> lines = raw.Split("\n");
             for (int i = 0; i < lines.Count; i = i + 1) {

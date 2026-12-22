@@ -24,10 +24,10 @@ public class BrowseTabModel {
     public long totalRows = 0L;
     public int selectedRow = -1;
 
-    public DbResult lastResult = null;
-    public TableMeta tableMeta = null;
-    public DbResultRowSource rowSource = null;
-    public DataTableState gridState = null;
+    public DbResult? lastResult = null;
+    public TableMeta? tableMeta = null;
+    public DbResultRowSource? rowSource = null;
+    public DataTableState? gridState = null;
     public BrowseChangeSet staged = new BrowseChangeSet();
 
     public BrowseTabModel() { }

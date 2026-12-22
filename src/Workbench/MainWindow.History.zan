@@ -11,9 +11,9 @@ namespace ZanDBAdmin;
 // - 支持 ★ 一键收藏置顶（淘汰与清理未收藏记录时永久保留收藏项）、全部/收藏夹快速切换、全文检索与一键装入/立即运行。
 public partial class MainWindow {
     int historyFilterMode = 0; // 0 = 全部记录, 1 = ★ 收藏夹
-    Button btnHistFilterAll;
-    Button btnHistFilterPinned;
-    Button btnClearUnpinnedHistory;
+    Button? btnHistFilterAll = null;
+    Button? btnHistFilterPinned = null;
+    Button? btnClearUnpinnedHistory = null;
 
     Panel BuildHistoryPane() {
         Panel pane = Panel.Column();
@@ -28,25 +28,25 @@ public partial class MainWindow {
         left.Grow();
 
         this.btnHistFilterAll = new Button("全部记录").Secondary().Small();
-        this.btnHistFilterAll.AddClass("db-no-shrink");
-        this.btnHistFilterAll.Click.Add(() => {
+        this.btnHistFilterAll!.AddClass("db-no-shrink");
+        this.btnHistFilterAll!.Click.Add(() => {
             this.historyFilterMode = 0;
             this.SyncHistoryFilterButtons();
             this.RebuildHistoryView();
         });
 
         this.btnHistFilterPinned = new Button("★ 收藏夹").Ghost().Small();
-        this.btnHistFilterPinned.AddClass("db-no-shrink");
-        this.btnHistFilterPinned.Click.Add(() => {
+        this.btnHistFilterPinned!.AddClass("db-no-shrink");
+        this.btnHistFilterPinned!.Click.Add(() => {
             this.historyFilterMode = 1;
             this.SyncHistoryFilterButtons();
             this.RebuildHistoryView();
         });
 
         this.historySearchInput = new Input("搜索历史或收藏的 SQL / Redis 命令、连接名...");
-        this.historySearchInput.Clearable = true;
-        this.historySearchInput.Grow();
-        this.historySearchInput.Change.Add(() => { this.RebuildHistoryView(); });
+        this.historySearchInput!.Clearable = true;
+        this.historySearchInput!.Grow();
+        this.historySearchInput!.Change.Add(() => { this.RebuildHistoryView(); });
 
         left.Add(this.btnHistFilterAll);
         left.Add(this.btnHistFilterPinned);
@@ -55,17 +55,17 @@ public partial class MainWindow {
         Flex right = Flex.Row().AlignCenter();
         right.AddClass("db-subbar");
         this.historyCountLabel = new Label("共 0 条");
-        this.historyCountLabel.AddClass("db-muted");
-        this.historyCountLabel.AddClass("db-no-shrink");
+        this.historyCountLabel!.AddClass("db-muted");
+        this.historyCountLabel!.AddClass("db-no-shrink");
 
         this.btnClearUnpinnedHistory = new Button("清理未收藏").Ghost().Small();
-        this.btnClearUnpinnedHistory.AddClass("db-no-shrink");
-        this.btnClearUnpinnedHistory.Tip = "仅清理普通流水历史，保留所有 ★ 收藏夹语句";
-        this.btnClearUnpinnedHistory.Click.Add(() => { this.PromptClearHistory(true); });
+        this.btnClearUnpinnedHistory!.AddClass("db-no-shrink");
+        this.btnClearUnpinnedHistory!.Tip = "仅清理普通流水历史，保留所有 ★ 收藏夹语句";
+        this.btnClearUnpinnedHistory!.Click.Add(() => { this.PromptClearHistory(true); });
 
         this.btnClearHistory = new Button("清空全部").Ghost().Small();
-        this.btnClearHistory.AddClass("db-no-shrink");
-        this.btnClearHistory.Click.Add(() => { this.PromptClearHistory(false); });
+        this.btnClearHistory!.AddClass("db-no-shrink");
+        this.btnClearHistory!.Click.Add(() => { this.PromptClearHistory(false); });
 
         right.Add(this.historyCountLabel);
         right.Add(this.btnClearUnpinnedHistory);
@@ -76,8 +76,8 @@ public partial class MainWindow {
         pane.Add(bar);
 
         this.historyScroll = new ScrollColumn();
-        this.historyScroll.AddClass("db-history-scroll");
-        this.historyScroll.Grow();
+        this.historyScroll!.AddClass("db-history-scroll");
+        this.historyScroll!.Grow();
         pane.Add(this.historyScroll);
 
         return pane;
@@ -86,12 +86,12 @@ public partial class MainWindow {
     void SyncHistoryFilterButtons() {
         bool onlyPinned = this.historyFilterMode == 1;
         if (this.btnHistFilterAll != null) {
-            this.btnHistFilterAll.SwitchClass("secondary", !onlyPinned);
-            this.btnHistFilterAll.SwitchClass("ghost", onlyPinned);
+            this.btnHistFilterAll!.SwitchClass("secondary", !onlyPinned);
+            this.btnHistFilterAll!.SwitchClass("ghost", onlyPinned);
         }
         if (this.btnHistFilterPinned != null) {
-            this.btnHistFilterPinned.SwitchClass("secondary", onlyPinned);
-            this.btnHistFilterPinned.SwitchClass("ghost", !onlyPinned);
+            this.btnHistFilterPinned!.SwitchClass("secondary", onlyPinned);
+            this.btnHistFilterPinned!.SwitchClass("ghost", !onlyPinned);
         }
     }
 
@@ -102,7 +102,7 @@ public partial class MainWindow {
         this.store.SaveHistoryEntries(this.historyEntries);
         this.RebuildHistoryView();
         Toast.Show(this.app, entry.pinned ? "★ 已加入 SQL 收藏夹" : "已移出收藏夹");
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     void PromptClearHistory(bool keepPinned) {
@@ -130,7 +130,7 @@ public partial class MainWindow {
             string okTxt = keep ? "已清理未收藏的执行历史" : "已清空全部执行历史";
             Toast.Show(this.app, okTxt);
             this.SetStatus(okTxt);
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
@@ -140,15 +140,15 @@ public partial class MainWindow {
             this.store.SaveHistoryEntries(this.historyEntries);
             this.RebuildHistoryView();
             Toast.Show(this.app, "已删除该条记录");
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         }
     }
 
     void RebuildHistoryView() {
         if (this.historyScroll == null) { return; }
-        this.ClearHost(this.historyScroll);
+        this.ClearHost(this.historyScroll!);
 
-        string q = this.historySearchInput != null ? this.historySearchInput.GetText().Trim().ToLower() : "";
+        string q = this.historySearchInput != null ? this.historySearchInput!.GetText().Trim().ToLower() : "";
         bool onlyPinned = this.historyFilterMode == 1;
         int total = this.historyEntries.Count;
         int pinnedTotal = 0;
@@ -157,25 +157,25 @@ public partial class MainWindow {
         }
 
         if (this.btnHistFilterPinned != null) {
-            this.btnHistFilterPinned.SetText(pinnedTotal > 0 ? ("★ 收藏夹 (" + Convert.ToString(pinnedTotal) + ")") : "★ 收藏夹");
+            this.btnHistFilterPinned!.SetText(pinnedTotal > 0 ? ("★ 收藏夹 (" + Convert.ToString(pinnedTotal) + ")") : "★ 收藏夹");
         }
         if (this.btnClearHistory != null) {
-            this.btnClearHistory.Disabled.Set(total == 0);
+            this.btnClearHistory!.Disabled.Set(total == 0);
         }
         if (this.btnClearUnpinnedHistory != null) {
-            this.btnClearUnpinnedHistory.Disabled.Set(total - pinnedTotal <= 0);
+            this.btnClearUnpinnedHistory!.Disabled.Set(total - pinnedTotal <= 0);
         }
 
         if (total == 0 || (onlyPinned && pinnedTotal == 0)) {
             if (this.historyCountLabel != null) {
-                this.historyCountLabel.Text = onlyPinned ? "收藏 0 条" : "共 0 条";
+                this.historyCountLabel!.Text = onlyPinned ? "收藏 0 条" : "共 0 条";
             }
             Empty emp = new Empty(onlyPinned ? "收藏夹暂无语句" : "暂无执行历史");
             emp.WithIcon(onlyPinned ? "star" : "clock");
             emp.Description(onlyPinned
                 ? "在历史记录中点击「★ 收藏」即可将常用诊断或业务查询永久钉在此处。"
                 : "在查询编辑器中执行的 SQL 与 Redis 命令会自动记录连接、耗时与行数，支持收藏置顶、检索与一键复跑。");
-            this.historyScroll.Add(emp);
+            this.historyScroll!.Add(emp);
             return;
         }
 
@@ -268,13 +268,13 @@ public partial class MainWindow {
                 sqlLbl.wrap = true;
                 card.Add(sqlLbl);
 
-                this.historyScroll.Add(card);
+                this.historyScroll!.Add(card);
             }
         }
 
         if (this.historyCountLabel != null) {
             int scopeTotal = onlyPinned ? pinnedTotal : total;
-            this.historyCountLabel.Text = q.Length > 0
+            this.historyCountLabel!.Text = q.Length > 0
                 ? ("匹配 " + Convert.ToString(matched) + " / " + Convert.ToString(scopeTotal) + " 条")
                 : ("共 " + Convert.ToString(scopeTotal) + " 条" + (!onlyPinned && pinnedTotal > 0 ? (" · ★ " + Convert.ToString(pinnedTotal)) : ""));
         }
@@ -282,7 +282,7 @@ public partial class MainWindow {
             Empty noMatch = new Empty("未找到匹配的历史记录");
             noMatch.WithIcon("search");
             noMatch.Description("请尝试更换搜索关键词或切换到“全部记录”。");
-            this.historyScroll.Add(noMatch);
+            this.historyScroll!.Add(noMatch);
         }
     }
 }

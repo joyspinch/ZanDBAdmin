@@ -22,7 +22,7 @@ public partial class MainWindow {
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-toolbar-strip");
         this.structTitle = new Label("选择左侧表查看结构与 DDL");
-        this.structTitle.AddClass("db-section-title");
+        this.structTitle!.AddClass("db-section-title");
 
         Flex actions = Flex.Row().AlignCenter();
         actions.AddClass("db-subbar");
@@ -36,7 +36,7 @@ public partial class MainWindow {
         btnCopyDdl.AddClass("db-no-shrink");
         btnCopyDdl.Click.Add(() => {
             if (this.ddlViewer != null) {
-                NativeClipboard.SetText(this.ddlViewer.GetText());
+                NativeClipboard.SetText(this.ddlViewer!.GetText());
                 Toast.Show(this.app, "已复制 CREATE DDL");
             }
         });
@@ -74,27 +74,27 @@ public partial class MainWindow {
         pane.Add(bar);
 
         this.structSubTabs = new Tabs(Tabs.Line());
-        this.structSubTabs.AddClass("db-no-shrink");
-        this.structSubTabs.OptionsSource = "字段定义 (右键可重命名字段)|索引列表 (右键可删除索引)|CREATE DDL";
-        this.structSubTabs.TabChanged.Add(() => { this.ShowStructSubTab(this.structSubTabs.Active()); });
+        this.structSubTabs!.AddClass("db-no-shrink");
+        this.structSubTabs!.OptionsSource = "字段定义 (右键可重命名字段)|索引列表 (右键可删除索引)|CREATE DDL";
+        this.structSubTabs!.TabChanged.Add(() => { this.ShowStructSubTab(this.structSubTabs!.Active()); });
         pane.Add(this.structSubTabs);
 
         this.structColsHost = Panel.Column();
-        this.structColsHost.AddClass("db-grid-host");
-        this.structColsHost.Grow();
+        this.structColsHost!.AddClass("db-grid-host");
+        this.structColsHost!.Grow();
         pane.Add(this.structColsHost);
 
         this.structIdxHost = Panel.Column();
-        this.structIdxHost.AddClass("db-grid-host");
-        this.structIdxHost.Grow();
+        this.structIdxHost!.AddClass("db-grid-host");
+        this.structIdxHost!.Grow();
         pane.Add(this.structIdxHost);
 
         this.structDdlPane = Panel.Column();
-        this.structDdlPane.Grow();
+        this.structDdlPane!.Grow();
         this.ddlViewer = new TextArea("DDL 将在此展示...");
-        this.ddlViewer.AddClass("db-ddl-box");
-        this.ddlViewer.Grow();
-        this.structDdlPane.Add(this.ddlViewer);
+        this.ddlViewer!.AddClass("db-ddl-box");
+        this.ddlViewer!.Grow();
+        this.structDdlPane!.Add(this.ddlViewer);
         pane.Add(this.structDdlPane);
 
         this.ShowStructSubTab(0);
@@ -103,19 +103,19 @@ public partial class MainWindow {
 
     void ShowStructSubTab(int idx) {
         if (this.structSubTabs == null) { return; }
-        this.structSubTabs.ActiveIndex.Set(idx);
-        this.structColsHost.SetShown(idx == 0);
-        this.structIdxHost.SetShown(idx == 1);
-        this.structDdlPane.SetShown(idx == 2);
-        this.app.RequestRedraw();
+        this.structSubTabs!.ActiveIndex.Set(idx);
+        this.structColsHost!.SetShown(idx == 0);
+        this.structIdxHost!.SetShown(idx == 1);
+        this.structDdlPane!.SetShown(idx == 2);
+        this.app!.RequestRedraw();
     }
 
     void EnsureDefaultStructureTableLoaded() {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
             return;
         }
-        TableMeta pick = null;
+        TableMeta? pick = null;
         if (sess.catalog.tables.Count > 0) {
             pick = sess.catalog.tables[0];
         } else if (sess.catalog.views.Count > 0) {
@@ -125,26 +125,26 @@ public partial class MainWindow {
         bool viewFlag = pick.IsView();
         this.activeTableName = pick.name;
         this.activeObjectIsView = viewFlag;
-        this.structTitle.Text = (viewFlag ? "视图 · " : "数据表 · ") + pick.name
+        this.structTitle!.Text = (viewFlag ? "视图 · " : "数据表 · ") + pick.name
             + " @" + BrowseTabModel.ShortConnTag(MainWindow.CleanProfileDisplayName(sess.profile));
         this.LoadAndMountStructureOnly(pick);
     }
 
     void LoadAndMountStructureOnly(TableMeta meta) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || meta == null) { return; }
         if (meta.detailLoaded) {
             this.MountStructureGridsFromMeta(meta);
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
             return;
         }
-        this.workQueue.Submit(this.app, () => {
+        this.workQueue.Submit(this.app!, () => {
             SchemaIntrospector.LoadTableDetailSync(sess, meta);
         }, (Exception ex) => {
             if (ex == null && this.activeTableName == meta.name) {
                 this.MountStructureGridsFromMeta(meta);
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
@@ -172,7 +172,7 @@ public partial class MainWindow {
             r.Add(c.comment);
             colRes.AddRow(r);
         }
-        this.MountStructureInteractiveGrid(this.structColsHost, colRes, tblName, isView, false);
+        this.MountStructureInteractiveGrid(this.structColsHost!, colRes, tblName, isView, false);
 
         DbResult idxRes = new DbResult();
         idxRes.SetColumnCount(4);
@@ -189,10 +189,10 @@ public partial class MainWindow {
             r.Add(ix.definition);
             idxRes.AddRow(r);
         }
-        this.MountStructureInteractiveGrid(this.structIdxHost, idxRes, tblName, isView, true);
+        this.MountStructureInteractiveGrid(this.structIdxHost!, idxRes, tblName, isView, true);
 
         string ddl = meta.ddl.Length > 0 ? meta.ddl : "-- 当前驱动未返回原始 CREATE DDL";
-        this.ddlViewer.SetText(ddl);
+        this.ddlViewer!.SetText(ddl);
     }
 
     void MountStructureInteractiveGrid(Panel host, DbResult res, string tblName, bool isView, bool isIndexGrid) {
@@ -267,7 +267,7 @@ public partial class MainWindow {
     }
 
     void OpenGenerateSqlModal(string tableName) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         string tbl = (tableName != null && tableName.Length > 0) ? tableName : this.activeTableName;
         if (sess == null || !sess.IsConnected() || tbl.Length == 0) {
             Toast.Show(this.app, "请先选择一张数据表");
@@ -315,13 +315,13 @@ public partial class MainWindow {
 
     void EmitTableSqlTemplate(string tbl, int kind) {
         this.CloseActiveModal();
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || tbl == null || tbl.Length == 0) { return; }
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(tbl) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tbl) : null;
         int prov = sess.ProviderId();
 
         string generated = "";
-        this.workQueue.Submit(this.app, () => {
+        this.workQueue.Submit(this.app!, () => {
             if (meta != null && !meta.detailLoaded) {
                 SchemaIntrospector.LoadTableDetailSync(sess, meta);
             }
@@ -343,12 +343,12 @@ public partial class MainWindow {
                     Toast.Show(this.app, "已在查询编辑器生成 SQL 模板");
                 }
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
     void OpenRenameTableDialog(string oldTable) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || oldTable == null || oldTable.Length == 0) {
             Toast.Show(this.app, "请先选择要重命名的数据表");
             return;
@@ -377,7 +377,7 @@ public partial class MainWindow {
         Button okBtn = new Button("执行重命名").Primary();
         okBtn.Click.Add(() => {
             string prevName = this.pendingModalTarget;
-            string nextName = this.activeModalInput != null ? this.activeModalInput.GetText().Trim() : "";
+            string nextName = this.activeModalInput != null ? this.activeModalInput!.GetText().Trim() : "";
             this.CloseActiveModal();
             if (nextName.Length > 0 && nextName != prevName) {
                 this.ExecuteRenameTable(prevName, nextName);
@@ -392,12 +392,12 @@ public partial class MainWindow {
     }
 
     void ExecuteRenameTable(string oldName, string newName) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
         string ddl = TableDdlBuilder.BuildRenameTable(sess.ProviderId(), oldName, newName);
         string cid = sess.profile.id;
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
             if (outcome != null && outcome.ok) {
                 SchemaIntrospector.RefreshCatalogSync(sess);
@@ -411,8 +411,8 @@ public partial class MainWindow {
                 }
                 if (this.activeTableName == oldName) {
                     this.activeTableName = newName;
-                    this.structTitle.Text = "数据表 · " + newName;
-                    TableMeta nm = sess.catalog != null ? sess.catalog.FindObject(newName) : null;
+                    this.structTitle!.Text = "数据表 · " + newName;
+                    TableMeta? nm = sess.catalog != null ? sess.catalog.FindObject(newName) : null;
                     if (nm != null) { this.LoadAndMountStructureOnly(nm); }
                 }
                 this.RebuildBrowseTabStrip();
@@ -425,12 +425,12 @@ public partial class MainWindow {
                 Toast.Show(this.app, "重命名失败: " + err);
                 this.SetStatus("重命名失败: " + err);
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
     void OpenRenameColumnDialog(string tableName, string oldCol) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || tableName.Length == 0 || oldCol.Length == 0) { return; }
         if (sess.profile.readOnly) {
             Toast.Show(this.app, "只读连接已拦截 DDL 修改");
@@ -459,7 +459,7 @@ public partial class MainWindow {
         okBtn.Click.Add(() => {
             string tbl = this.pendingModalTarget;
             string prevCol = this.pendingModalExtra;
-            string nextCol = this.activeModalInput != null ? this.activeModalInput.GetText().Trim() : "";
+            string nextCol = this.activeModalInput != null ? this.activeModalInput!.GetText().Trim() : "";
             this.CloseActiveModal();
             if (nextCol.Length > 0 && nextCol != prevCol) {
                 this.ExecuteRenameColumn(tbl, prevCol, nextCol);
@@ -474,12 +474,12 @@ public partial class MainWindow {
     }
 
     void ExecuteRenameColumn(string tableName, string oldCol, string newCol) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
         string ddl = TableDdlBuilder.BuildRenameColumn(sess.ProviderId(), tableName, oldCol, newCol);
-        QueryOutcome outcome = null;
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
-        this.workQueue.Submit(this.app, () => {
+        QueryOutcome? outcome = null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
             if (outcome != null && outcome.ok && meta != null) {
                 meta.detailLoaded = false;
@@ -490,7 +490,7 @@ public partial class MainWindow {
                 if (meta != null && this.activeTableName == tableName) {
                     this.MountStructureGridsFromMeta(meta);
                 }
-                BrowseTabModel curBt = this.CurrentBrowseTab();
+                BrowseTabModel? curBt = this.CurrentBrowseTab();
                 if (curBt != null && curBt.tableName == tableName) {
                     this.LoadSelectedTableBundle(true);
                 }
@@ -501,12 +501,12 @@ public partial class MainWindow {
                 Toast.Show(this.app, "字段重命名失败: " + err);
                 this.SetStatus("字段重命名失败: " + err);
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
     void PromptDropIndex(string tableName, string indexName) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || indexName == null || indexName.Length == 0) { return; }
         if (sess.profile.readOnly) {
             Toast.Show(this.app, "只读连接已拦截 DDL 修改");
@@ -527,12 +527,12 @@ public partial class MainWindow {
     }
 
     void ExecuteDropIndex(string tableName, string indexName) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
         string ddl = TableDdlBuilder.BuildDropIndex(sess.ProviderId(), tableName, indexName);
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
             if (outcome != null && outcome.ok && meta != null) {
                 meta.detailLoaded = false;
@@ -550,17 +550,17 @@ public partial class MainWindow {
                 Toast.Show(this.app, "删除索引失败: " + err);
                 this.SetStatus("删除索引失败: " + err);
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
     void OpenCreateTableDialog() {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
             this.SetStatus("请先连接一个 SQL 数据库再新建表");
             return;
         }
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
+        TableDesignerDialog dlg = new TableDesignerDialog(this.app!, this.workQueue, sess, (string okMsg) => {
             Toast.Show(this.app, okMsg);
             this.SetStatus(okMsg);
             this.RefreshActiveSchema();
@@ -569,21 +569,21 @@ public partial class MainWindow {
     }
 
     void OpenAddColumnDialog() {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0) {
             this.SetStatus("请先选择一张表");
             return;
         }
         string targetTbl = this.activeTableName;
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
+        TableDesignerDialog dlg = new TableDesignerDialog(this.app!, this.workQueue, sess, (string okMsg) => {
             Toast.Show(this.app, okMsg);
             this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(targetTbl);
+            TableMeta? m = sess.catalog.FindObject(targetTbl);
             if (m != null) {
                 m.detailLoaded = false;
                 this.LoadAndMountStructureOnly(m);
             }
-            BrowseTabModel curBt = this.CurrentBrowseTab();
+            BrowseTabModel? curBt = this.CurrentBrowseTab();
             if (curBt != null && curBt.tableName == targetTbl) {
                 this.LoadSelectedTableBundle(true);
             }
@@ -592,16 +592,16 @@ public partial class MainWindow {
     }
 
     void OpenCreateIndexDialog() {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0) {
             this.SetStatus("请先选择一张表");
             return;
         }
         string targetTbl = this.activeTableName;
-        TableDesignerDialog dlg = new TableDesignerDialog(this.app, this.workQueue, sess, (string okMsg) => {
+        TableDesignerDialog dlg = new TableDesignerDialog(this.app!, this.workQueue, sess, (string okMsg) => {
             Toast.Show(this.app, okMsg);
             this.SetStatus(okMsg);
-            TableMeta m = sess.catalog.FindObject(targetTbl);
+            TableMeta? m = sess.catalog.FindObject(targetTbl);
             if (m != null) {
                 m.detailLoaded = false;
                 this.LoadAndMountStructureOnly(m);
@@ -621,11 +621,11 @@ public partial class MainWindow {
     }
 
     void ClearTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || tbl.Length == 0) { return; }
         this.SetStatus("正在清空表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = CrudEngine.ClearTableSync(sess, tbl);
         }, (Exception ex) => {
             if (ex != null) {
@@ -641,7 +641,7 @@ public partial class MainWindow {
                 Toast.Show(this.app, outcome.error);
                 this.SetStatus(outcome.SummaryText());
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
@@ -654,7 +654,7 @@ public partial class MainWindow {
     }
 
     void PromptDropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || tbl == null || tbl.Length == 0) { return; }
         this.ConfirmDanger(
             "确认删除数据表",
@@ -665,13 +665,13 @@ public partial class MainWindow {
     }
 
     void DropTableByName(string tbl) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || tbl.Length == 0) { return; }
         string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), tbl);
         string droppedConnId = sess.profile.id;
         this.SetStatus("正在删除表 " + tbl + " ...");
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
         }, (Exception ex) => {
             if (ex != null) {
@@ -689,7 +689,7 @@ public partial class MainWindow {
                 Toast.Show(this.app, outcome.error);
                 this.SetStatus(outcome.SummaryText());
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 }

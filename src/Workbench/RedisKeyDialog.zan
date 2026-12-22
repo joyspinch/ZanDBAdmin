@@ -16,15 +16,15 @@ public class RedisKeyDialog {
     DbSession session;
     Action<string> onSaved;
 
-    Modal modal;
-    Input keyInput;
-    SelectBox typeSelect;
-    Input ttlInput;
-    Input fieldOrScoreInput;
-    TextArea valueInput;
-    FormRow rowFieldOrScore;
-    Label statusLabel;
-    Button saveBtn;
+    Modal? modal = null;
+    Input? keyInput = null;
+    SelectBox? typeSelect = null;
+    Input? ttlInput = null;
+    Input? fieldOrScoreInput = null;
+    TextArea? valueInput = null;
+    FormRow? rowFieldOrScore = null;
+    Label? statusLabel = null;
+    Button? saveBtn = null;
 
     public RedisKeyDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, Action<string> onSaved) {
         this.app = app;
@@ -35,7 +35,7 @@ public class RedisKeyDialog {
 
     public void OpenCreateKey() {
         this.modal = new Modal("新建 Redis Key · db" + Convert.ToString(this.session != null ? this.session.profile.redisDb : 0));
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
@@ -55,12 +55,12 @@ public class RedisKeyDialog {
         types.Add("Set (集合 SADD 成员)");
         types.Add("ZSet (有序集合 score -> member)");
         this.typeSelect = SelectBox.FromOptions(types, "数据结构");
-        this.typeSelect.SetIndex(0);
-        this.typeSelect.Change.Add(() => { this.SyncRedisTypeFields(); });
+        this.typeSelect!.SetIndex(0);
+        this.typeSelect!.Change.Add(() => { this.SyncRedisTypeFields(); });
         fg.Add("数据类型", this.typeSelect);
 
         this.ttlInput = new Input("-1 表示永不过期，正整数表示过期秒数（如 3600）");
-        this.ttlInput.SetText("-1");
+        this.ttlInput!.SetText("-1");
         fg.Add("TTL (秒)", this.ttlInput);
 
         this.fieldOrScoreInput = new Input("Hash 字段名 或 ZSet 分值 (如 100)");
@@ -73,31 +73,31 @@ public class RedisKeyDialog {
         body.Add(valLbl);
 
         this.valueInput = new TextArea("输入要写入的值（String 支持任意文本或 JSON）...");
-        this.valueInput.AddClass("db-editor");
+        this.valueInput!.AddClass("db-editor");
         body.Add(this.valueInput);
 
         this.statusLabel = new Label("将按所选 Redis 类型执行原生写入命令并可选设置 EXPIRE。");
-        this.statusLabel.AddClass("db-muted");
+        this.statusLabel!.AddClass("db-muted");
         body.Add(this.statusLabel);
 
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         this.saveBtn = new Button("保存 Key").Primary();
-        this.saveBtn.Click.Add(() => { this.CommitCreateKey(); });
+        this.saveBtn!.Click.Add(() => { this.CommitCreateKey(); });
         footer.Add(cancelBtn);
         footer.Add(this.saveBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
+        this.modal!.Add(body);
         this.SyncRedisTypeFields();
-        this.modal.Show(this.app);
+        this.modal!.Show(this.app);
     }
 
     public void OpenEditTtl(string existingKey) {
         this.modal = new Modal("设置过期时间 (TTL) · " + existingKey);
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-confirm-body");
@@ -108,7 +108,7 @@ public class RedisKeyDialog {
         fg.LabelWidth(88);
 
         this.ttlInput = new Input("正整数为过期秒数；输入 -1 或 0 设为永不过期 (PERSIST)");
-        this.ttlInput.SetText("3600");
+        this.ttlInput!.SetText("3600");
         fg.Add("TTL (秒)", this.ttlInput);
         body.Add(fg);
 
@@ -122,48 +122,48 @@ public class RedisKeyDialog {
         body.Add(presets);
 
         this.statusLabel = new Label("设置正整数将执行 EXPIRE，设置 -1 将执行 PERSIST 移除过期时间。");
-        this.statusLabel.AddClass("db-muted");
-        this.statusLabel.wrap = true;
+        this.statusLabel!.AddClass("db-muted");
+        this.statusLabel!.wrap = true;
         body.Add(this.statusLabel);
 
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         string targetKey = existingKey;
         this.saveBtn = new Button("应用 TTL").Primary();
-        this.saveBtn.Click.Add(() => { this.CommitTtlOnly(targetKey); });
+        this.saveBtn!.Click.Add(() => { this.CommitTtlOnly(targetKey); });
         footer.Add(cancelBtn);
         footer.Add(this.saveBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
-        this.modal.Show(this.app);
+        this.modal!.Add(body);
+        this.modal!.Show(this.app);
     }
 
     void AddTtlPreset(Control host, string label, string secText) {
         string val = secText;
         Button b = new Button(label).Ghost().Small();
         b.Click.Add(() => {
-            if (this.ttlInput != null) { this.ttlInput.SetText(val); }
+            if (this.ttlInput != null) { this.ttlInput!.SetText(val); }
             this.app.RequestRedraw();
         });
         host.Add(b);
     }
 
     void SyncRedisTypeFields() {
-        int idx = this.typeSelect != null ? this.typeSelect.SelectedIndex : 0;
+        int idx = this.typeSelect != null ? this.typeSelect!.SelectedIndex : 0;
         bool needExtra = (idx == 1 || idx == 4);
         if (this.rowFieldOrScore != null) {
-            this.rowFieldOrScore.SetShown(needExtra);
+            this.rowFieldOrScore!.SetShown(needExtra);
         }
         if (this.fieldOrScoreInput != null) {
             if (idx == 1) {
-                this.fieldOrScoreInput.hint = "输入 Hash 字段名 (field)";
+                this.fieldOrScoreInput!.hint = "输入 Hash 字段名 (field)";
             } else if (idx == 4) {
-                this.fieldOrScoreInput.hint = "输入 ZSet 分值 (score，如 100 或 99.5)";
-                if (this.fieldOrScoreInput.GetText().Trim().Length == 0) {
-                    this.fieldOrScoreInput.SetText("0");
+                this.fieldOrScoreInput!.hint = "输入 ZSet 分值 (score，如 100 或 99.5)";
+                if (this.fieldOrScoreInput!.GetText().Trim().Length == 0) {
+                    this.fieldOrScoreInput!.SetText("0");
                 }
             }
         }
@@ -172,38 +172,38 @@ public class RedisKeyDialog {
 
     void CommitCreateKey() {
         if (this.session == null || !this.session.IsConnected() || this.session.redisClient == null) {
-            this.statusLabel.Text = "Redis 会话未连接";
+            this.statusLabel!.Text = "Redis 会话未连接";
             this.app.RequestRedraw();
             return;
         }
         if (this.session.profile.readOnly) {
-            this.statusLabel.Text = "当前连接为只读保护模式，已拦截写入";
+            this.statusLabel!.Text = "当前连接为只读保护模式，已拦截写入";
             this.app.RequestRedraw();
             return;
         }
-        string key = this.keyInput.GetText().Trim();
+        string key = this.keyInput!.GetText().Trim();
         if (key.Length == 0) {
-            this.statusLabel.Text = "请输入 Key 名称";
+            this.statusLabel!.Text = "请输入 Key 名称";
             this.app.RequestRedraw();
             return;
         }
-        int kind = this.typeSelect.SelectedIndex;
-        string extra = this.fieldOrScoreInput.GetText().Trim();
-        string val = this.valueInput.GetText();
+        int kind = this.typeSelect!.SelectedIndex;
+        string extra = this.fieldOrScoreInput!.GetText().Trim();
+        string val = this.valueInput!.GetText();
         if ((kind == 1 || kind == 4) && extra.Length == 0) {
-            this.statusLabel.Text = kind == 1 ? "请输入 Hash 字段名 (field)" : "请输入 ZSet 分值 (score)";
+            this.statusLabel!.Text = kind == 1 ? "请输入 Hash 字段名 (field)" : "请输入 ZSet 分值 (score)";
             this.app.RequestRedraw();
             return;
         }
 
         int ttlSec = -1;
-        string rawTtl = this.ttlInput.GetText().Trim();
+        string rawTtl = this.ttlInput!.GetText().Trim();
         if (rawTtl.Length > 0) {
             try { ttlSec = Convert.ToInt(rawTtl); } catch (Exception e) { ttlSec = -1; }
         }
 
-        this.saveBtn.Disabled.Set(true);
-        this.statusLabel.Text = "正在写入 Redis Key...";
+        this.saveBtn!.Disabled.Set(true);
+        this.statusLabel!.Text = "正在写入 Redis Key...";
         this.app.RequestRedraw();
 
         DbSession sess = this.session;
@@ -221,7 +221,7 @@ public class RedisKeyDialog {
             } else {
                 cmd.Add("ZADD"); cmd.Add(key); cmd.Add(extra); cmd.Add(val);
             }
-            RedisReply rep = sess.ExecRedisArgsSync(cmd);
+            RedisReply? rep = sess.ExecRedisArgsSync(cmd);
             if (rep != null && rep.IsError()) {
                 errMsg = rep.AsString();
                 return;
@@ -235,13 +235,13 @@ public class RedisKeyDialog {
             }
             SchemaIntrospector.RefreshCatalogSync(sess);
         }, (Exception ex) => {
-            this.saveBtn.Disabled.Set(false);
+            this.saveBtn!.Disabled.Set(false);
             if (ex != null || errMsg.Length > 0) {
-                this.statusLabel.Text = "写入失败: " + (ex != null ? ex.Message : errMsg);
+                this.statusLabel!.Text = "写入失败: " + (ex != null ? ex.Message : errMsg);
                 this.app.RequestRedraw();
                 return;
             }
-            this.modal.Hide();
+            this.modal!.Hide();
             if (this.onSaved != null) { this.onSaved(key); }
         });
     }
@@ -249,14 +249,14 @@ public class RedisKeyDialog {
     void CommitTtlOnly(string key) {
         if (this.session == null || !this.session.IsConnected() || this.session.redisClient == null) { return; }
         if (this.session.profile.readOnly) {
-            this.statusLabel.Text = "当前连接为只读保护模式，已拦截写入";
+            this.statusLabel!.Text = "当前连接为只读保护模式，已拦截写入";
             this.app.RequestRedraw();
             return;
         }
         int ttlSec = -1;
-        try { ttlSec = Convert.ToInt(this.ttlInput.GetText().Trim()); } catch (Exception e) { ttlSec = -1; }
+        try { ttlSec = Convert.ToInt(this.ttlInput!.GetText().Trim()); } catch (Exception e) { ttlSec = -1; }
 
-        this.saveBtn.Disabled.Set(true);
+        this.saveBtn!.Disabled.Set(true);
         DbSession sess = this.session;
         string errMsg = "";
         this.workQueue.Submit(this.app, () => {
@@ -266,16 +266,16 @@ public class RedisKeyDialog {
             } else {
                 cmd.Add("PERSIST"); cmd.Add(key);
             }
-            RedisReply rep = sess.ExecRedisArgsSync(cmd);
+            RedisReply? rep = sess.ExecRedisArgsSync(cmd);
             if (rep != null && rep.IsError()) { errMsg = rep.AsString(); }
         }, (Exception ex) => {
-            this.saveBtn.Disabled.Set(false);
+            this.saveBtn!.Disabled.Set(false);
             if (ex != null || errMsg.Length > 0) {
-                this.statusLabel.Text = "设置失败: " + (ex != null ? ex.Message : errMsg);
+                this.statusLabel!.Text = "设置失败: " + (ex != null ? ex.Message : errMsg);
                 this.app.RequestRedraw();
                 return;
             }
-            this.modal.Hide();
+            this.modal!.Hide();
             if (this.onSaved != null) { this.onSaved(key); }
         });
     }

@@ -15,7 +15,7 @@ public class RowEditorDialog {
     TableMeta tableMeta;
     Action<QueryOutcome> onDone;
 
-    Modal modal;
+    Modal? modal = null;
     bool isInsert = true;
     bool isDuplicate = false;
     List<string> colNames = new List<string>();
@@ -25,8 +25,8 @@ public class RowEditorDialog {
     List<bool> origNulls = new List<bool>();
     List<Input> valueInputs = new List<Input>();
     List<Checkbox> nullChecks = new List<Checkbox>();
-    Label statusLabel;
-    Button submitBtn;
+    Label? statusLabel = null;
+    Button? submitBtn = null;
 
     public RowEditorDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, TableMeta tableMeta, Action<QueryOutcome> onDone) {
         this.app = app;
@@ -58,7 +58,7 @@ public class RowEditorDialog {
         this.BuildAndShow("新增数据行 · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
-    public void OpenDuplicate(DbResult res, int rowIndex, DbResultRowSource src) {
+    public void OpenDuplicate(DbResult res, int rowIndex, DbResultRowSource? src) {
         this.isInsert = true;
         this.isDuplicate = true;
         this.colNames.Clear();
@@ -71,7 +71,7 @@ public class RowEditorDialog {
             int colCount = res.ColumnCount();
             for (int c = 0; c < colCount; c = c + 1) {
                 string cn = res.GetColumnName(c);
-                ColumnMeta cm = this.FindColumnMeta(cn);
+                ColumnMeta? cm = this.FindColumnMeta(cn);
                 bool pk = cm != null ? cm.primaryKey : false;
                 bool autoPk = RowEditorDialog.LooksAutoIncrementPk(cm);
                 this.colNames.Add(cn);
@@ -105,7 +105,7 @@ public class RowEditorDialog {
             int colCount = res.ColumnCount();
             for (int c = 0; c < colCount; c = c + 1) {
                 string cn = res.GetColumnName(c);
-                ColumnMeta cm = this.FindColumnMeta(cn);
+                ColumnMeta? cm = this.FindColumnMeta(cn);
                 this.colNames.Add(cn);
                 this.colIsPk.Add(cm != null && cm.primaryKey);
                 this.colAutoIncCandidate.Add(RowEditorDialog.LooksAutoIncrementPk(cm));
@@ -117,7 +117,7 @@ public class RowEditorDialog {
         this.BuildAndShow("编辑选中数据行 #" + Convert.ToString(rowIndex + 1) + " · " + (this.tableMeta != null ? this.tableMeta.name : ""));
     }
 
-    ColumnMeta FindColumnMeta(string colName) {
+    ColumnMeta? FindColumnMeta(string colName) {
         if (this.tableMeta == null || colName == null) { return null; }
         string low = colName.ToLower();
         for (int i = 0; i < this.tableMeta.columns.Count; i = i + 1) {
@@ -128,7 +128,7 @@ public class RowEditorDialog {
         return null;
     }
 
-    public static bool LooksAutoIncrementPk(ColumnMeta c) {
+    public static bool LooksAutoIncrementPk(ColumnMeta? c) {
         if (c == null || !c.primaryKey) { return false; }
         string dt = c.dataType != null ? c.dataType.ToUpper() : "";
         if (dt.Length == 0) { return c.name.ToLower() == "id"; }
@@ -136,7 +136,7 @@ public class RowEditorDialog {
     }
 
     string ColumnTypeHint(string colName) {
-        ColumnMeta c = this.FindColumnMeta(colName);
+        ColumnMeta? c = this.FindColumnMeta(colName);
         if (c == null) { return ""; }
         return c.dataType + (c.primaryKey ? " · PK" : "");
     }
@@ -145,7 +145,7 @@ public class RowEditorDialog {
         this.valueInputs.Clear();
         this.nullChecks.Clear();
         this.modal = new Modal(title);
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
@@ -199,22 +199,22 @@ public class RowEditorDialog {
             ? "已从选中行克隆全部字段（整型自增主键已自动置空；若表含唯一索引字段如编号/邮箱，微调后点击确认插入）。"
             : "所有写入均采用参数化绑定，自动防注入。";
         this.statusLabel = new Label(tip);
-        this.statusLabel.AddClass("db-muted");
-        this.statusLabel.wrap = true;
+        this.statusLabel!.AddClass("db-muted");
+        this.statusLabel!.wrap = true;
         body.Add(this.statusLabel);
 
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         this.submitBtn = new Button(this.isInsert ? "确认插入" : "保存修改").Primary();
-        this.submitBtn.Click.Add(() => { this.CommitAsync(); });
+        this.submitBtn!.Click.Add(() => { this.CommitAsync(); });
         footer.Add(cancelBtn);
         footer.Add(this.submitBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
-        this.modal.Show(this.app);
+        this.modal!.Add(body);
+        this.modal!.Show(this.app);
     }
 
     void CommitAsync() {
@@ -241,8 +241,8 @@ public class RowEditorDialog {
             }
         }
 
-        this.submitBtn.Disabled.Set(true);
-        this.statusLabel.Text = "正在提交...";
+        this.submitBtn!.Disabled.Set(true);
+        this.statusLabel!.Text = "正在提交...";
         this.app.RequestRedraw();
 
         DbSession sess = this.session;
@@ -251,7 +251,7 @@ public class RowEditorDialog {
         List<string> oVals = this.origValues;
         List<bool> oNulls = this.origNulls;
 
-        QueryOutcome outcome = null;
+        QueryOutcome? outcome = null;
         this.workQueue.Submit(this.app, () => {
             if (insertMode) {
                 outcome = CrudEngine.InsertRowSync(sess, meta, cols, vals, nulls);
@@ -259,17 +259,17 @@ public class RowEditorDialog {
                 outcome = CrudEngine.UpdateRowSync(sess, meta, cols, vals, nulls, oVals, oNulls);
             }
         }, (Exception ex) => {
-            this.submitBtn.Disabled.Set(false);
+            this.submitBtn!.Disabled.Set(false);
             if (ex != null) {
-                this.statusLabel.Text = "提交异常: " + ex.Message;
+                this.statusLabel!.Text = "提交异常: " + ex.Message;
                 this.app.RequestRedraw();
                 return;
             }
             if (outcome != null && outcome.ok) {
-                this.modal.Hide();
+                this.modal!.Hide();
                 if (this.onDone != null) { this.onDone(outcome); }
             } else if (outcome != null) {
-                this.statusLabel.Text = outcome.SummaryText();
+                this.statusLabel!.Text = outcome.SummaryText();
                 this.app.RequestRedraw();
             }
         });

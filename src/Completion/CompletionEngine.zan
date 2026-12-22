@@ -12,7 +12,7 @@ public class CompletionEngine {
     public static int MaxResults = 24;
 
     public static List<CompletionItem> Complete(
-            string text, int cursorPos, int engine, SchemaCatalog catalog,
+            string text, int cursorPos, int engine, SchemaCatalog? catalog,
             out int replaceStart, out int replaceEnd) {
         replaceStart = 0;
         replaceEnd = 0;
@@ -64,7 +64,7 @@ public class CompletionEngine {
             if (aliasMap.TryGetValue(qLower, out mapped) && mapped.Length > 0) {
                 resolvedTable = mapped;
             }
-            TableMeta tbl = catalog.FindObject(resolvedTable);
+            TableMeta? tbl = catalog.FindObject(resolvedTable);
             if (tbl != null) {
                 for (int i = 0; i < tbl.columns.Count; i = i + 1) {
                     ColumnMeta col = tbl.columns[i];
@@ -218,7 +218,7 @@ public class CompletionEngine {
                 int refColBase = (ctx == 2 || (ctx == 5 && activeClause == "ON")) ? 1160 : (ctx == 5 ? 920 : 830);
                 string recentLower = lhsIdent != null ? lhsIdent.ToLower() : "";
                 for (int r = 0; r < referencedTables.Count; r = r + 1) {
-                    TableMeta rt = catalog.FindObject(referencedTables[r]);
+                    TableMeta? rt = catalog.FindObject(referencedTables[r]);
                     if (rt == null) { continue; }
                     for (int c = 0; c < rt.columns.Count; c = c + 1) {
                         ColumnMeta col = rt.columns[c];
@@ -352,7 +352,7 @@ public class CompletionEngine {
         return ops;
     }
 
-    static bool IsTextColumn(SchemaCatalog cat, List<string> referencedTables, string lhsIdent) {
+    static bool IsTextColumn(SchemaCatalog? cat, List<string> referencedTables, string lhsIdent) {
         if (cat == null || lhsIdent == null || lhsIdent.Length == 0) { return false; }
         string colName = lhsIdent;
         int dot = colName.IndexOf(".", 0);
@@ -361,7 +361,7 @@ public class CompletionEngine {
         }
         string low = CompletionEngine.StripQuotes(colName).ToLower();
         for (int r = 0; r < referencedTables.Count; r = r + 1) {
-            TableMeta tm = cat.FindObject(referencedTables[r]);
+            TableMeta? tm = cat.FindObject(referencedTables[r]);
             if (tm == null) { continue; }
             for (int c = 0; c < tm.columns.Count; c = c + 1) {
                 if (tm.columns[c].name.ToLower() == low) {
@@ -391,7 +391,7 @@ public class CompletionEngine {
         return false;
     }
 
-    static List<CompletionItem> CompleteRedis(string text, int tokenStart, string prefixLower, SchemaCatalog catalog) {
+    static List<CompletionItem> CompleteRedis(string text, int tokenStart, string prefixLower, SchemaCatalog? catalog) {
         List<CompletionItem> results = new List<CompletionItem>();
         Dictionary<string, bool> seen = new Dictionary<string, bool>();
         string before = text.Substring(0, tokenStart).Trim();
@@ -508,7 +508,7 @@ public class CompletionEngine {
     }
 
     static void ExtractTableAliases(
-            string sql, SchemaCatalog catalog,
+            string sql, SchemaCatalog? catalog,
             Dictionary<string, string> aliasMap,
             List<string> referencedTables) {
         if (sql == null || sql.Length == 0) { return; }

@@ -13,7 +13,7 @@ public class WorkbenchTaskQueue {
         if (work == null) { return; }
         if (owner != null) {
             bool posted = owner.TryPost(() => {
-                Exception failure = null;
+                Exception? failure = null;
                 try {
                     work();
                 } catch (Exception ex) {
@@ -29,7 +29,7 @@ public class WorkbenchTaskQueue {
             });
             if (posted) { return; }
         }
-        Exception err = null;
+        Exception? err = null;
         try {
             work();
         } catch (Exception ex) {

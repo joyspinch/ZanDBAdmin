@@ -13,16 +13,16 @@ namespace ZanDBAdmin;
 // MainWindow TablePlus 风格多格草稿暂存（待提交变更 + SQL 预览 + 原子事务提交 + 失败保草稿）、
 // 外键关联一键跨表跳转（↗ 跳转）以及 JSON / 多行长文本展开编辑器。
 public partial class MainWindow {
-    Flex browseStageStrip = null;
-    Label stagedBadgeLabel = null;
-    Button btnPreviewStaged = null;
-    Button btnCommitStaged = null;
-    Button btnDiscardStaged = null;
+    Flex? browseStageStrip = null;
+    Label? stagedBadgeLabel = null;
+    Button? btnPreviewStaged = null;
+    Button? btnCommitStaged = null;
+    Button? btnDiscardStaged = null;
 
-    TextArea stagedPreviewViewer = null;
-    TextArea largeFieldEditor = null;
-    Checkbox largeFieldNullCheck = null;
-    Label largeFieldStatusLabel = null;
+    TextArea? stagedPreviewViewer = null;
+    TextArea? largeFieldEditor = null;
+    Checkbox? largeFieldNullCheck = null;
+    Label? largeFieldStatusLabel = null;
     int largeFieldRow = -1;
     int largeFieldCol = -1;
 
@@ -39,35 +39,35 @@ public partial class MainWindow {
 
     // 同步独立 34px 待提交变更横幅显隐与顶部表标签页的 `● ` 未提交标记。
     void SyncBrowseStagingUi() {
-        BrowseTabModel cur = this.CurrentBrowseTab();
+        BrowseTabModel? cur = this.CurrentBrowseTab();
         BrowseChangeSet st = cur != null ? cur.staged : null;
         bool hasDirty = st != null && st.HasChanges();
         int opCnt = hasDirty ? st.TotalOperationCount() : 0;
 
         if (this.browseStageStrip != null) {
-            this.browseStageStrip.SetShown(hasDirty);
+            this.browseStageStrip!.SetShown(hasDirty);
         }
         if (this.stagedBadgeLabel != null) {
-            this.stagedBadgeLabel.Text = hasDirty
+            this.stagedBadgeLabel!.Text = hasDirty
                 ? (st.SummaryBadgeText() + " · 按 Cmd/Ctrl+S 单事务原子提交（冲突自动回滚并保留草稿）")
                 : "";
         }
         if (this.btnCommitStaged != null) {
-            this.btnCommitStaged.SetText("提交变更 (" + Convert.ToString(opCnt) + ")");
+            this.btnCommitStaged!.SetText("提交变更 (" + Convert.ToString(opCnt) + ")");
         }
         this.RebuildBrowseTabStrip();
     }
 
     // 表格原地编辑 -> 写入当前标签页 BrowseChangeSet 草稿（可改多格、预览 SQL 后 Cmd/Ctrl+S 一次事务提交）。
     void StageInlineBrowseCellEdit(int rowIdx, int colIdx, string nextVal, bool nextIsNull) {
-        BrowseTabModel cur = this.CurrentBrowseTab();
-        DbResult res = this.lastBrowseResult;
+        BrowseTabModel? cur = this.CurrentBrowseTab();
+        DbResult? res = this.lastBrowseResult;
         if (cur == null || res == null || rowIdx < 0 || rowIdx >= res.RowCount() || colIdx < 0 || colIdx >= res.ColumnCount()) {
             return;
         }
         cur.staged.StageCellEdit(res, rowIdx, colIdx, nextVal, nextIsNull);
         if (this.browseRowSource != null) {
-            this.browseRowSource.SyncFromStaged(cur.staged);
+            this.browseRowSource!.SyncFromStaged(cur.staged);
         }
         this.SyncBrowseStagingUi();
         if (this.selectedBrowseRow == rowIdx && !this.inspectorInsertMode) {
@@ -79,13 +79,13 @@ public partial class MainWindow {
         } else {
             this.SetStatus("已恢复原值，当前无待提交草稿");
         }
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     // 右侧行检视器点击“暂存修改”：将该行有变动的列合并入当前页 BrowseChangeSet。
     void StageInspectorEditedRow(int rowIdx) {
-        BrowseTabModel cur = this.CurrentBrowseTab();
-        DbResult res = this.lastBrowseResult;
+        BrowseTabModel? cur = this.CurrentBrowseTab();
+        DbResult? res = this.lastBrowseResult;
         if (cur == null || res == null || rowIdx < 0 || rowIdx >= res.RowCount()) { return; }
 
         int changed = 0;
@@ -100,7 +100,7 @@ public partial class MainWindow {
             }
         }
         if (this.browseRowSource != null) {
-            this.browseRowSource.SyncFromStaged(cur.staged);
+            this.browseRowSource!.SyncFromStaged(cur.staged);
         }
         this.SyncBrowseStagingUi();
         if (cur.staged.HasChanges()) {
@@ -111,12 +111,12 @@ public partial class MainWindow {
         } else {
             Toast.Show(this.app, "已还原为原始值");
         }
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     // 将选中行标记为待删除（或取消待删标记），随待提交变更一并预览与单事务提交。
     public void ToggleStageDeleteSelectedRows() {
-        BrowseTabModel cur = this.CurrentBrowseTab();
+        BrowseTabModel? cur = this.CurrentBrowseTab();
         if (cur == null || this.lastBrowseResult == null) { return; }
         List<int> selRows = this.ResolveSelectedBrowseRows();
         if (selRows.Count == 0) {
@@ -139,19 +139,19 @@ public partial class MainWindow {
             }
         }
         if (this.browseRowSource != null) {
-            this.browseRowSource.SyncFromStaged(cur.staged);
+            this.browseRowSource!.SyncFromStaged(cur.staged);
         }
         this.SyncBrowseStagingUi();
         Toast.Show(this.app, allAlreadyDeleted ? "已取消待删除标记" : ("已标记待删除 " + Convert.ToString(selRows.Count) + " 行（可预览 SQL 后提交）"));
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     public void DiscardStagedBrowseChanges() {
-        BrowseTabModel cur = this.CurrentBrowseTab();
+        BrowseTabModel? cur = this.CurrentBrowseTab();
         if (cur == null || !cur.staged.HasChanges()) { return; }
         cur.staged.Clear();
         if (this.browseRowSource != null) {
-            this.browseRowSource.SyncFromStaged(cur.staged);
+            this.browseRowSource!.SyncFromStaged(cur.staged);
         }
         this.SyncBrowseStagingUi();
         if (!this.inspectorInsertMode && this.selectedBrowseRow >= 0) {
@@ -159,19 +159,19 @@ public partial class MainWindow {
         }
         Toast.Show(this.app, "已撤销当前表全部未提交草稿");
         this.SetStatus("已放弃待提交草稿变更");
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     public void OpenPreviewStagedSqlModal() {
-        BrowseTabModel cur = this.CurrentBrowseTab();
-        DbSession sess = this.ActiveSession();
+        BrowseTabModel? cur = this.CurrentBrowseTab();
+        DbSession? sess = this.ActiveSession();
         if (cur == null || !cur.staged.HasChanges() || this.lastBrowseResult == null) {
             Toast.Show(this.app, "当前没有待提交的草稿变更");
             return;
         }
         int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-        TableMeta meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
-        string sqlText = cur.staged.BuildPreviewSql(prov, cur.tableName, meta, this.lastBrowseResult);
+        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
+        string sqlText = cur.staged.BuildPreviewSql(prov, cur.tableName, meta!, this.lastBrowseResult!);
 
         Modal m = new Modal("待提交 SQL 变更预览 · " + cur.tableName);
         m.Actions(new List<Control>());
@@ -195,7 +195,7 @@ public partial class MainWindow {
         Button btnCopy = new Button("复制 SQL").Ghost();
         btnCopy.Click.Add(() => {
             if (this.stagedPreviewViewer != null) {
-                NativeClipboard.SetText(this.stagedPreviewViewer.GetText());
+                NativeClipboard.SetText(this.stagedPreviewViewer!.GetText());
                 Toast.Show(this.app, "已复制预览 SQL");
             }
         });
@@ -227,27 +227,27 @@ public partial class MainWindow {
     }
 
     public void CommitStagedBrowseChanges() {
-        BrowseTabModel cur = this.CurrentBrowseTab();
-        DbSession sess = this.ActiveSession();
-        DbResult baseRes = this.lastBrowseResult;
+        BrowseTabModel? cur = this.CurrentBrowseTab();
+        DbSession? sess = this.ActiveSession();
+        DbResult? baseRes = this.lastBrowseResult;
         if (cur == null || !cur.staged.HasChanges() || sess == null || !sess.IsConnected() || baseRes == null) {
             return;
         }
-        TableMeta meta = (sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
+        TableMeta? meta = (sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
         if (meta == null) {
             meta = new TableMeta(cur.tableName, "TABLE");
         }
 
-        if (this.btnCommitStaged != null) { this.btnCommitStaged.Disabled.Set(true); }
+        if (this.btnCommitStaged != null) { this.btnCommitStaged!.Disabled.Set(true); }
         this.SetStatus("正在原子提交 " + Convert.ToString(cur.staged.TotalOperationCount()) + " 项变更...");
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
 
         BrowseChangeSet stagedRef = cur.staged;
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
             outcome = CrudEngine.CommitStagedChangesSync(sess, meta, baseRes, stagedRef);
         }, (Exception ex) => {
-            if (this.btnCommitStaged != null) { this.btnCommitStaged.Disabled.Set(false); }
+            if (this.btnCommitStaged != null) { this.btnCommitStaged!.Disabled.Set(false); }
             if (ex != null || outcome == null || !outcome.ok) {
                 // 失败严格保留草稿与表格覆盖值，让用户可直接修正约束冲突后再次提交！
                 string err = ex != null ? ex.Message : (outcome != null ? outcome.error : "提交失败");
@@ -257,7 +257,7 @@ public partial class MainWindow {
                 this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), outcome.sql, outcome.elapsedMs, outcome.affectedRows, true);
                 cur.staged.Clear();
                 if (this.browseRowSource != null) {
-                    this.browseRowSource.SyncFromStaged(cur.staged);
+                    this.browseRowSource!.SyncFromStaged(cur.staged);
                 }
                 this.SyncBrowseStagingUi();
                 string okMsg = "已原子提交变更（影响 " + Convert.ToString(outcome.affectedRows) + " 行 · " + Convert.ToString(outcome.elapsedMs) + " ms）";
@@ -266,24 +266,24 @@ public partial class MainWindow {
                 this.LoadActiveTableRows();
                 this.RebuildObjectTree();
             }
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         });
     }
 
     // ---- 外键关联目标推导与一键跨表跳转（↗ 跳转） ----
 
-    public static string ResolveForeignKeyTargetTable(DbSession sess, string currentTable, string colName) {
+    public static string ResolveForeignKeyTargetTable(DbSession? sess, string currentTable, string colName) {
         if (sess == null || sess.catalog == null || colName == null || colName.Length == 0) {
             return "";
         }
         string lowCol = colName.Trim().ToLower();
 
         // 1) 优先从建表 DDL 的 FOREIGN KEY (<col>) REFERENCES <target> 精确提取
-        TableMeta curMeta = (currentTable != null && currentTable.Length > 0) ? sess.catalog.FindObject(currentTable) : null;
+        TableMeta? curMeta = (currentTable != null && currentTable.Length > 0) ? sess.catalog.FindObject(currentTable) : null;
         if (curMeta != null && curMeta.ddl != null && curMeta.ddl.Length > 0) {
             string ddlTarget = MainWindow.ExtractFkTargetFromDdl(curMeta.ddl, lowCol);
             if (ddlTarget.Length > 0) {
-                TableMeta ddlObj = sess.catalog.FindObject(ddlTarget);
+                TableMeta? ddlObj = sess.catalog.FindObject(ddlTarget);
                 if (ddlObj != null) {
                     return ddlObj.name;
                 }
@@ -308,7 +308,7 @@ public partial class MainWindow {
         candidates.Add(stem);
 
         for (int i = 0; i < candidates.Count; i = i + 1) {
-            TableMeta found = sess.catalog.FindObject(candidates[i]);
+            TableMeta? found = sess.catalog.FindObject(candidates[i]);
             if (found != null && !found.IsView()) {
                 return found.name;
             }
@@ -353,7 +353,7 @@ public partial class MainWindow {
     }
 
     public void JumpToForeignKeyRecord(string targetTable, string fkVal) {
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || targetTable == null || targetTable.Length == 0) {
             return;
         }
@@ -363,7 +363,7 @@ public partial class MainWindow {
             return;
         }
 
-        TableMeta targetMeta = sess.catalog != null ? sess.catalog.FindObject(targetTable) : null;
+        TableMeta? targetMeta = sess.catalog != null ? sess.catalog.FindObject(targetTable) : null;
         string pkCol = "id";
         if (targetMeta != null) {
             List<string> pks = targetMeta.PrimaryKeyColumns();
@@ -378,10 +378,10 @@ public partial class MainWindow {
 
         this.OpenOrActivateTableTab(sess.profile.id, targetTable, false, 0);
         this.suppressFilterUi = true;
-        this.filterColSelect.SetIndex(0);
-        this.filterOpSelect.SetShown(false);
-        this.whereInput.Disabled.Set(false);
-        this.whereInput.SetText(rawWhere);
+        this.filterColSelect!.SetIndex(0);
+        this.filterOpSelect!.SetShown(false);
+        this.whereInput!.Disabled.Set(false);
+        this.whereInput!.SetText(rawWhere);
         this.suppressFilterUi = false;
         this.browsePage = 0;
         this.SyncPagerPage(1);
@@ -393,17 +393,17 @@ public partial class MainWindow {
     // ---- 多行 JSON / 长文本字段展开检视与格式化弹窗 ----
 
     public void OpenLargeFieldEditorModal(int rowIdx, int colIdx) {
-        DbResult res = this.lastBrowseResult;
+        DbResult? res = this.lastBrowseResult;
         if (res == null || rowIdx < 0 || rowIdx >= res.RowCount() || colIdx < 0 || colIdx >= res.ColumnCount()) {
             return;
         }
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         bool editable = sess != null && sess.IsConnected() && !sess.profile.readOnly
             && !this.activeObjectIsView && !EngineKind.IsRedis(sess.profile.engine);
 
         string colName = res.GetColumnName(colIdx);
-        bool isN = this.browseRowSource != null ? this.browseRowSource.IsCellNull(rowIdx, colIdx) : res.IsNull(rowIdx, colIdx);
-        string curVal = this.browseRowSource != null ? this.browseRowSource.RawValue(rowIdx, colIdx) : (isN ? "" : res.GetString(rowIdx, colIdx));
+        bool isN = this.browseRowSource != null ? this.browseRowSource!.IsCellNull(rowIdx, colIdx) : res.IsNull(rowIdx, colIdx);
+        string curVal = this.browseRowSource != null ? this.browseRowSource!.RawValue(rowIdx, colIdx) : (isN ? "" : res.GetString(rowIdx, colIdx));
 
         this.largeFieldRow = rowIdx;
         this.largeFieldCol = colIdx;
@@ -426,7 +426,7 @@ public partial class MainWindow {
         Button btnCopyVal = new Button("复制全文").Ghost().Small();
         btnCopyVal.Click.Add(() => {
             if (this.largeFieldEditor != null) {
-                NativeClipboard.SetText(this.largeFieldEditor.GetText());
+                NativeClipboard.SetText(this.largeFieldEditor!.GetText());
                 Toast.Show(this.app, "已复制字段全文");
             }
         });
@@ -449,8 +449,8 @@ public partial class MainWindow {
         this.largeFieldEditor = ta;
         chkNull.Change.Add(() => {
             if (this.largeFieldEditor != null && this.largeFieldNullCheck != null) {
-                this.largeFieldEditor.Disabled.Set(!editable || this.largeFieldNullCheck.IsChecked());
-                this.app.RequestRedraw();
+                this.largeFieldEditor!.Disabled.Set(!editable || this.largeFieldNullCheck!.IsChecked());
+                this.app!.RequestRedraw();
             }
         });
         body.Add(ta);
@@ -471,11 +471,11 @@ public partial class MainWindow {
             btnApply.Click.Add(() => {
                 int r = this.largeFieldRow;
                 int c = this.largeFieldCol;
-                bool nextN = this.largeFieldNullCheck != null && this.largeFieldNullCheck.IsChecked();
-                string nextV = (this.largeFieldEditor != null && !nextN) ? this.largeFieldEditor.GetText() : "";
+                bool nextN = this.largeFieldNullCheck != null && this.largeFieldNullCheck!.IsChecked();
+                string nextV = (this.largeFieldEditor != null && !nextN) ? this.largeFieldEditor!.GetText() : "";
                 this.CloseActiveModal();
                 if (this.browseRowSource != null) {
-                    this.browseRowSource.ApplyLocalOverride(r, c, nextV, nextN);
+                    this.browseRowSource!.ApplyLocalOverride(r, c, nextV, nextN);
                 }
                 this.StageInlineBrowseCellEdit(r, c, nextV, nextN);
             });
@@ -489,28 +489,28 @@ public partial class MainWindow {
 
     void FormatLargeFieldJson(bool pretty) {
         if (this.largeFieldEditor == null) { return; }
-        string raw = this.largeFieldEditor.GetText().Trim();
+        string raw = this.largeFieldEditor!.GetText().Trim();
         if (raw.Length == 0) {
-            if (this.largeFieldStatusLabel != null) { this.largeFieldStatusLabel.Text = "内容为空"; }
-            this.app.RequestRedraw();
+            if (this.largeFieldStatusLabel != null) { this.largeFieldStatusLabel!.Text = "内容为空"; }
+            this.app!.RequestRedraw();
             return;
         }
         JsonValue parsed = JsonValue.Parse(raw);
         if (parsed == null) {
             if (this.largeFieldStatusLabel != null) {
-                this.largeFieldStatusLabel.Text = "JSON 语法校验未通过：不是合法的 JSON 对象/数组/标量";
+                this.largeFieldStatusLabel!.Text = "JSON 语法校验未通过：不是合法的 JSON 对象/数组/标量";
             }
             Toast.Show(this.app, "JSON 语法无效，请检查括号或引号");
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
             return;
         }
         string compact = parsed.ToJson();
         string formatted = pretty ? MainWindow.PrettyPrintJsonString(compact) : compact;
-        this.largeFieldEditor.SetText(formatted);
+        this.largeFieldEditor!.SetText(formatted);
         if (this.largeFieldStatusLabel != null) {
-            this.largeFieldStatusLabel.Text = "JSON 语法合法 ✓ · " + Convert.ToString(formatted.Length) + " 字节";
+            this.largeFieldStatusLabel!.Text = "JSON 语法合法 ✓ · " + Convert.ToString(formatted.Length) + " 字节";
         }
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 
     static string PrettyPrintJsonString(string json) {

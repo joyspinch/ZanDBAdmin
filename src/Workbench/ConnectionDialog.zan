@@ -15,37 +15,37 @@ public class ConnectionDialog {
     App app;
     WorkbenchTaskQueue workQueue;
     Action<ConnectionProfile> onSave;
-    ConnectionProfile editing;
-    Modal modal;
+    ConnectionProfile? editing = null;
+    Modal? modal = null;
 
-    Input uriImportInput;
-    SelectBox engineSelect;
-    SelectBox envGuardSelect;
-    Input nameInput;
-    Input groupInput;
-    Input hostInput;
-    Input portInput;
-    Input dbInput;
-    Input userInput;
-    Input passInput;
-    Input fileInput;
-    Input odbcInput;
-    Input redisDbInput;
-    Checkbox tlsCheck;
-    Checkbox readOnlyCheck;
-    Label testStatus;
-    Button testBtn;
-    Button saveBtn;
+    Input? uriImportInput = null;
+    SelectBox? engineSelect = null;
+    SelectBox? envGuardSelect = null;
+    Input? nameInput = null;
+    Input? groupInput = null;
+    Input? hostInput = null;
+    Input? portInput = null;
+    Input? dbInput = null;
+    Input? userInput = null;
+    Input? passInput = null;
+    Input? fileInput = null;
+    Input? odbcInput = null;
+    Input? redisDbInput = null;
+    Checkbox? tlsCheck = null;
+    Checkbox? readOnlyCheck = null;
+    Label? testStatus = null;
+    Button? testBtn = null;
+    Button? saveBtn = null;
 
-    FormRow rowHost;
-    FormRow rowPort;
-    FormRow rowDb;
-    FormRow rowUser;
-    FormRow rowPass;
-    FormRow rowFile;
-    FormRow rowOdbc;
-    FormRow rowRedisDb;
-    FormRow rowTls;
+    FormRow? rowHost = null;
+    FormRow? rowPort = null;
+    FormRow? rowDb = null;
+    FormRow? rowUser = null;
+    FormRow? rowPass = null;
+    FormRow? rowFile = null;
+    FormRow? rowOdbc = null;
+    FormRow? rowRedisDb = null;
+    FormRow? rowTls = null;
 
     List<int> engineIds;
 
@@ -85,11 +85,11 @@ public class ConnectionDialog {
 
     public void OpenEdit(ConnectionProfile profile) {
         this.editing = profile != null ? profile.Clone() : new ConnectionProfile();
-        string titleSuffix = (this.editing.name != null && this.editing.name.Length > 0)
-            ? (" · " + this.editing.name)
+        string titleSuffix = (this.editing!.name != null && this.editing!.name.Length > 0)
+            ? (" · " + this.editing!.name)
             : "";
         this.modal = new Modal("连接配置" + titleSuffix);
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
@@ -98,23 +98,23 @@ public class ConnectionDialog {
         Flex uriBar = Flex.Row().AlignCenter();
         uriBar.AddClass("db-subbar");
         this.uriImportInput = new Input("粘贴 URL 一键解析（如 mysql://user:pwd@127.0.0.1:3306/db 或 redis://host:6379/0）");
-        this.uriImportInput.Clearable = true;
-        this.uriImportInput.Grow();
-        this.uriImportInput.Submit.Add(() => { this.ApplyUriText(this.uriImportInput.GetText()); });
+        this.uriImportInput!.Clearable = true;
+        this.uriImportInput!.Grow();
+        this.uriImportInput!.Submit.Add(() => { this.ApplyUriText(this.uriImportInput!.GetText()); });
 
         Button btnParseUri = new Button("解析 URL").Secondary().Small();
         btnParseUri.AddClass("db-no-shrink");
-        btnParseUri.Click.Add(() => { this.ApplyUriText(this.uriImportInput.GetText()); });
+        btnParseUri.Click.Add(() => { this.ApplyUriText(this.uriImportInput!.GetText()); });
 
         Button btnPasteUri = new Button("剪贴板导入").Ghost().Small();
         btnPasteUri.AddClass("db-no-shrink");
         btnPasteUri.Click.Add(() => {
             string clip = NativeClipboard.GetText();
             if (clip != null && clip.Trim().Length > 0) {
-                this.uriImportInput.SetText(clip.Trim());
+                this.uriImportInput!.SetText(clip.Trim());
                 this.ApplyUriText(clip.Trim());
             } else {
-                this.testStatus.Text = "剪贴板为空，请先复制连接 URL";
+                this.testStatus!.Text = "剪贴板为空，请先复制连接 URL";
                 this.app.RequestRedraw();
             }
         });
@@ -140,23 +140,23 @@ public class ConnectionDialog {
 
         List<string> engineNames = EngineKind.AllDisplayNames();
         this.engineSelect = SelectBox.FromOptions(engineNames, "选择数据库引擎");
-        this.engineSelect.SetIndex(this.IndexOfEngine(this.editing.engine));
-        this.engineSelect.Change.Add(() => { this.OnEngineChanged(); });
+        this.engineSelect!.SetIndex(this.IndexOfEngine(this.editing!.engine));
+        this.engineSelect!.Change.Add(() => { this.OnEngineChanged(); });
         fg.Add("数据库引擎", this.engineSelect);
 
         this.nameInput = new Input("例如：生产订单库只读");
-        this.nameInput.SetText(this.editing.name);
+        this.nameInput!.SetText(this.editing!.name);
         fg.Add("连接名称", this.nameInput);
 
         this.groupInput = new Input("分组名称");
-        this.groupInput.SetText(this.editing.groupName);
+        this.groupInput!.SetText(this.editing!.groupName);
         fg.Add("所属分组", this.groupInput);
 
         Flex fileRowBox = Flex.Row().AlignCenter();
         fileRowBox.AddClass("db-subbar");
         this.fileInput = new Input("/path/to/database.db 或 :memory:");
-        this.fileInput.SetText(this.editing.filePath);
-        this.fileInput.Grow();
+        this.fileInput!.SetText(this.editing!.filePath);
+        this.fileInput!.Grow();
         Button btnPickFile = new Button("浏览...").Secondary().Small();
         btnPickFile.AddClass("db-no-shrink");
         btnPickFile.Click.Add(() => { this.PickLocalDatabaseFile(false); });
@@ -169,41 +169,41 @@ public class ConnectionDialog {
         this.rowFile = fg.Add("数据库文件", fileRowBox);
 
         this.odbcInput = new Input("Driver={...};Server=...;Database=...;");
-        this.odbcInput.SetText(this.editing.odbcConnStr);
+        this.odbcInput!.SetText(this.editing!.odbcConnStr);
         this.rowOdbc = fg.Add("ODBC 连接串", this.odbcInput);
 
         this.hostInput = new Input("127.0.0.1");
-        this.hostInput.SetText(this.editing.host);
+        this.hostInput!.SetText(this.editing!.host);
         this.rowHost = fg.Add("主机地址", this.hostInput);
 
         this.portInput = new Input("端口");
-        int initPort = this.editing.port > 0 ? this.editing.port : EngineKind.DefaultPort(this.editing.engine);
-        this.portInput.SetText(initPort > 0 ? Convert.ToString(initPort) : "");
+        int initPort = this.editing!.port > 0 ? this.editing!.port : EngineKind.DefaultPort(this.editing!.engine);
+        this.portInput!.SetText(initPort > 0 ? Convert.ToString(initPort) : "");
         this.rowPort = fg.Add("端口", this.portInput);
 
         this.dbInput = new Input("默认数据库 / Schema（可选）");
-        this.dbInput.SetText(this.editing.database);
+        this.dbInput!.SetText(this.editing!.database);
         this.rowDb = fg.Add("数据库名", this.dbInput);
 
         this.redisDbInput = new Input("0");
-        this.redisDbInput.SetText(Convert.ToString(this.editing.redisDb));
+        this.redisDbInput!.SetText(Convert.ToString(this.editing!.redisDb));
         this.rowRedisDb = fg.Add("Redis DB 号", this.redisDbInput);
 
         this.userInput = new Input("用户名");
-        this.userInput.SetText(this.editing.user);
+        this.userInput!.SetText(this.editing!.user);
         this.rowUser = fg.Add("用户名", this.userInput);
 
         this.passInput = new Input("密码");
-        this.passInput.password = true;
-        this.passInput.SetText(this.editing.password);
+        this.passInput!.password = true;
+        this.passInput!.SetText(this.editing!.password);
         this.rowPass = fg.Add("密码", this.passInput);
 
         this.tlsCheck = new Checkbox("启用 TLS 加密传输");
-        this.tlsCheck.SetChecked(this.editing.useTls);
+        this.tlsCheck!.SetChecked(this.editing!.useTls);
         this.rowTls = fg.Add("安全传输", this.tlsCheck);
 
         this.readOnlyCheck = new Checkbox("只读保护模式（拦截所有写入语句）");
-        this.readOnlyCheck.SetChecked(this.editing.readOnly);
+        this.readOnlyCheck!.SetChecked(this.editing!.readOnly);
         fg.Add("写入保护", this.readOnlyCheck);
 
         List<string> envOpts = new List<string>();
@@ -212,26 +212,26 @@ public class ConnectionDialog {
         envOpts.Add("测试预发 (Staging · 琥珀标识)");
         envOpts.Add("生产环境 (Prod · 红色高危 DDL/DELETE 护栏)");
         this.envGuardSelect = SelectBox.FromOptions(envOpts, "环境级别");
-        this.envGuardSelect.SetIndex(SqlSafetyGuard.EnvOptionIndex(this.editing.colorTag));
+        this.envGuardSelect!.SetIndex(SqlSafetyGuard.EnvOptionIndex(this.editing!.colorTag));
         fg.Add("环境护栏", this.envGuardSelect);
 
         body.Add(fg);
 
         this.testStatus = new Label("提示：支持粘贴连接 URL 自动填入，或点击左下“测试连接”验证连通性。");
-        this.testStatus.AddClass("db-muted");
-        this.testStatus.wrap = true;
+        this.testStatus!.AddClass("db-muted");
+        this.testStatus!.wrap = true;
         body.Add(this.testStatus);
 
         Flex footer = Flex.Row().Between().AlignCenter();
         this.testBtn = new Button("测试连接").Ghost();
-        this.testBtn.Click.Add(() => { this.RunTestConnection(); });
+        this.testBtn!.Click.Add(() => { this.RunTestConnection(); });
 
         Flex rightBtns = Flex.Row().AlignCenter();
         rightBtns.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         this.saveBtn = new Button("保存并连接").Primary();
-        this.saveBtn.Click.Add(() => { this.SaveAndClose(); });
+        this.saveBtn!.Click.Add(() => { this.SaveAndClose(); });
         rightBtns.Add(cancelBtn);
         rightBtns.Add(this.saveBtn);
 
@@ -239,14 +239,14 @@ public class ConnectionDialog {
         footer.Add(rightBtns);
         body.Add(footer);
 
-        this.modal.Add(body);
-        this.SyncFieldVisibility(this.editing.engine);
-        this.modal.Show(this.app);
+        this.modal!.Add(body);
+        this.SyncFieldVisibility(this.editing!.engine);
+        this.modal!.Show(this.app);
     }
 
     void PickLocalDatabaseFile(bool createNew) {
         if (!FileDialog.IsSupported) {
-            this.testStatus.Text = "当前环境未启用原生文件选择器，请直接输入本地数据库文件路径。";
+            this.testStatus!.Text = "当前环境未启用原生文件选择器，请直接输入本地数据库文件路径。";
             this.app.RequestRedraw();
             return;
         }
@@ -265,12 +265,12 @@ public class ConnectionDialog {
         Action<FileDialogResult> onPicked = (FileDialogResult r) => {
             if (r == null || r.Canceled) { return; }
             if (!r.Ok || r.Path == null) {
-                this.testStatus.Text = "选择文件失败: " + (r != null ? r.Error : "");
+                this.testStatus!.Text = "选择文件失败: " + (r != null ? r.Error : "");
                 this.app.RequestRedraw();
                 return;
             }
-            this.fileInput.SetText(r.Path);
-            this.testStatus.Text = "已选择数据库文件：" + r.Path;
+            this.fileInput!.SetText(r.Path);
+            this.testStatus!.Text = "已选择数据库文件：" + r.Path;
             this.app.RequestRedraw();
         };
         if (createNew) {
@@ -284,25 +284,25 @@ public class ConnectionDialog {
         ConnectionProfile parsed = this.CollectProfile();
         string err = "";
         if (!ConnectionUriParser.TryParseUri(rawUri, parsed, out err)) {
-            this.testStatus.Text = "URL 解析失败：" + err;
+            this.testStatus!.Text = "URL 解析失败：" + err;
             this.app.RequestRedraw();
             return;
         }
         this.editing = parsed;
-        this.engineSelect.SetIndex(this.IndexOfEngine(parsed.engine));
-        this.nameInput.SetText(parsed.name);
-        this.groupInput.SetText(parsed.groupName);
-        this.hostInput.SetText(parsed.host);
-        this.portInput.SetText(parsed.port > 0 ? Convert.ToString(parsed.port) : "");
-        this.dbInput.SetText(parsed.database);
-        this.redisDbInput.SetText(Convert.ToString(parsed.redisDb));
-        this.userInput.SetText(parsed.user);
-        this.passInput.SetText(parsed.password);
-        this.fileInput.SetText(parsed.filePath);
-        this.tlsCheck.SetChecked(parsed.useTls);
-        this.readOnlyCheck.SetChecked(parsed.readOnly);
+        this.engineSelect!.SetIndex(this.IndexOfEngine(parsed.engine));
+        this.nameInput!.SetText(parsed.name);
+        this.groupInput!.SetText(parsed.groupName);
+        this.hostInput!.SetText(parsed.host);
+        this.portInput!.SetText(parsed.port > 0 ? Convert.ToString(parsed.port) : "");
+        this.dbInput!.SetText(parsed.database);
+        this.redisDbInput!.SetText(Convert.ToString(parsed.redisDb));
+        this.userInput!.SetText(parsed.user);
+        this.passInput!.SetText(parsed.password);
+        this.fileInput!.SetText(parsed.filePath);
+        this.tlsCheck!.SetChecked(parsed.useTls);
+        this.readOnlyCheck!.SetChecked(parsed.readOnly);
         this.SyncFieldVisibility(parsed.engine);
-        this.testStatus.Text = "已从 URL 解析填入：" + EngineKind.DisplayName(parsed.engine) + " · " + parsed.EndpointSummary();
+        this.testStatus!.Text = "已从 URL 解析填入：" + EngineKind.DisplayName(parsed.engine) + " · " + parsed.EndpointSummary();
         Toast.Show(this.app, "已解析填入连接参数");
         this.app.RequestRedraw();
     }
@@ -315,7 +315,7 @@ public class ConnectionDialog {
     }
 
     int CurrentEngineKind() {
-        int idx = this.engineSelect.SelectedIndex;
+        int idx = this.engineSelect!.SelectedIndex;
         if (idx >= 0 && idx < this.engineIds.Count) {
             return this.engineIds[idx];
         }
@@ -326,11 +326,11 @@ public class ConnectionDialog {
         int kind = this.CurrentEngineKind();
         int defPort = EngineKind.DefaultPort(kind);
         if (defPort > 0) {
-            this.portInput.SetText(Convert.ToString(defPort));
+            this.portInput!.SetText(Convert.ToString(defPort));
         }
         string defUser = EngineKind.DefaultUser(kind);
-        if (defUser.Length > 0 && this.userInput.GetText().Trim().Length == 0) {
-            this.userInput.SetText(defUser);
+        if (defUser.Length > 0 && this.userInput!.GetText().Trim().Length == 0) {
+            this.userInput!.SetText(defUser);
         }
         this.SyncFieldVisibility(kind);
         this.app.RequestRedraw();
@@ -342,57 +342,57 @@ public class ConnectionDialog {
         bool isRedis = EngineKind.IsRedis(kind);
         bool isTcp = !isFile && !isOdbc;
 
-        this.rowFile.SetShown(isFile);
-        this.rowOdbc.SetShown(isOdbc);
-        this.rowHost.SetShown(isTcp);
-        this.rowPort.SetShown(isTcp);
-        this.rowDb.SetShown(isTcp && !isRedis);
-        this.rowRedisDb.SetShown(isRedis);
-        this.rowUser.SetShown(isTcp);
-        this.rowPass.SetShown(isTcp);
-        this.rowTls.SetShown(isTcp);
+        this.rowFile!.SetShown(isFile);
+        this.rowOdbc!.SetShown(isOdbc);
+        this.rowHost!.SetShown(isTcp);
+        this.rowPort!.SetShown(isTcp);
+        this.rowDb!.SetShown(isTcp && !isRedis);
+        this.rowRedisDb!.SetShown(isRedis);
+        this.rowUser!.SetShown(isTcp);
+        this.rowPass!.SetShown(isTcp);
+        this.rowTls!.SetShown(isTcp);
     }
 
     ConnectionProfile CollectProfile() {
-        ConnectionProfile p = this.editing.Clone();
+        ConnectionProfile p = this.editing!.Clone();
         p.engine = this.CurrentEngineKind();
-        p.name = this.nameInput.GetText().Trim();
+        p.name = this.nameInput!.GetText().Trim();
         if (p.name.Length == 0) {
             p.name = EngineKind.DisplayName(p.engine) + " 连接";
         }
-        p.groupName = this.groupInput.GetText().Trim();
+        p.groupName = this.groupInput!.GetText().Trim();
         if (p.groupName.Length == 0) { p.groupName = "默认分组"; }
-        p.host = this.hostInput.GetText().Trim();
+        p.host = this.hostInput!.GetText().Trim();
         if (p.host.Length == 0) { p.host = "127.0.0.1"; }
-        string portText = this.portInput.GetText().Trim();
+        string portText = this.portInput!.GetText().Trim();
         if (portText.Length > 0) {
             try { p.port = Convert.ToInt(portText); } catch (Exception e) { p.port = EngineKind.DefaultPort(p.engine); }
         } else {
             p.port = EngineKind.DefaultPort(p.engine);
         }
-        p.database = this.dbInput.GetText().Trim();
-        p.user = this.userInput.GetText().Trim();
-        p.password = this.passInput.GetText();
-        p.filePath = this.fileInput.GetText().Trim();
-        p.odbcConnStr = this.odbcInput.GetText().Trim();
-        string rdbText = this.redisDbInput.GetText().Trim();
+        p.database = this.dbInput!.GetText().Trim();
+        p.user = this.userInput!.GetText().Trim();
+        p.password = this.passInput!.GetText();
+        p.filePath = this.fileInput!.GetText().Trim();
+        p.odbcConnStr = this.odbcInput!.GetText().Trim();
+        string rdbText = this.redisDbInput!.GetText().Trim();
         if (rdbText.Length > 0) {
             try { p.redisDb = Convert.ToInt(rdbText); } catch (Exception e) { p.redisDb = 0; }
         } else {
             p.redisDb = 0;
         }
-        p.useTls = this.tlsCheck.IsChecked();
-        p.readOnly = this.readOnlyCheck.IsChecked();
+        p.useTls = this.tlsCheck!.IsChecked();
+        p.readOnly = this.readOnlyCheck!.IsChecked();
         if (this.envGuardSelect != null) {
-            p.colorTag = SqlSafetyGuard.EnvTagFromOptionIndex(this.envGuardSelect.SelectedIndex);
+            p.colorTag = SqlSafetyGuard.EnvTagFromOptionIndex(this.envGuardSelect!.SelectedIndex);
         }
         return p;
     }
 
     void RunTestConnection() {
         ConnectionProfile candidate = this.CollectProfile();
-        this.testBtn.Disabled.Set(true);
-        this.testStatus.Text = "正在测试连接 " + candidate.EndpointSummary() + " ...";
+        this.testBtn!.Disabled.Set(true);
+        this.testStatus!.Text = "正在测试连接 " + candidate.EndpointSummary() + " ...";
         this.app.RequestRedraw();
 
         bool ok = false;
@@ -409,11 +409,11 @@ public class ConnectionDialog {
                 msg = "连接失败：" + probe.lastError;
             }
         }, (Exception ex) => {
-            this.testBtn.Disabled.Set(false);
+            this.testBtn!.Disabled.Set(false);
             if (ex != null) {
-                this.testStatus.Text = "测试异常：" + ex.Message;
+                this.testStatus!.Text = "测试异常：" + ex.Message;
             } else {
-                this.testStatus.Text = msg;
+                this.testStatus!.Text = msg;
             }
             this.app.RequestRedraw();
         });
@@ -421,7 +421,7 @@ public class ConnectionDialog {
 
     void SaveAndClose() {
         ConnectionProfile p = this.CollectProfile();
-        this.modal.Hide();
+        this.modal!.Hide();
         if (this.onSave != null) {
             this.onSave(p);
         }

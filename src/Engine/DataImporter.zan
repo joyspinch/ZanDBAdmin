@@ -192,7 +192,7 @@ public class DataImporter {
             return res;
         }
 
-        JsonValue root = null;
+        JsonValue? root = null;
         try {
             root = JsonValue.Parse(clean);
         } catch (Exception pex) {
@@ -394,7 +394,7 @@ public class DataImporter {
         int dstProv = sess.ProviderId();
 
         await SchemaIntrospector.RefreshCatalogAsync(sess);
-        TableMeta dstMeta = sess.catalog.FindObject(rep.targetTable);
+        TableMeta? dstMeta = sess.catalog.FindObject(rep.targetTable);
 
         if (dstMeta == null) {
             if (!createIfMissing) {
@@ -406,7 +406,7 @@ public class DataImporter {
             List<ColumnMeta> inferredCols = DataImporter.InferColumnsFromResult(parsed);
             string createSql = TableDdlBuilder.BuildCreateTable(dstProv, rep.targetTable, inferredCols, true);
             try {
-                await sess.sqlConn.ExecuteAsync(createSql, new DbParams());
+                await sess.sqlConn!.ExecuteAsync(createSql, new DbParams());
                 rep.createdTable = true;
                 await SchemaIntrospector.RefreshCatalogAsync(sess);
                 dstMeta = sess.catalog.FindObject(rep.targetTable);
@@ -464,7 +464,7 @@ public class DataImporter {
         bool txActive = false;
         if (!sess.inTransaction) {
             try {
-                await sess.sqlConn.BeginTransactionAsync();
+                await sess.sqlConn!.BeginTransactionAsync();
                 txActive = true;
             } catch (Exception te) {
                 txActive = false;
@@ -489,7 +489,7 @@ public class DataImporter {
 
                 string insSql = DataImporter.BuildRowInsertSql(dstProv, qDstTable, colListSql, phSb.ToString(), mappedColNames, pkCols, conflictPolicy);
                 try {
-                    int aff = await sess.sqlConn.ExecuteAsync(insSql, prms);
+                    int aff = await sess.sqlConn!.ExecuteAsync(insSql, prms);
                     if (conflictPolicy == MigrationPlan.ConflictSkip && aff == 0) {
                         rep.skippedRows = rep.skippedRows + 1;
                     } else {
@@ -504,7 +504,7 @@ public class DataImporter {
                 }
             }
             if (txActive) {
-                await sess.sqlConn.CommitAsync();
+                await sess.sqlConn!.CommitAsync();
                 txActive = false;
             }
         } catch (Exception ex) {
@@ -515,7 +515,7 @@ public class DataImporter {
             return rep;
         } finally {
             if (txActive) {
-                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
+                try { await sess.sqlConn!.RollbackAsync(); } catch (Exception re) { }
             }
         }
 

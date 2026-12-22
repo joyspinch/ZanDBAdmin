@@ -81,17 +81,17 @@ public class DbResultRowSource : DataSource {
         }
         string rawDisp = this.IsCellNull(row, col) ? "NULL" : this.RawValue(row, col);
         if (this.stagedRef != null) {
-            if (col == 0 && this.stagedRef.IsRowDeleted(row)) {
+            if (col == 0 && this.stagedRef!.IsRowDeleted(row)) {
                 return "[待删] " + rawDisp;
             }
-            if (this.stagedRef.IsCellEdited(row, col)) {
+            if (this.stagedRef!.IsCellEdited(row, col)) {
                 return "● " + rawDisp;
             }
         }
         return rawDisp;
     }
 
-    public BrowseChangeSet stagedRef = null;
+    public BrowseChangeSet? stagedRef = null;
 
     public void SyncFromStaged(BrowseChangeSet staged) {
         this.cellOverrides.Clear();
@@ -130,7 +130,7 @@ public class DbResultRowSource : DataSource {
         return DbResultRowSource.BuildColumnsWithMeta(res, null, allowEdit);
     }
 
-    public static List<DataColumn> BuildColumnsWithMeta(DbResult res, TableMeta meta, bool allowEdit) {
+    public static List<DataColumn> BuildColumnsWithMeta(DbResult res, TableMeta? meta, bool allowEdit) {
         List<DataColumn> cols = new List<DataColumn>();
         if (res == null || res.ColumnCount() == 0) {
             cols.Add(DataColumn.Field(new DataColumn("结果", 220), "col_0"));

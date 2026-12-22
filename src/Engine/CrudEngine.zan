@@ -20,7 +20,7 @@ public class CrudEngine {
         string filter = whereClause != null ? whereClause.Trim() : "";
         string sql = "SELECT COUNT(*) FROM " + qTable + (filter.Length > 0 ? " WHERE " + filter : "");
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(sql, new DbParams());
+            DbResult r = await sess.sqlConn!.QueryAsync(sql, new DbParams());
             if (r != null && r.RowCount() > 0) {
                 return r.GetLong(0, 0);
             }
@@ -140,7 +140,7 @@ public class CrudEngine {
             + " SET " + Dialect.QuoteIdentifier(p, colNames[targetColIdx]) + " = ?"
             + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql, prms);
+            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -185,7 +185,7 @@ public class CrudEngine {
 
         try {
             if (!sess.inTransaction) {
-                await sess.sqlConn.BeginTransactionAsync();
+                await sess.sqlConn!.BeginTransactionAsync();
                 txActive = true;
             }
 
@@ -205,7 +205,7 @@ public class CrudEngine {
                 DbParams prms = new DbParams();
                 int setCount = 0;
                 for (int c = 0; c < colNames.Count; c = c + 1) {
-                    StagedCellEdit ed = staged.FindCellEdit(row, c);
+                    StagedCellEdit? ed = staged.FindCellEdit(row, c);
                     if (ed == null) { continue; }
                     if (setCount > 0) { setSb.Append(", "); }
                     setSb.Append(Dialect.QuoteIdentifier(p, colNames[c]));
@@ -218,7 +218,7 @@ public class CrudEngine {
 
                 string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origVals, origNulls, prms);
                 lastSql = "UPDATE " + qTbl + " SET " + setSb.ToString() + " WHERE " + whereSql;
-                int aff = await sess.sqlConn.ExecuteAsync(lastSql, prms);
+                int aff = await sess.sqlConn!.ExecuteAsync(lastSql, prms);
                 totalAffected = totalAffected + aff;
                 executedStmts = executedStmts + 1;
             }
@@ -238,13 +238,13 @@ public class CrudEngine {
                 DbParams prms = new DbParams();
                 string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origVals, origNulls, prms);
                 lastSql = "DELETE FROM " + qTbl + " WHERE " + whereSql;
-                int aff = await sess.sqlConn.ExecuteAsync(lastSql, prms);
+                int aff = await sess.sqlConn!.ExecuteAsync(lastSql, prms);
                 totalAffected = totalAffected + aff;
                 executedStmts = executedStmts + 1;
             }
 
             if (txActive) {
-                await sess.sqlConn.CommitAsync();
+                await sess.sqlConn!.CommitAsync();
                 txActive = false;
             }
             string summarySql = executedStmts > 1
@@ -255,7 +255,7 @@ public class CrudEngine {
             return QueryOutcome.Fail(lastSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         } finally {
             if (txActive) {
-                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
+                try { await sess.sqlConn!.RollbackAsync(); } catch (Exception re) { }
             }
         }
     }
@@ -285,7 +285,7 @@ public class CrudEngine {
         await sess.EnsureBrowseConnAliveAsync();
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql, new DbParams());
+            int affected = await sess.sqlConn!.ExecuteAsync(sql, new DbParams());
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -337,7 +337,7 @@ public class CrudEngine {
         string sql = "INSERT INTO " + Dialect.QuoteIdentifier(p, table.name)
             + " (" + colsSb.ToString() + ") VALUES (" + qmSb.ToString() + ")";
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql, prms);
+            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -404,7 +404,7 @@ public class CrudEngine {
         string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.name)
             + " SET " + setSb.ToString() + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql, prms);
+            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -444,7 +444,7 @@ public class CrudEngine {
         }
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(p, table.name) + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn.ExecuteAsync(sql, prms);
+            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -486,7 +486,7 @@ public class CrudEngine {
         if (whereSql.Length == 0) { return ""; }
         string countSql = "SELECT COUNT(*) FROM " + Dialect.QuoteIdentifier(p, table.name) + " WHERE " + whereSql;
         try {
-            DbResult r = await sess.sqlConn.QueryAsync(countSql, checkParams);
+            DbResult r = await sess.sqlConn!.QueryAsync(countSql, checkParams);
             if (r != null && r.RowCount() > 0) {
                 long matches = r.GetLong(0, 0);
                 if (matches > 1L) {

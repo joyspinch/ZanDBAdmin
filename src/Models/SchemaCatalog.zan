@@ -106,11 +106,11 @@ public class SchemaCatalog {
         this.tableByLower[key] = t;
     }
 
-    public TableMeta FindObject(string name) {
+    public TableMeta? FindObject(string name) {
         if (name == null || name.Length == 0) { return null; }
-        TableMeta found = null;
-        if (this.tableByLower.TryGetValue(name.ToLower(), out found)) {
-            return found;
+        string lk = name.ToLower();
+        if (this.tableByLower.ContainsKey(lk)) {
+            return this.tableByLower[lk];
         }
         return null;
     }

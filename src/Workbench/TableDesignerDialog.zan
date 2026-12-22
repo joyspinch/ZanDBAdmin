@@ -18,9 +18,9 @@ public class TableDesignerDialog {
     DbSession session;
     Action<string> onDone;
 
-    Modal modal;
-    Input tableNameInput;
-    Panel colsHost;
+    Modal? modal = null;
+    Input? tableNameInput = null;
+    Panel? colsHost = null;
     List<Flex> colRows = new List<Flex>();
     List<Input> colNameInputs = new List<Input>();
     List<Input> colTypeInputs = new List<Input>();
@@ -28,9 +28,9 @@ public class TableDesignerDialog {
     List<Checkbox> colPkChecks = new List<Checkbox>();
     List<Checkbox> colNotNullChecks = new List<Checkbox>();
     List<bool> colActive = new List<bool>();
-    TextArea ddlPreview;
-    Label statusLabel;
-    Button execBtn;
+    TextArea? ddlPreview = null;
+    Label? statusLabel = null;
+    Button? execBtn = null;
 
     public TableDesignerDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, Action<string> onDone) {
         this.app = app;
@@ -49,7 +49,7 @@ public class TableDesignerDialog {
         this.colActive.Clear();
 
         this.modal = new Modal("新建数据表 · " + EngineKind.DisplayName(this.session.profile.engine));
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
@@ -59,9 +59,9 @@ public class TableDesignerDialog {
         nameLbl.AddClass("db-muted");
         nameLbl.AddClass("db-no-shrink");
         this.tableNameInput = new Input("例如：audit_logs");
-        this.tableNameInput.SetText("new_table");
-        this.tableNameInput.Grow();
-        this.tableNameInput.Change.Add(() => { this.RefreshDdlPreview(); });
+        this.tableNameInput!.SetText("new_table");
+        this.tableNameInput!.Grow();
+        this.tableNameInput!.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Button addAuditBtn = new Button("+ 审计时间列").Ghost().Small();
         addAuditBtn.AddClass("db-no-shrink");
@@ -116,7 +116,7 @@ public class TableDesignerDialog {
         ScrollColumn colScroll = new ScrollColumn();
         colScroll.AddClass("db-crud-scroll");
         this.colsHost = Panel.Column();
-        this.colsHost.AddClass("db-pane");
+        this.colsHost!.AddClass("db-pane");
         colScroll.Add(this.colsHost);
         body.Add(colScroll);
 
@@ -130,31 +130,31 @@ public class TableDesignerDialog {
         body.Add(prevLbl);
 
         this.ddlPreview = new TextArea("");
-        this.ddlPreview.InlineStyle("min-height: 128px; max-height: 150px; font-family: monospace;");
+        this.ddlPreview!.InlineStyle("min-height: 128px; max-height: 150px; font-family: monospace;");
         body.Add(this.ddlPreview);
 
         this.statusLabel = new Label("确认 DDL 无误后点击“执行建表”。");
-        this.statusLabel.AddClass("db-muted");
+        this.statusLabel!.AddClass("db-muted");
         body.Add(this.statusLabel);
 
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         this.execBtn = new Button("执行建表").Primary();
-        this.execBtn.Click.Add(() => { this.ExecuteCreateTable(); });
+        this.execBtn!.Click.Add(() => { this.ExecuteCreateTable(); });
         footer.Add(cancelBtn);
         footer.Add(this.execBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
+        this.modal!.Add(body);
         this.RefreshDdlPreview();
-        this.modal.Show(this.app);
+        this.modal!.Show(this.app);
     }
 
     public void OpenAddColumn(string tableName) {
         this.modal = new Modal("添加字段 · " + tableName);
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
@@ -226,7 +226,7 @@ public class TableDesignerDialog {
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         Button okBtn = new Button("执行添加").Primary();
         okBtn.Click.Add(() => {
             string cn = colName.GetText().Trim();
@@ -243,13 +243,13 @@ public class TableDesignerDialog {
         footer.Add(okBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
-        this.modal.Show(this.app);
+        this.modal!.Add(body);
+        this.modal!.Show(this.app);
     }
 
     public void OpenCreateIndex(string tableName) {
         this.modal = new Modal("新建索引 · " + tableName);
-        this.modal.Actions(new List<Control>());
+        this.modal!.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
 
@@ -284,7 +284,7 @@ public class TableDesignerDialog {
         };
 
         // 读取目标表现有列供一键点选组合联合索引
-        TableMeta meta = (this.session != null && this.session.catalog != null)
+        TableMeta? meta = (this.session != null && this.session.catalog != null)
             ? this.session.catalog.FindObject(tableName)
             : null;
         if (meta != null && meta.columns.Count > 0) {
@@ -324,7 +324,7 @@ public class TableDesignerDialog {
         Flex footer = Flex.Row().End().AlignCenter();
         footer.AddClass("db-bar");
         Button cancelBtn = new Button("取消").Ghost();
-        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        cancelBtn.Click.Add(() => { this.modal!.Hide(); });
         Button okBtn = new Button("创建索引").Primary();
         okBtn.Click.Add(() => {
             string iname = idxName.GetText().Trim();
@@ -341,8 +341,8 @@ public class TableDesignerDialog {
         footer.Add(okBtn);
         body.Add(footer);
 
-        this.modal.Add(body);
-        this.modal.Show(this.app);
+        this.modal!.Add(body);
+        this.modal!.Show(this.app);
     }
 
     void AddColumnRow(string name, string dataType, string defaultVal, bool pk, bool notNull) {
@@ -398,11 +398,11 @@ public class TableDesignerDialog {
         row.Add(pkChk);
         row.Add(nnChk);
         row.Add(rmBtn);
-        this.colsHost.Add(row);
+        this.colsHost!.Add(row);
     }
 
     string BuildCurrentCreateDdl() {
-        string tname = this.tableNameInput.GetText().Trim();
+        string tname = this.tableNameInput!.GetText().Trim();
         List<ColumnMeta> cols = new List<ColumnMeta>();
         for (int i = 0; i < this.colNameInputs.Count; i = i + 1) {
             if (!this.colActive[i]) { continue; }
@@ -420,18 +420,18 @@ public class TableDesignerDialog {
     void RefreshDdlPreview() {
         if (this.ddlPreview == null) { return; }
         string ddl = this.BuildCurrentCreateDdl();
-        this.ddlPreview.SetText(ddl.Length > 0 ? (ddl + ";") : "-- 请输入表名与至少一个字段");
+        this.ddlPreview!.SetText(ddl.Length > 0 ? (ddl + ";") : "-- 请输入表名与至少一个字段");
         this.app.RequestRedraw();
     }
 
     void ExecuteCreateTable() {
         string ddl = this.BuildCurrentCreateDdl();
         if (ddl.Length == 0) {
-            this.statusLabel.Text = "请输入表名和有效字段";
+            this.statusLabel!.Text = "请输入表名和有效字段";
             this.app.RequestRedraw();
             return;
         }
-        this.RunDdlAndClose(ddl, this.statusLabel, this.execBtn, "已创建表 " + this.tableNameInput.GetText().Trim());
+        this.RunDdlAndClose(ddl, this.statusLabel!, this.execBtn!, "已创建表 " + this.tableNameInput!.GetText().Trim());
     }
 
     void RunDdlAndClose(string ddl, Label st, Button btn, string okMsg) {
@@ -440,7 +440,7 @@ public class TableDesignerDialog {
         this.app.RequestRedraw();
 
         DbSession sess = this.session;
-        QueryOutcome outcome = null;
+        QueryOutcome? outcome = null;
         this.workQueue.Submit(this.app, () => {
             outcome = sess.RunCommandSync(ddl);
         }, (Exception ex) => {
@@ -451,7 +451,7 @@ public class TableDesignerDialog {
                 return;
             }
             if (outcome != null && outcome.ok) {
-                this.modal.Hide();
+                this.modal!.Hide();
                 if (this.onDone != null) { this.onDone(okMsg); }
             } else if (outcome != null) {
                 st.Text = outcome.SummaryText();

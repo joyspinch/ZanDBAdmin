@@ -44,13 +44,13 @@ public class DataMigrator {
             info.tableName = tblName;
             info.sourceRows = await CrudEngine.CountRowsAsync(source, tblName, "");
 
-            TableMeta srcMeta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
+            TableMeta? srcMeta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
             if (srcMeta == null) { srcMeta = new TableMeta(tblName, "TABLE"); }
             if (!srcMeta.detailLoaded || srcMeta.columns.Count == 0) {
                 await SchemaIntrospector.LoadTableDetailAsync(source, srcMeta);
             }
 
-            TableMeta dstMeta = target.catalog != null ? target.catalog.FindObject(tblName) : null;
+            TableMeta? dstMeta = target.catalog != null ? target.catalog.FindObject(tblName) : null;
             if (dstMeta == null || dstMeta.kind == "VIEW") {
                 info.targetExists = false;
                 info.targetExistingRows = 0L;
@@ -185,7 +185,7 @@ public class DataMigrator {
             }
 
             try {
-                TableMeta meta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
+                TableMeta? meta = source.catalog != null ? source.catalog.FindObject(tblName) : null;
                 if (meta == null) {
                     meta = new TableMeta(tblName, "TABLE");
                 }
@@ -202,14 +202,14 @@ public class DataMigrator {
 
                 // 1) 目标结构准备
                 if (plan.mode == MigrationPlan.ModeDropRecreate) {
-                    await target.sqlConn.ExecuteAsync(TableDdlBuilder.BuildDropTable(dstProv, tblName), new DbParams());
+                    await target.sqlConn!.ExecuteAsync(TableDdlBuilder.BuildDropTable(dstProv, tblName), new DbParams());
                 }
                 if (plan.mode == MigrationPlan.ModeCreateAndCopy || plan.mode == MigrationPlan.ModeDropRecreate) {
                     string createDdl = TableDdlBuilder.BuildCreateTable(dstProv, tblName, meta.columns, true);
-                    await target.sqlConn.ExecuteAsync(createDdl, new DbParams());
+                    await target.sqlConn!.ExecuteAsync(createDdl, new DbParams());
                 } else if (plan.mode == MigrationPlan.ModeTruncateAndCopy) {
                     string qDst = Dialect.QuoteIdentifier(dstProv, tblName);
-                    await target.sqlConn.ExecuteAsync("DELETE FROM " + qDst, new DbParams());
+                    await target.sqlConn!.ExecuteAsync("DELETE FROM " + qDst, new DbParams());
                 }
 
                 // 2) 构建跨方言冲突策略写入 SQL
@@ -237,7 +237,7 @@ public class DataMigrator {
                     string fetchSql = "SELECT " + selectCols.ToString() + " FROM " + qSrc
                         + " LIMIT " + Convert.ToString(batchSize)
                         + " OFFSET " + Convert.ToString(offset);
-                    DbResult chunk = await source.sqlConn.QueryAsync(fetchSql, new DbParams());
+                    DbResult chunk = await source.sqlConn!.QueryAsync(fetchSql, new DbParams());
                     if (chunk == null || chunk.RowCount() == 0) { break; }
 
                     int rows = chunk.RowCount();
@@ -247,7 +247,7 @@ public class DataMigrator {
                     bool useBatchTx = nativeConflictSql || plan.conflictPolicy == MigrationPlan.ConflictAbort;
                     bool batchTxActive = false;
                     if (useBatchTx) {
-                        await target.sqlConn.BeginTransactionAsync();
+                        await target.sqlConn!.BeginTransactionAsync();
                         batchTxActive = true;
                     }
                     try {
@@ -262,7 +262,7 @@ public class DataMigrator {
                             }
 
                             if (nativeConflictSql || plan.conflictPolicy == MigrationPlan.ConflictAbort) {
-                                int affected = await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                int affected = await target.sqlConn!.ExecuteAsync(writeSql, prms);
                                 if (plan.conflictPolicy == MigrationPlan.ConflictSkip && affected == 0) {
                                     stat.skippedConflictRows = stat.skippedConflictRows + 1L;
                                 } else {
@@ -270,7 +270,7 @@ public class DataMigrator {
                                 }
                             } else if (plan.conflictPolicy == MigrationPlan.ConflictSkip) {
                                 try {
-                                    await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                    await target.sqlConn!.ExecuteAsync(writeSql, prms);
                                     stat.transferredRows = stat.transferredRows + 1L;
                                 } catch (Exception dupEx) {
                                     stat.skippedConflictRows = stat.skippedConflictRows + 1L;
@@ -284,19 +284,19 @@ public class DataMigrator {
                                         if (chunk.IsNull(r, ci)) { delPrms.AddNull(); }
                                         else { delPrms.Add(chunk.GetString(r, ci)); }
                                     }
-                                    try { await target.sqlConn.ExecuteAsync(fallbackPkDeleteSql, delPrms); } catch (Exception dEx) { }
+                                    try { await target.sqlConn!.ExecuteAsync(fallbackPkDeleteSql, delPrms); } catch (Exception dEx) { }
                                 }
-                                await target.sqlConn.ExecuteAsync(writeSql, prms);
+                                await target.sqlConn!.ExecuteAsync(writeSql, prms);
                                 stat.transferredRows = stat.transferredRows + 1L;
                             }
                         }
                         if (batchTxActive) {
-                            await target.sqlConn.CommitAsync();
+                            await target.sqlConn!.CommitAsync();
                             batchTxActive = false;
                         }
                     } finally {
                         if (batchTxActive) {
-                            try { await target.sqlConn.RollbackAsync(); } catch (Exception rbEx) { }
+                            try { await target.sqlConn!.RollbackAsync(); } catch (Exception rbEx) { }
                         }
                     }
 
@@ -313,7 +313,7 @@ public class DataMigrator {
                         }
                         try {
                             string idxDdl = TableDdlBuilder.BuildCreateIndex(dstProv, tblName, im.name, im.columns, im.unique);
-                            await target.sqlConn.ExecuteAsync(idxDdl, new DbParams());
+                            await target.sqlConn!.ExecuteAsync(idxDdl, new DbParams());
                         } catch (Exception idxEx) { }
                     }
                 }
@@ -454,7 +454,7 @@ public class DataMigrator {
 
         for (int i = 0; i < tables.Count; i = i + 1) {
             string tbl = tables[i];
-            TableMeta meta = source.catalog != null ? source.catalog.FindObject(tbl) : null;
+            TableMeta? meta = source.catalog != null ? source.catalog.FindObject(tbl) : null;
             if (meta != null) {
                 if (!meta.detailLoaded) { await SchemaIntrospector.LoadTableDetailAsync(source, meta); }
                 string ddl = TableDdlBuilder.BuildCreateTable(targetProviderId, tbl, meta.columns, true);
@@ -464,7 +464,7 @@ public class DataMigrator {
                 }
             }
             string qSrc = Dialect.QuoteIdentifier(source.ProviderId(), tbl);
-            DbResult rows = await source.sqlConn.QueryAsync("SELECT * FROM " + qSrc, new DbParams());
+            DbResult rows = await source.sqlConn!.QueryAsync("SELECT * FROM " + qSrc, new DbParams());
             if (rows != null && rows.RowCount() > 0) {
                 sb.Append(DataExporter.ToSqlInserts(rows, tbl, targetProviderId));
                 sb.Append("\n");

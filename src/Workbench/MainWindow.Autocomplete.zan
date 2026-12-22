@@ -12,7 +12,7 @@ public partial class MainWindow {
     public void ScheduleCompletionRefresh(bool userTyped) {
         if (this.app == null) { return; }
         bool typed = userTyped;
-        this.app.TryPost(() => {
+        this.app!.TryPost(() => {
             this.SaveCurrentQueryTabState();
             this.UpdateQueryCaretAndSelectionUi();
             if (typed || this.acPopupOpen) {
@@ -61,12 +61,12 @@ public partial class MainWindow {
             this.HideCompletionPopup();
             return;
         }
-        string text = this.sqlEditor.GetText();
-        int caret = this.sqlEditor.cursorPos;
+        string text = this.sqlEditor!.GetText();
+        int caret = this.sqlEditor!.cursorPos;
         if (caret < 0) { caret = 0; }
         if (caret > text.Length) { caret = text.Length; }
 
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         int engine = sess != null ? sess.profile.engine : EngineKind.SQLite;
         bool isRedis = EngineKind.IsRedis(engine);
         SchemaCatalog cat = sess != null ? sess.catalog : null;
@@ -106,7 +106,7 @@ public partial class MainWindow {
     }
 
     void ShowOrUpdateCompletionPopup() {
-        if (this.app == null || this.app.overlayHost == null || this.sqlEditor == null
+        if (this.app == null || this.app!.overlayHost == null || this.sqlEditor == null
             || this.currentCompletions == null || this.currentCompletions.Count == 0) {
             this.HideCompletionPopup();
             return;
@@ -114,10 +114,10 @@ public partial class MainWindow {
 
         if (this.acPopup == null) {
             this.acPopup = new CompletionPopupPanel();
-            this.acPopup.AddClass("db-ac-popup");
-            this.acPopup.onEscape = () => {
+            this.acPopup!.AddClass("db-ac-popup");
+            this.acPopup!.onEscape = () => {
                 this.HideCompletionPopup();
-                if (this.sqlEditor != null) { this.sqlEditor.Focus(); }
+                if (this.sqlEditor != null) { this.sqlEditor!.Focus(); }
             };
         }
 
@@ -135,7 +135,7 @@ public partial class MainWindow {
             winStart = Math.Max(0, total - showCount);
         }
 
-        this.ClearHost(this.acPopup);
+        this.ClearHost(this.acPopup!);
         for (int k = 0; k < showCount; k = k + 1) {
             int itemIdx = winStart + k;
             CompletionItem item = this.currentCompletions[itemIdx];
@@ -174,33 +174,33 @@ public partial class MainWindow {
             row.Click.Add(() => {
                 this.AcceptCompletion(capturedIdx);
             });
-            this.acPopup.Add(row);
+            this.acPopup!.Add(row);
         }
 
         Label foot = new Label("↑↓ 选择 (" + Convert.ToString(this.acSelectedIndex + 1) + "/" + Convert.ToString(total) + ") · Tab/Enter 采纳 · Esc 关闭");
         foot.AddClass("db-ac-footer");
-        this.acPopup.Add(foot);
+        this.acPopup!.Add(foot);
 
         int ax = 0;
         int ay = 0;
-        this.sqlEditor.GetCaretPopupAnchor(this.app, out ax, out ay);
-        this.acPopup.SetShown(true);
+        this.sqlEditor!.GetCaretPopupAnchor(this.app!, out ax, out ay);
+        this.acPopup!.SetShown(true);
         this.acPopupOpen = true;
-        this.app.overlayHost.ShowAt(this.app, this.acPopup, ax, ay);
-        this.app.RequestRedraw();
+        this.app!.overlayHost.ShowAt(this.app, this.acPopup, ax, ay);
+        this.app!.RequestRedraw();
     }
 
     public void HideCompletionPopup() {
         bool wasOpen = this.acPopupOpen;
         this.acPopupOpen = false;
-        if (this.acPopup != null && this.app != null && this.app.overlayHost != null) {
+        if (this.acPopup != null && this.app != null && this.app!.overlayHost != null) {
             if (wasOpen) {
-                this.app.overlayHost.Hide(this.acPopup);
+                this.app!.overlayHost.Hide(this.acPopup);
             }
-            this.acPopup.SetShown(false);
+            this.acPopup!.SetShown(false);
         }
         if (wasOpen && this.app != null) {
-            this.app.RequestRedraw();
+            this.app!.RequestRedraw();
         }
     }
 
@@ -219,9 +219,9 @@ public partial class MainWindow {
         if (!this.IsCompletionPopupOpen()) { return; }
         if (this.sqlEditor != null) {
             if (fromEnter) {
-                this.sqlEditor.suppressNextEnterChar = true;
+                this.sqlEditor!.suppressNextEnterChar = true;
             } else {
-                this.sqlEditor.suppressNextTabChar = true;
+                this.sqlEditor!.suppressNextTabChar = true;
             }
         }
         this.AcceptCompletion(this.acSelectedIndex);
@@ -229,14 +229,14 @@ public partial class MainWindow {
 
     public bool HandleEditorTabKey(bool hasShift) {
         if (this.sqlEditor == null || hasShift) { return false; }
-        this.sqlEditor.suppressNextTabChar = true;
+        this.sqlEditor!.suppressNextTabChar = true;
 
-        string text = this.sqlEditor.GetText();
-        int caret = this.sqlEditor.cursorPos;
+        string text = this.sqlEditor!.GetText();
+        int caret = this.sqlEditor!.cursorPos;
         if (caret < 0) { caret = 0; }
         if (caret > text.Length) { caret = text.Length; }
 
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         int engine = sess != null ? sess.profile.engine : EngineKind.SQLite;
         bool isRedis = EngineKind.IsRedis(engine);
 
@@ -263,7 +263,7 @@ public partial class MainWindow {
         }
 
         this.suppressEditorChangeCompletion = true;
-        this.sqlEditor.Insert("  ");
+        this.sqlEditor!.Insert("  ");
         this.suppressEditorChangeCompletion = false;
         this.SaveCurrentQueryTabState();
         this.UpdateQueryCaretAndSelectionUi();
@@ -277,20 +277,20 @@ public partial class MainWindow {
         CompletionItem item = this.currentCompletions[index];
         this.HideCompletionPopup();
 
-        this.sqlEditor.ClampCursor();
-        string text = this.sqlEditor.GetText();
-        int pos = this.sqlEditor.cursorPos;
+        this.sqlEditor!.ClampCursor();
+        string text = this.sqlEditor!.GetText();
+        int pos = this.sqlEditor!.cursorPos;
         if (pos < 0) { pos = 0; }
         if (pos > text.Length) { pos = text.Length; }
 
-        DbSession sess = this.ActiveSession();
+        DbSession? sess = this.ActiveSession();
         bool isRedis = sess != null && EngineKind.IsRedis(sess.profile.engine);
 
         int start = pos;
         int end = pos;
-        if (this.sqlEditor.HasSel()) {
-            start = this.sqlEditor.SelStart();
-            end = this.sqlEditor.SelEnd();
+        if (this.sqlEditor!.HasSel()) {
+            start = this.sqlEditor!.SelStart();
+            end = this.sqlEditor!.SelEnd();
         } else {
             while (start > 0 && CompletionEngine.IsWordChar(text[start - 1] & 255, isRedis)) {
                 start = start - 1;
@@ -366,19 +366,19 @@ public partial class MainWindow {
         }
 
         this.suppressEditorChangeCompletion = true;
-        this.sqlEditor.SetText(next);
-        this.sqlEditor.cursorPos = targetCaret;
-        this.sqlEditor.selAnchor = -1;
-        this.sqlEditor.ClampCursor();
+        this.sqlEditor!.SetText(next);
+        this.sqlEditor!.cursorPos = targetCaret;
+        this.sqlEditor!.selAnchor = -1;
+        this.sqlEditor!.ClampCursor();
         this.suppressEditorChangeCompletion = false;
 
         this.SaveCurrentQueryTabState();
         this.UpdateQueryCaretAndSelectionUi();
-        this.sqlEditor.Focus();
+        this.sqlEditor!.Focus();
 
         if (MainWindow.ShouldAutoOpenAtCaret(next, targetCaret, isRedis) && (next[targetCaret - 1] & 255) == 32) {
             this.EvaluateCompletions(true, false);
         }
-        this.app.RequestRedraw();
+        this.app!.RequestRedraw();
     }
 }

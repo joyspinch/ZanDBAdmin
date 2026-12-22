@@ -21,7 +21,7 @@ namespace ZanDBAdmin;
 [ThreadSafe]
 public class QueryTabSlot {
     public string tabId = "";
-    public IDbConnection sqlConn = null;
+    public IDbConnection? sqlConn = null;
     public bool sharedFallback = false;
     public bool inTransaction = false;
     public bool isRunning = false;
@@ -41,7 +41,7 @@ public partial class DbSession {
     object tabSlotsLock = new object();
 
     // 打开一条与当前 profile 配置一致的独立物理 SQL 连接（用于查询页签隔离、后台探针或断线自动重连）。
-    public async IDbConnection OpenStandaloneSqlConnectionAsync() {
+    public async IDbConnection? OpenStandaloneSqlConnectionAsync() {
         int kind = this.profile.engine;
         string host = this.profile.host.Length > 0 ? this.profile.host : "127.0.0.1";
         int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
@@ -108,16 +108,16 @@ public partial class DbSession {
         if (EngineKind.IsRedis(this.profile.engine)) {
             return this.redisClient != null;
         }
-        if (this.sqlConn != null && this.sqlConn.IsConnected()) {
+        if (this.sqlConn != null && this.sqlConn!.IsConnected()) {
             return true;
         }
         if (this.inTransaction) {
             return false;
         }
         try {
-            IDbConnection fresh = await this.OpenStandaloneSqlConnectionAsync();
+            IDbConnection? fresh = await this.OpenStandaloneSqlConnectionAsync();
             if (fresh != null && fresh.IsConnected()) {
-                IDbConnection old = this.sqlConn;
+                IDbConnection? old = this.sqlConn;
                 this.sqlConn = fresh;
                 this.inTransaction = false;
                 if (old != null && old != fresh) {
@@ -141,9 +141,8 @@ public partial class DbSession {
     QueryTabSlot FindOrCreateSlotRecord(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
         lock (this.tabSlotsLock) {
-            QueryTabSlot found = null;
-            if (this.tabSlots.TryGetValue(key, out found) && found != null) {
-                return found;
+            if (this.tabSlots.ContainsKey(key)) {
+                return this.tabSlots[key];
             }
             QueryTabSlot created = new QueryTabSlot(key);
             this.tabSlots[key] = created;
@@ -154,9 +153,8 @@ public partial class DbSession {
     public bool IsTabInTransaction(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
         lock (this.tabSlotsLock) {
-            QueryTabSlot s = null;
-            if (this.tabSlots.TryGetValue(key, out s) && s != null) {
-                return s.inTransaction;
+            if (this.tabSlots.ContainsKey(key)) {
+                return this.tabSlots[key].inTransaction;
             }
         }
         return false;
@@ -165,9 +163,8 @@ public partial class DbSession {
     public bool IsTabRunning(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
         lock (this.tabSlotsLock) {
-            QueryTabSlot s = null;
-            if (this.tabSlots.TryGetValue(key, out s) && s != null) {
-                return s.isRunning;
+            if (this.tabSlots.ContainsKey(key)) {
+                return this.tabSlots[key].isRunning;
             }
         }
         return false;
@@ -175,7 +172,7 @@ public partial class DbSession {
 
     async QueryTabSlot EnsureTabSlotOpenAsync(string tabId) {
         QueryTabSlot slot = this.FindOrCreateSlotRecord(tabId);
-        if (slot.sqlConn != null && slot.sqlConn.IsConnected()) {
+        if (slot.sqlConn != null && slot.sqlConn!.IsConnected()) {
             return slot;
         }
         if (slot.sqlConn != null) {
@@ -194,7 +191,7 @@ public partial class DbSession {
             }
         }
 
-        IDbConnection opened = await this.OpenStandaloneSqlConnectionAsync();
+        IDbConnection? opened = await this.OpenStandaloneSqlConnectionAsync();
         if (opened == null) {
             return slot;
         }
@@ -218,9 +215,10 @@ public partial class DbSession {
 
     public void CloseTabSlot(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
-        QueryTabSlot slot = null;
+        QueryTabSlot? slot = null;
         lock (this.tabSlotsLock) {
-            if (this.tabSlots.TryGetValue(key, out slot)) {
+            if (this.tabSlots.ContainsKey(key)) {
+                slot = this.tabSlots[key];
                 this.tabSlots.Remove(key);
             }
         }
@@ -240,13 +238,13 @@ public partial class DbSession {
         }
     }
 
-    static void DisposeSlotConnection(QueryTabSlot slot) {
+    static void DisposeSlotConnection(QueryTabSlot? slot) {
         if (slot == null || slot.sqlConn == null) { return; }
         if (!slot.sharedFallback) {
             if (slot.inTransaction) {
-                try { slot.sqlConn.Rollback(); } catch (Exception re) { }
+                try { slot.sqlConn!.Rollback(); } catch (Exception re) { }
             }
-            try { slot.sqlConn.Close(); } catch (Exception ce) { }
+            try { slot.sqlConn!.Close(); } catch (Exception ce) { }
         }
         slot.inTransaction = false;
         slot.isRunning = false;
@@ -264,14 +262,14 @@ public partial class DbSession {
             return QueryOutcome.Fail("BEGIN", "只读保护模式下无需开启写入事务", 0L);
         }
         QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
-        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+        if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
             return QueryOutcome.Fail("BEGIN", "无法打开查询页独立连接", DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         if (slot.inTransaction) {
             return QueryOutcome.Exec("BEGIN", 0, 0L);
         }
         try {
-            await slot.sqlConn.BeginTransactionAsync();
+            await slot.sqlConn!.BeginTransactionAsync();
             slot.inTransaction = true;
             return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -282,11 +280,11 @@ public partial class DbSession {
     public async QueryOutcome TabCommitTxAsync(string tabId) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
         QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
-        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+        if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
             return QueryOutcome.Fail("COMMIT", "当前查询连接未打开", 0L);
         }
         try {
-            await slot.sqlConn.CommitAsync();
+            await slot.sqlConn!.CommitAsync();
             slot.inTransaction = false;
             return QueryOutcome.Exec("COMMIT", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -297,11 +295,11 @@ public partial class DbSession {
     public async QueryOutcome TabRollbackTxAsync(string tabId) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
         QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
-        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+        if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
             return QueryOutcome.Fail("ROLLBACK", "当前查询连接未打开", 0L);
         }
         try {
-            await slot.sqlConn.RollbackAsync();
+            await slot.sqlConn!.RollbackAsync();
             slot.inTransaction = false;
             return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -338,7 +336,7 @@ public partial class DbSession {
         }
 
         QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
-        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+        if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
             return QueryOutcome.Fail(cmd, "无法建立独立查询连接", DateTime.GetCurrentUnixMilliseconds() - t0);
         }
 
@@ -346,14 +344,14 @@ public partial class DbSession {
         slot.isRunning = true;
         try {
             if (DbSession.ExpectsResultSet(cmd)) {
-                DbResult res = await slot.sqlConn.QueryAsync(cmd, new DbParams());
+                DbResult res = await slot.sqlConn!.QueryAsync(cmd, new DbParams());
                 slot.isRunning = false;
                 if (slot.cancelRequested) {
                     return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
                 return QueryOutcome.Rows(cmd, res, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
-            int affected = await slot.sqlConn.ExecuteAsync(cmd, new DbParams());
+            int affected = await slot.sqlConn!.ExecuteAsync(cmd, new DbParams());
             slot.isRunning = false;
             return QueryOutcome.Exec(cmd, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
@@ -399,7 +397,7 @@ public partial class DbSession {
             batch.statementSqls.Add(oneSql);
             batch.outcomes.Add(outOne);
 
-            int rows = (outOne.hasResultSet && outOne.result != null) ? outOne.result.RowCount() : outOne.affectedRows;
+            int rows = (outOne.hasResultSet && outOne.result != null) ? outOne.result!.RowCount() : outOne.affectedRows;
             List<string> logRow = new List<string>();
             logRow.Add(Convert.ToString(i + 1));
             logRow.Add(outOne.ok ? "OK" : "ERROR");
@@ -415,7 +413,7 @@ public partial class DbSession {
             if (outOne.ok) {
                 batch.succeededStatements = batch.succeededStatements + 1;
                 if (outOne.hasResultSet && outOne.result != null) {
-                    string title = "结果集 " + Convert.ToString(rsSeq) + " (" + Convert.ToString(outOne.result.RowCount()) + " 行)";
+                    string title = "结果集 " + Convert.ToString(rsSeq) + " (" + Convert.ToString(outOne.result!.RowCount()) + " 行)";
                     rsSeq = rsSeq + 1;
                     batch.resultTabTitles.Add(title);
                     batch.resultTables.Add(outOne.result);
@@ -458,9 +456,11 @@ public partial class DbSession {
     // - 其余驱动：安全关闭该槽位独立 socket 连接以唤醒阻塞读取，下次执行自动透明重开。
     public async bool CancelTabQueryAsync(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
-        QueryTabSlot slot = null;
+        QueryTabSlot? slot = null;
         lock (this.tabSlotsLock) {
-            this.tabSlots.TryGetValue(key, out slot);
+            if (this.tabSlots.ContainsKey(key)) {
+                slot = this.tabSlots[key];
+            }
         }
         if (slot == null) { return false; }
         slot.cancelRequested = true;
@@ -478,7 +478,7 @@ public partial class DbSession {
         }
 
         if ((kind == EngineKind.MySQL || kind == EngineKind.MariaDB) && slot.backendId > 0L) {
-            IDbConnection ctrl = null;
+            IDbConnection? ctrl = null;
             try {
                 ctrl = await this.OpenStandaloneSqlConnectionAsync();
                 if (ctrl != null) {
@@ -492,7 +492,7 @@ public partial class DbSession {
         }
 
         if (EngineKind.IsPgFamily(kind) && slot.backendId > 0L) {
-            IDbConnection ctrl = null;
+            IDbConnection? ctrl = null;
             try {
                 ctrl = await this.OpenStandaloneSqlConnectionAsync();
                 if (ctrl != null) {
@@ -506,7 +506,7 @@ public partial class DbSession {
         }
 
         if (!slot.sharedFallback && slot.sqlConn != null) {
-            try { slot.sqlConn.Close(); } catch (Exception e) { }
+            try { slot.sqlConn!.Close(); } catch (Exception e) { }
             slot.sqlConn = null;
             slot.inTransaction = false;
             return true;

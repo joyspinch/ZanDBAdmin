@@ -13,7 +13,7 @@ public class QueryOutcome {
     public long elapsedMs = 0L;
     public int affectedRows = 0;
     public bool hasResultSet = false;
-    public DbResult result = null;
+    public DbResult? result = null;
     public bool isRedis = false;
     public string redisOutput = "";
 
@@ -68,8 +68,8 @@ public class QueryOutcome {
             return "Redis 命令成功 (" + Convert.ToString(this.elapsedMs) + " ms)";
         }
         if (this.hasResultSet && this.result != null) {
-            return "返回 " + Convert.ToString(this.result.RowCount()) + " 行 × "
-                + Convert.ToString(this.result.ColumnCount()) + " 列 ("
+            return "返回 " + Convert.ToString(this.result!.RowCount()) + " 行 × "
+                + Convert.ToString(this.result!.ColumnCount()) + " 列 ("
                 + Convert.ToString(this.elapsedMs) + " ms)";
         }
         return "影响 " + Convert.ToString(this.affectedRows) + " 行 ("
