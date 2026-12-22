@@ -1,4 +1,5 @@
 build/
+dist/
 .zan-cache/
 *.db-journal
 *.db-wal
