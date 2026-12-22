@@ -71,6 +71,10 @@ public class WorkbenchKeyRouter : IKeyRouter {
                     return true;
                 }
             } else {
+                if (keyCode == 27 && this.win.IsSqlFindBarOpen()) {
+                    this.win.CloseSqlFindBar();
+                    return true;
+                }
                 // 浮层未打开时按 Tab：若光标后有待补全标识或子句则触发补全，否则插入代码缩进且不跳失焦点
                 if (keyCode == 9 && !hasPrimary && !hasAlt) {
                     if (this.win.HandleEditorTabKey(hasShift)) {
@@ -79,10 +83,19 @@ public class WorkbenchKeyRouter : IKeyRouter {
                 }
             }
 
+            // Cmd/Ctrl + /：单行或选区多行 SQL 注释一键切换
+            if (keyCode == 47 && hasPrimary && !hasShift && !hasAlt) {
+                this.win.ToggleEditorLineComment();
+                return true;
+            }
+
             // 左右上下方向键 / Home / End / 全选移动光标或选区后同步刷新浮层与行号列号指示器
             if ((keyCode >= 35 && keyCode <= 40) || ((keyCode == 65 || keyCode == 97) && hasPrimary)) {
                 this.win.ScheduleCompletionRefresh(false);
             }
+        } else if (keyCode == 27 && this.win.IsSqlFindBarOpen() && this.win.IsSqlFindInputFocused(focused)) {
+            this.win.CloseSqlFindBar();
+            return true;
         }
 
         if (!hasPrimary || hasAlt) { return false; }
@@ -137,10 +150,28 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + Shift + F：SQL 格式化
-        if ((keyCode == 70 || keyCode == 102) && hasShift && this.win.ActiveWorkspaceTabIndex() == 2) {
+        // Cmd/Ctrl + F：打开/聚焦 SQL 内联查找与替换栏；Cmd/Ctrl + Shift + F：格式化 SQL
+        if ((keyCode == 70 || keyCode == 102) && this.win.ActiveWorkspaceTabIndex() == 2) {
             this.win.HideCompletionPopup();
-            this.win.FormatEditorSql();
+            if (hasShift) {
+                this.win.FormatEditorSql();
+            } else {
+                this.win.ToggleSqlFindBar();
+            }
+            return true;
+        }
+
+        // Cmd/Ctrl + S（保存 SQL 脚本） / Cmd/Ctrl + Shift + S（另存为）
+        if ((keyCode == 83 || keyCode == 115) && this.win.ActiveWorkspaceTabIndex() == 2) {
+            this.win.HideCompletionPopup();
+            this.win.SaveCurrentQueryScript(hasShift);
+            return true;
+        }
+
+        // Cmd/Ctrl + O：打开外部 SQL 脚本
+        if ((keyCode == 79 || keyCode == 111) && !hasShift) {
+            this.win.ShowWorkspaceTab(2);
+            this.win.OpenSqlScriptFileNative();
             return true;
         }
 

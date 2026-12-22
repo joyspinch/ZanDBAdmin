@@ -311,6 +311,12 @@ public partial class MainWindow {
         this.btnDeleteRow.Tip = "删除表格中勾选/选中的 1 行或多行";
         this.btnDeleteRow.Click.Add(() => { this.PromptDeleteSelectedRows(); });
 
+        Button btnImportTbl = new Button("导入").Ghost().Small();
+        btnImportTbl.Icon = "upload";
+        btnImportTbl.AddClass("db-no-shrink");
+        btnImportTbl.Tip = "导入本地 CSV / TSV / JSON 文件或剪贴板表格数据到当前表";
+        btnImportTbl.Click.Add(() => { this.OpenImportDataDialog(this.activeTableName); });
+
         Button btnExpCsv = new Button("CSV").Ghost().Small();
         btnExpCsv.Icon = "download";
         btnExpCsv.AddClass("db-no-shrink");
@@ -330,6 +336,7 @@ public partial class MainWindow {
         crudGroup.Add(this.btnDirectCloneRow);
         crudGroup.Add(this.btnEditRow);
         crudGroup.Add(this.btnDeleteRow);
+        crudGroup.Add(btnImportTbl);
         crudGroup.Add(btnExpCsv);
         crudGroup.Add(btnExpJson);
         crudGroup.Add(btnExpSql);

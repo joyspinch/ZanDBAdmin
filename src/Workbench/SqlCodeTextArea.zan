@@ -66,6 +66,21 @@ public class SqlCodeTextArea : TextArea {
         col1 = (pos - lineStart) + 1;
     }
 
+    // 将指定字符偏移所在行滚动到可视视口内（即使焦点位于上方查找栏也能平滑跟随定位）。
+    public void RevealPos(App app, int pos) {
+        if (app == null || this.rows == null || this.rows.Count == 0) { return; }
+        int lineH = TextArea.LineHeight(app);
+        if (lineH <= 0) { return; }
+        int row = this.RowOfPos(pos);
+        int caretTop = row * lineH;
+        int viewH = Math.Max(lineH, this.bh - app.Scale(16));
+        if (caretTop < this.scrollY) {
+            this.scrollY = caretTop;
+        } else if (caretTop + lineH > this.scrollY + viewH) {
+            this.scrollY = caretTop + lineH - viewH;
+        }
+    }
+
     // 计算当前 cursorPos 对应的光标底部像素坐标（供 OverlayHost.ShowAt 紧贴光标弹出候选列表）。
     public void GetCaretPopupAnchor(App app, out int anchorX, out int anchorY) {
         anchorX = this.bx + 12;

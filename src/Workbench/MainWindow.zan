@@ -5,6 +5,7 @@ using Zan.Data;
 using Zan.Data.Orm;
 using Zan.Gui;
 using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
 using Zan.Gui.Markup.Forms;
 using Zan.Gui.Platform.Common;
 using Zan.Gui.Testing;
@@ -44,6 +45,7 @@ public partial class MainWindow {
     int tsDisconnect = -1;
     int tsNewQuery = -1;
     int tsNewTable = -1;
+    int tsImport = -1;
     int tsToggleInsp = -1;
     int tsMonitor = -1;
     int tsMigrate = -1;
@@ -163,7 +165,16 @@ public partial class MainWindow {
     Button btnExplainQuery;
     Button btnFormatSql;
     Button btnTriggerAc;
+    Button btnOpenSqlScript;
     Button btnSaveSqlScript;
+    Button btnToggleFind;
+    Flex sqlFindBar;
+    Input sqlFindInput;
+    Input sqlReplaceInput;
+    Label sqlFindCountLabel;
+    bool sqlFindBarOpen = false;
+    int sqlLastMatchStart = -1;
+    int sqlLastMatchEnd = -1;
     Button btnExportCsv;
     Button btnExportJson;
     Button btnExportSql;
@@ -211,6 +222,15 @@ public partial class MainWindow {
         return focused != null && this.sqlEditor != null && focused == this.sqlEditor;
     }
 
+    public bool IsSqlFindBarOpen() {
+        return this.sqlFindBarOpen;
+    }
+
+    public bool IsSqlFindInputFocused(Control focused) {
+        return focused != null && ((this.sqlFindInput != null && focused == this.sqlFindInput)
+            || (this.sqlReplaceInput != null && focused == this.sqlReplaceInput));
+    }
+
     public bool IsCompletionPopupOpen() {
         return this.acPopupOpen && this.currentCompletions != null && this.currentCompletions.Count > 0;
     }
@@ -255,7 +275,7 @@ public partial class MainWindow {
         this.statusBar = new StatusBar();
         this.statusBar.AddClass("db-status-bar");
         this.statusBar.AddLeft("就绪");
-        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行当前/选中 · ↑↓/Tab 候选补全 · Cmd/Ctrl+I 开关检视器 · Cmd/Ctrl+W 关闭页签");
+        this.statusBar.AddRight("Cmd/Ctrl+Enter 运行 · Cmd/Ctrl+F 查找替换 · Cmd/Ctrl+/ 注释 · Cmd/Ctrl+S 保存 · ↑↓/Tab 补全");
         this.statusBar.AddRight("活跃连接: 0");
         shell.Add(this.statusBar);
 
@@ -276,6 +296,9 @@ public partial class MainWindow {
         this.UpdateQueryCaretAndSelectionUi();
         this.ShowWorkspaceTab(2);
         this.ConnectProfile(this.profiles[0]);
+        this.app.TryPost(() => {
+            this.app.RegisterLoopParticipant(this.app, new MonitorAutoTimer(this));
+        });
 
         this.form.Run();
         this.HideCompletionPopup();
@@ -306,6 +329,7 @@ public partial class MainWindow {
         this.mainToolStrip.AddSeparator();
         this.tsNewQuery = this.mainToolStrip.Add("新建查询", "terminal");
         this.tsNewTable = this.mainToolStrip.Add("新建表", "table");
+        this.tsImport = this.mainToolStrip.Add("导入数据", "upload");
         this.mainToolStrip.AddSeparator();
         this.tsToggleInsp = this.mainToolStrip.Add("行检视器", "sidebar");
 
@@ -328,6 +352,8 @@ public partial class MainWindow {
                 this.AddNewQueryTab("");
             } else if (idx == this.tsNewTable) {
                 this.OpenCreateTableDialog();
+            } else if (idx == this.tsImport) {
+                this.OpenImportDataDialog(this.currentWorkspaceTab == 0 ? this.activeTableName : "");
             } else if (idx == this.tsToggleInsp) {
                 if (this.currentWorkspaceTab != 0) {
                     this.ShowWorkspaceTab(0);
@@ -680,6 +706,14 @@ public partial class MainWindow {
             NativeClipboard.SetText(this.FormatSingleRowInsertSql(res, rTarget, this.activeTableName));
             Toast.Show(this.app, "已复制 INSERT 语句");
         }));
+        items.Add(TableContextMenuItem.Item("复制当前页为 Markdown 表格", "code", (s, ds, r, c) => {
+            NativeClipboard.SetText(DataExporter.ToMarkdownTable(res));
+            Toast.Show(this.app, "已复制 Markdown 表格");
+        }));
+        items.Add(TableContextMenuItem.Item("复制当前页为 TSV (直贴 Excel)", "table", (s, ds, r, c) => {
+            NativeClipboard.SetText(DataExporter.ToTsv(res));
+            Toast.Show(this.app, "已复制 TSV 表格（可直接粘贴到 Excel / 飞书表格）");
+        }));
         items.Add(TableContextMenuItem.Item("弹窗编辑选中行...", "edit", (s, ds, r, c) => {
             this.OpenEditSelectedRowDialog();
         }));
@@ -714,7 +748,15 @@ public partial class MainWindow {
             NativeClipboard.SetText(this.FormatSingleRowJson(res, row));
             Toast.Show(this.app, "已复制整行 JSON");
         }));
-        items.Add(TableContextMenuItem.Item("导出结果集为 CSV", "download", (s, ds, r, c) => {
+        items.Add(TableContextMenuItem.Item("复制结果集为 Markdown 表格", "code", (s, ds, r, c) => {
+            NativeClipboard.SetText(DataExporter.ToMarkdownTable(res));
+            Toast.Show(this.app, "已复制 Markdown 表格");
+        }));
+        items.Add(TableContextMenuItem.Item("复制结果集为 TSV (直贴 Excel)", "table", (s, ds, r, c) => {
+            NativeClipboard.SetText(DataExporter.ToTsv(res));
+            Toast.Show(this.app, "已复制 TSV 表格（可直接粘贴到 Excel / 飞书表格）");
+        }));
+        items.Add(TableContextMenuItem.Item("导出结果集为 CSV...", "download", (s, ds, r, c) => {
             this.ExportResult("csv", res, "grid_export");
         }));
         return items;
@@ -807,5 +849,73 @@ public partial class MainWindow {
 
         m.Add(body);
         m.Show(this.app);
+    }
+
+    bool CanUseNativeFileDialog() {
+        string uiScript = Environment.GetEnvironmentVariable("ZAN_UI_SCRIPT");
+        return FileDialog.IsSupported && (uiScript == null || uiScript.Length == 0);
+    }
+
+    public void OpenImportDataDialog(string preselectedTable) {
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "Redis 连接请使用右键「+ 新建 Redis Key」录入键值");
+            return;
+        }
+        if (sess.profile.readOnly) {
+            Toast.Show(this.app, "当前连接处于只读保护模式，无法导入写入数据");
+            return;
+        }
+        string connId = sess.profile.id;
+        ImportDataDialog dlg = new ImportDataDialog(this.app, this.workQueue, sess, (ImportReport rep) => {
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            this.RefreshCompletions();
+            if (rep != null && rep.targetTable != null && rep.targetTable.Length > 0) {
+                this.OpenOrActivateTableTab(connId, rep.targetTable, false, 0);
+                this.LoadActiveTableRows();
+            }
+            string sum = rep != null ? rep.summary : "数据导入完成";
+            this.SetStatus(sum);
+            Toast.Show(this.app, sum);
+        });
+        dlg.Open(preselectedTable);
+    }
+
+    public void OpenCreateRedisKeyDialog(string connId) {
+        this.ActivateConnectionSilent(connId);
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 Redis 实例");
+            return;
+        }
+        string targetConnId = sess.profile.id;
+        RedisKeyDialog dlg = new RedisKeyDialog(this.app, this.workQueue, sess, (string savedKey) => {
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            if (savedKey != null && savedKey.Length > 0) {
+                this.InspectRedisKeyInWorkspace(targetConnId, savedKey);
+                Toast.Show(this.app, "已保存 Redis Key: " + savedKey);
+            }
+        });
+        dlg.OpenCreateKey();
+    }
+
+    public void OpenEditRedisTtlDialog(string connId, string key) {
+        this.ActivateConnectionSilent(connId);
+        DbSession sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            return;
+        }
+        string targetConnId = sess.profile.id;
+        RedisKeyDialog dlg = new RedisKeyDialog(this.app, this.workQueue, sess, (string savedKey) => {
+            this.InspectRedisKeyInWorkspace(targetConnId, savedKey);
+            Toast.Show(this.app, "已更新 TTL: " + savedKey);
+        });
+        dlg.OpenEditTtl(key);
     }
 }

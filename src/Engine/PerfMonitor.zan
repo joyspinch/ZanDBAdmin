@@ -23,7 +23,7 @@ public class PerfMonitor {
 
     public void Record(string engineName, string sql, long elapsedMs, int rowCount, bool ok) {
         string clean = sql != null ? sql.Replace("\r", " ").Replace("\n", " ").Trim() : "";
-        if (clean.Length > 220) { clean = clean.Substring(0, 220) + "..."; }
+        clean = BrowseTabModel.TruncateUtf8(clean, 240, "...");
         QueryProfileEntry entry = new QueryProfileEntry(
             DateTime.GetCurrentUnixMilliseconds(),
             engineName != null ? engineName : "",

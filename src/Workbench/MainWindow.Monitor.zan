@@ -2,15 +2,58 @@ using System;
 using System.Collections.Generic;
 using Zan.Data;
 using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
+// 零空闲开销的性能监测定时轮询参与者（弱引用持有 MainWindow，杜绝 ARC 循环引用；未开启自动刷新或不在性能监测页时 NextDeadline 返回 -1，0% 空闲 CPU）。
+public class MonitorAutoTimer : AppLoopParticipant {
+    weak MainWindow win;
+    int lastTickMs = 0;
+
+    public MonitorAutoTimer(MainWindow win) {
+        this.win = win;
+    }
+
+    public int NextDeadline() {
+        MainWindow w = this.win;
+        if (w == null) { return -1; }
+        int interval = w.ActiveMonitorAutoIntervalMs();
+        if (interval <= 0) { return -1; }
+        if (this.lastTickMs <= 0) { return 0; }
+        return this.lastTickMs + interval;
+    }
+
+    public void Tick(App app, int now) {
+        MainWindow w = this.win;
+        if (w == null) { return; }
+        int interval = w.ActiveMonitorAutoIntervalMs();
+        if (interval <= 0) {
+            this.lastTickMs = 0;
+            return;
+        }
+        if (this.lastTickMs <= 0) {
+            this.lastTickMs = now;
+            return;
+        }
+        if (now - this.lastTickMs >= interval) {
+            this.lastTickMs = now;
+            w.TriggerAutoPerfRefresh();
+        }
+    }
+}
+
 // MainWindow 性能监测与查询剖析面板分片：
-// - 顶部采用统一的 40px 固定高度 .db-toolbar-strip（消除按钮贴顶裁切与高度跳变）；
-// - 核心指标栏改用标准 `Grid.Of(3)` 严格三等宽列排版（两行六卡垂直列边线 100% 像素对齐，不受指标文案长短影响）。
+// - 顶部采用统一的 40px 固定高度 .db-toolbar-strip，内置自动轮询档位（手动 / 3秒 / 5秒 / 10秒）；
+// - 核心指标栏采用标准 `Grid.Of(3)` 严格三等宽列排版；
+// - 本地查询剖析日志表格支持右键一键装入查询编辑器并执行 EXPLAIN 分析。
 public partial class MainWindow {
     Label monSummaryLabel;
+    SelectBox monAutoSelect;
+    int monAutoIntervalMs = 0;
+    bool monRefreshing = false;
     Label kpiConnsVal;
     Label kpiMemVal;
     Label kpiHitVal;
@@ -22,6 +65,19 @@ public partial class MainWindow {
     Panel monGridHost;
     PerfSnapshot lastPerfSnapshot = null;
 
+    public int ActiveMonitorAutoIntervalMs() {
+        if (this.currentWorkspaceTab != 3 || this.monAutoIntervalMs <= 0) {
+            return 0;
+        }
+        return this.monAutoIntervalMs;
+    }
+
+    public void TriggerAutoPerfRefresh() {
+        if (this.currentWorkspaceTab == 3 && !this.monRefreshing) {
+            this.RefreshPerfMonitor();
+        }
+    }
+
     Panel BuildMonitorPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
@@ -30,11 +86,32 @@ public partial class MainWindow {
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-toolbar-strip");
 
-        this.monSummaryLabel = new Label("点击右侧“采集指标”刷新当前活跃数据库实时运行状态");
+        this.monSummaryLabel = new Label("点击右侧“采集指标”或开启定时轮询刷新当前活跃数据库运行状态");
         this.monSummaryLabel.AddClass("db-muted");
 
         Flex right = Flex.Row().AlignCenter();
         right.AddClass("db-subbar");
+
+        List<string> autoOpts = new List<string>();
+        autoOpts.Add("手动采集");
+        autoOpts.Add("自动 3 秒");
+        autoOpts.Add("自动 5 秒");
+        autoOpts.Add("自动 10 秒");
+        this.monAutoSelect = SelectBox.FromOptions(autoOpts, "自动刷新");
+        this.monAutoSelect.InlineStyle("width: 108px; flex-shrink: 0;");
+        this.monAutoSelect.SetIndex(0);
+        this.monAutoSelect.Change.Add(() => {
+            int idx = this.monAutoSelect.SelectedIndex;
+            if (idx == 1) { this.monAutoIntervalMs = 3000; }
+            else if (idx == 2) { this.monAutoIntervalMs = 5000; }
+            else if (idx == 3) { this.monAutoIntervalMs = 10000; }
+            else { this.monAutoIntervalMs = 0; }
+            if (this.monAutoIntervalMs > 0) {
+                this.RefreshPerfMonitor();
+                if (this.app != null) { this.app.Wake(); }
+            }
+        });
+
         Button btnClearLog = new Button("清空剖析").Ghost().Small();
         btnClearLog.AddClass("db-no-shrink");
         btnClearLog.Click.Add(() => {
@@ -45,6 +122,8 @@ public partial class MainWindow {
         this.btnMonRefresh.AddClass("db-no-shrink");
         this.btnMonRefresh.Icon = "refresh";
         this.btnMonRefresh.Click.Add(() => { this.RefreshPerfMonitor(); });
+
+        right.Add(this.monAutoSelect);
         right.Add(btnClearLog);
         right.Add(this.btnMonRefresh);
 
@@ -52,7 +131,6 @@ public partial class MainWindow {
         bar.Add(right);
         pane.Add(bar);
 
-        // 标准三等宽网格：无论指标值是 "1" 还是 "Journal: delete · 4096B"，上下两行三列左右边缘均严格对齐！
         Grid kpiGrid = Grid.Of(3);
         kpiGrid.MinColumn(200);
         kpiGrid.AddClass("db-kpi-grid");
@@ -67,7 +145,7 @@ public partial class MainWindow {
 
         this.monSubTabs = new Tabs(Tabs.Line());
         this.monSubTabs.AddClass("db-no-shrink");
-        this.monSubTabs.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志";
+        this.monSubTabs.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志 (右键可 EXPLAIN)";
         this.monSubTabs.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs.Active()); });
         pane.Add(this.monSubTabs);
 
@@ -92,11 +170,62 @@ public partial class MainWindow {
         if (idx == 0) { target = this.lastPerfSnapshot.metricsTable; }
         else if (idx == 1) { target = this.lastPerfSnapshot.sessionsTable; }
         else { target = this.lastPerfSnapshot.slowLogTable; }
-        if (target != null) {
-            this.MountGrid(this.monGridHost, target, false);
-        } else {
+
+        if (target == null) {
             this.ClearHost(this.monGridHost);
+            return;
         }
+
+        if (idx != 2) {
+            this.MountGrid(this.monGridHost, target, false);
+            return;
+        }
+
+        // 本地查询剖析日志：挂载定制右键菜单，支持一键装入查询编辑器并立即 EXPLAIN 诊断慢 SQL
+        this.ClearHost(this.monGridHost);
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(target, false);
+        DbResultRowSource src = new DbResultRowSource(target);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 30;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        DbResult slowRes = target;
+        DataTable.SetContextMenuFunc(st, (DataTableState s, List<DataColumn> cList, DataSource ds, int row, int col) => {
+            List<TableContextMenuItem> items = new List<TableContextMenuItem>();
+            if (slowRes == null || row < 0 || row >= slowRes.RowCount()) { return items; }
+            int sqlCol = slowRes.ColumnCount() - 1;
+            string sqlText = sqlCol >= 0 ? slowRes.GetString(row, sqlCol) : "";
+            if (sqlText.Length > 0) {
+                items.Add(TableContextMenuItem.Item("在查询页打开并 EXPLAIN 分析", "activity", (s1, d1, r1, c1) => {
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab(sqlText);
+                    this.ExplainEditorQuery();
+                }));
+                items.Add(TableContextMenuItem.Item("装入查询编辑器", "terminal", (s1, d1, r1, c1) => {
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab(sqlText);
+                }));
+                items.Add(TableContextMenuItem.Item("复制此 SQL 语句", "copy", (s1, d1, r1, c1) => {
+                    NativeClipboard.SetText(sqlText);
+                    Toast.Show(this.app, "已复制剖析 SQL");
+                }));
+            }
+            items.Add(TableContextMenuItem.Item("复制整表为 Markdown", "code", (s1, d1, r1, c1) => {
+                NativeClipboard.SetText(DataExporter.ToMarkdownTable(slowRes));
+                Toast.Show(this.app, "已复制 Markdown 表格");
+            }));
+            return items;
+        });
+
+        DataTableControl tbl = new DataTableControl(cols, src, st);
+        tbl.RowHeightPx = 28;
+        tbl.AddClass("db-grid");
+        tbl.Grow();
+        this.monGridHost.Add(tbl);
     }
 
     Label AddKpiCard(Control gridHost, string title) {
@@ -113,7 +242,9 @@ public partial class MainWindow {
     }
 
     void RefreshPerfMonitor() {
+        if (this.monRefreshing) { return; }
         DbSession sess = this.sessionMgr.GetActive();
+        this.monRefreshing = true;
         this.btnMonRefresh.Disabled.Set(true);
         this.monSummaryLabel.Text = "正在采集实时性能快照...";
         this.app.RequestRedraw();
@@ -122,6 +253,7 @@ public partial class MainWindow {
         this.workQueue.Submit(this.app, () => {
             snap = this.perfMonitor.CollectSync(sess);
         }, (Exception ex) => {
+            this.monRefreshing = false;
             this.btnMonRefresh.Disabled.Set(false);
             if (ex != null) {
                 this.monSummaryLabel.Text = "采集失败: " + ex.Message;

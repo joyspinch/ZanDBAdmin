@@ -1,0 +1,578 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 数据文件导入报告（CSV / TSV / JSON 导入到现有表或自动新建数据表）。
+[ThreadSafe]
+public class ImportReport {
+    public bool ok = true;
+    public string targetTable = "";
+    public bool createdTable = false;
+    public int totalSourceRows = 0;
+    public int insertedRows = 0;
+    public int skippedRows = 0;
+    public long elapsedMs = 0L;
+    public string summary = "";
+    public string error = "";
+}
+
+// 确定性 CSV / TSV (RFC 4180) 与 JSON 数据解析及事务化批量导入引擎（零 AI）：
+// 1. ParseCsvToResult: 支持 UTF-8 BOM 剥离、引号包裹字段、"" 双引号转义、跨行单元格与逗号/制表符/分号分隔符自动识别；
+// 2. ParseJsonToResult: 支持顶层对象数组 `[{...}]` 或 `{ "rows"|"data"|"items": [{...}] }`，自动合并全量列键并精确区分 null 与值；
+// 3. ImportIntoTableAsync/Sync: 支持自动按推断类型建表或按同名列映射导入现有表，支持冲突跳过 / 冲突覆盖 / 遇错回滚三级策略。
+public class DataImporter {
+    public static string StripBom(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        if (raw.Length >= 3 && (raw[0] & 255) == 239 && (raw[1] & 255) == 187 && (raw[2] & 255) == 191) {
+            return raw.Substring(3, raw.Length - 3);
+        }
+        return raw;
+    }
+
+    public static int DetectCsvDelimiter(string sampleText) {
+        string s = DataImporter.StripBom(sampleText);
+        int n = s.Length < 2048 ? s.Length : 2048;
+        int commas = 0;
+        int tabs = 0;
+        int semis = 0;
+        bool inQuotes = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) {
+                if (inQuotes && i + 1 < n && (s[i + 1] & 255) == 34) { i = i + 1; continue; }
+                inQuotes = !inQuotes;
+                continue;
+            }
+            if (inQuotes) { continue; }
+            if (c == 10) { break; }
+            if (c == 44) { commas = commas + 1; }
+            else if (c == 9) { tabs = tabs + 1; }
+            else if (c == 59) { semis = semis + 1; }
+        }
+        if (tabs > commas && tabs >= semis) { return 9; }
+        if (semis > commas && semis > tabs) { return 59; }
+        return 44;
+    }
+
+    public static DbResult ParseCsvToResult(string rawText, bool hasHeader, out string error) {
+        error = "";
+        DbResult res = new DbResult();
+        string s = DataImporter.StripBom(rawText);
+        if (s.Trim().Length == 0) {
+            error = "CSV 内容为空";
+            return res;
+        }
+
+        int delim = DataImporter.DetectCsvDelimiter(s);
+        List<List<string>> records = new List<List<string>>();
+        List<string> curRow = new List<string>();
+        StringBuilder cell = new StringBuilder();
+        bool inQuotes = false;
+        bool cellWasQuoted = false;
+        int n = s.Length;
+        int i = 0;
+
+        while (i < n) {
+            int c = s[i] & 255;
+            if (inQuotes) {
+                if (c == 34) {
+                    if (i + 1 < n && (s[i + 1] & 255) == 34) {
+                        cell.Append("\"");
+                        i = i + 2;
+                        continue;
+                    }
+                    inQuotes = false;
+                    i = i + 1;
+                    continue;
+                }
+                cell.Append(s.Substring(i, 1));
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 34 && cell.Length == 0) {
+                inQuotes = true;
+                cellWasQuoted = true;
+                i = i + 1;
+                continue;
+            }
+            if (c == delim) {
+                curRow.Add(cell.ToString());
+                cell.Clear();
+                cellWasQuoted = false;
+                i = i + 1;
+                continue;
+            }
+            if (c == 13 || c == 10) {
+                if (c == 13 && i + 1 < n && (s[i + 1] & 255) == 10) { i = i + 1; }
+                curRow.Add(cell.ToString());
+                cell.Clear();
+                cellWasQuoted = false;
+                if (curRow.Count > 1 || (curRow.Count == 1 && curRow[0].Length > 0)) {
+                    records.Add(curRow);
+                }
+                curRow = new List<string>();
+                i = i + 1;
+                continue;
+            }
+            cell.Append(s.Substring(i, 1));
+            i = i + 1;
+        }
+
+        if (cell.Length > 0 || cellWasQuoted || curRow.Count > 0) {
+            curRow.Add(cell.ToString());
+            if (curRow.Count > 1 || (curRow.Count == 1 && curRow[0].Length > 0)) {
+                records.Add(curRow);
+            }
+        }
+
+        if (records.Count == 0) {
+            error = "未解析到有效的 CSV 数据行";
+            return res;
+        }
+
+        int maxCols = 0;
+        for (int r = 0; r < records.Count; r = r + 1) {
+            if (records[r].Count > maxCols) { maxCols = records[r].Count; }
+        }
+        if (maxCols == 0) {
+            error = "CSV 列数为 0";
+            return res;
+        }
+
+        res.SetColumnCount(maxCols);
+        int dataStart = 0;
+        if (hasHeader) {
+            List<string> hdr = records[0];
+            HashSet<string> usedNames = new HashSet<string>();
+            for (int c = 0; c < maxCols; c = c + 1) {
+                string rawName = c < hdr.Count ? hdr[c].Trim() : "";
+                if (rawName.Length == 0) { rawName = "col_" + Convert.ToString(c + 1); }
+                string candidate = rawName;
+                int dup = 2;
+                while (!usedNames.Add(candidate.ToLower())) {
+                    candidate = rawName + "_" + Convert.ToString(dup);
+                    dup = dup + 1;
+                }
+                res.AddColumnName(candidate);
+            }
+            dataStart = 1;
+        } else {
+            for (int c = 0; c < maxCols; c = c + 1) {
+                res.AddColumnName("col_" + Convert.ToString(c + 1));
+            }
+        }
+
+        for (int r = dataStart; r < records.Count; r = r + 1) {
+            List<string> srcRow = records[r];
+            List<string> vals = new List<string>();
+            List<bool> nulls = new List<bool>();
+            for (int c = 0; c < maxCols; c = c + 1) {
+                string v = c < srcRow.Count ? srcRow[c] : "";
+                bool isNullToken = (v == "NULL" || v == "\\N");
+                nulls.Add(isNullToken);
+                vals.Add(isNullToken ? "" : v);
+            }
+            res.AddRowNulls(vals, nulls);
+        }
+        return res;
+    }
+
+    public static DbResult ParseJsonToResult(string rawJson, out string error) {
+        error = "";
+        DbResult res = new DbResult();
+        string clean = DataImporter.StripBom(rawJson).Trim();
+        if (clean.Length == 0) {
+            error = "JSON 内容为空";
+            return res;
+        }
+
+        JsonValue root = null;
+        try {
+            root = JsonValue.Parse(clean);
+        } catch (Exception pex) {
+            error = "JSON 语法解析失败: " + pex.Message;
+            return res;
+        }
+        if (root == null) {
+            error = "JSON 语法解析失败，请检查括号与引号闭合";
+            return res;
+        }
+
+        JsonValue arr = root;
+        if (root.IsObject()) {
+            JsonValue cand = root.Get("rows");
+            if (cand == null) { cand = root.Get("data"); }
+            if (cand == null) { cand = root.Get("items"); }
+            if (cand == null) { cand = root.Get("records"); }
+            if (cand != null && cand.IsArray()) {
+                arr = cand;
+            } else {
+                JsonValue singleArr = JsonValue.NewArray();
+                singleArr.Append(root);
+                arr = singleArr;
+            }
+        }
+
+        if (!arr.IsArray()) {
+            error = "JSON 根节点需为对象数组 `[{\"id\": 1, ...}]`";
+            return res;
+        }
+
+        int n = arr.Count();
+        if (n == 0) {
+            error = "JSON 数组为空 (0 条记录)";
+            return res;
+        }
+
+        List<string> colNames = new List<string>();
+        HashSet<string> seenCols = new HashSet<string>();
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            List<string> keys = item.keys;
+            if (keys == null) { continue; }
+            for (int k = 0; k < keys.Count; k = k + 1) {
+                string key = keys[k];
+                if (key != null && key.Length > 0 && seenCols.Add(key)) {
+                    colNames.Add(key);
+                }
+            }
+        }
+
+        if (colNames.Count == 0) {
+            error = "JSON 数组内未找到对象字段";
+            return res;
+        }
+
+        res.SetColumnCount(colNames.Count);
+        for (int c = 0; c < colNames.Count; c = c + 1) {
+            res.AddColumnName(colNames[c]);
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            List<string> vals = new List<string>();
+            List<bool> nulls = new List<bool>();
+            for (int c = 0; c < colNames.Count; c = c + 1) {
+                JsonValue v = item.Get(colNames[c]);
+                if (v == null || v.IsNull()) {
+                    nulls.Add(true);
+                    vals.Add("");
+                } else if (v.IsString()) {
+                    nulls.Add(false);
+                    vals.Add(v.Str());
+                } else if (v.IsBool()) {
+                    nulls.Add(false);
+                    vals.Add(v.Bool() ? "1" : "0");
+                } else {
+                    nulls.Add(false);
+                    vals.Add(v.ToJson());
+                }
+            }
+            res.AddRowNulls(vals, nulls);
+        }
+        return res;
+    }
+
+    public static List<ColumnMeta> InferColumnsFromResult(DbResult res) {
+        List<ColumnMeta> list = new List<ColumnMeta>();
+        if (res == null || res.ColumnCount() == 0) { return list; }
+        int cols = res.ColumnCount();
+        int rows = res.RowCount();
+        int sample = rows < 200 ? rows : 200;
+
+        for (int c = 0; c < cols; c = c + 1) {
+            string name = res.GetColumnName(c);
+            bool allInt = true;
+            bool allFloat = true;
+            bool anyNull = false;
+            int nonNullCount = 0;
+            HashSet<string> uniqVals = new HashSet<string>();
+            bool allUnique = true;
+
+            for (int r = 0; r < sample; r = r + 1) {
+                if (res.IsNull(r, c)) {
+                    anyNull = true;
+                    continue;
+                }
+                string v = res.GetString(r, c).Trim();
+                if (v.Length == 0) {
+                    anyNull = true;
+                    continue;
+                }
+                nonNullCount = nonNullCount + 1;
+                if (allUnique && !uniqVals.Add(v)) { allUnique = false; }
+                if (allInt && !DataImporter.LooksInteger(v)) { allInt = false; }
+                if (allFloat && !DataImporter.LooksFloat(v)) { allFloat = false; }
+            }
+
+            string inferredType = "TEXT";
+            if (nonNullCount > 0) {
+                if (allInt) { inferredType = "INTEGER"; }
+                else if (allFloat) { inferredType = "DOUBLE PRECISION"; }
+            }
+            bool isPk = (c == 0 && name.ToLower() == "id" && allInt && !anyNull && nonNullCount == sample && allUnique && sample > 0);
+            list.Add(new ColumnMeta(name, inferredType, !isPk, isPk, "", ""));
+        }
+        return list;
+    }
+
+    static bool LooksInteger(string s) {
+        int i = ((s[0] & 255) == 45 || (s[0] & 255) == 43) ? 1 : 0;
+        if (i >= s.Length || s.Length - i > 18) { return false; }
+        if (s.Length - i > 1 && (s[i] & 255) == 48) { return false; }
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    static bool LooksFloat(string s) {
+        int i = ((s[0] & 255) == 45 || (s[0] & 255) == 43) ? 1 : 0;
+        if (i >= s.Length) { return false; }
+        if (s.Length - i > 1 && (s[i] & 255) == 48 && (s[i + 1] & 255) != 46) { return false; }
+        bool dot = false;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                if (dot) { return false; }
+                dot = true;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public static ImportReport ImportIntoTableSync(
+            DbSession sess, string targetTable, bool createIfMissing, int conflictPolicy, DbResult parsed) {
+        return await DataImporter.ImportIntoTableAsync(sess, targetTable, createIfMissing, conflictPolicy, parsed);
+    }
+
+    public static async ImportReport ImportIntoTableAsync(
+            DbSession sess, string targetTable, bool createIfMissing, int conflictPolicy, DbResult parsed) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        ImportReport rep = new ImportReport();
+        rep.targetTable = targetTable != null ? targetTable.Trim() : "";
+
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.sqlConn == null) {
+            rep.ok = false;
+            rep.error = "请先连接一个 SQL 数据库";
+            rep.summary = rep.error;
+            return rep;
+        }
+        if (sess.profile.readOnly) {
+            rep.ok = false;
+            rep.error = "当前连接处于只读保护模式，已拦截数据导入";
+            rep.summary = rep.error;
+            return rep;
+        }
+        if (rep.targetTable.Length == 0) {
+            rep.ok = false;
+            rep.error = "目标数据表名称不能为空";
+            rep.summary = rep.error;
+            return rep;
+        }
+        if (parsed == null || parsed.ColumnCount() == 0) {
+            rep.ok = false;
+            rep.error = "待导入的数据集没有列";
+            rep.summary = rep.error;
+            return rep;
+        }
+
+        rep.totalSourceRows = parsed.RowCount();
+        int dstProv = sess.ProviderId();
+
+        await SchemaIntrospector.RefreshCatalogAsync(sess);
+        TableMeta dstMeta = sess.catalog.FindObject(rep.targetTable);
+
+        if (dstMeta == null) {
+            if (!createIfMissing) {
+                rep.ok = false;
+                rep.error = "目标表「" + rep.targetTable + "」不存在（可勾选“不存在时自动新建表”）";
+                rep.summary = rep.error;
+                return rep;
+            }
+            List<ColumnMeta> inferredCols = DataImporter.InferColumnsFromResult(parsed);
+            string createSql = TableDdlBuilder.BuildCreateTable(dstProv, rep.targetTable, inferredCols, true);
+            try {
+                await sess.sqlConn.ExecuteAsync(createSql, new DbParams());
+                rep.createdTable = true;
+                await SchemaIntrospector.RefreshCatalogAsync(sess);
+                dstMeta = sess.catalog.FindObject(rep.targetTable);
+            } catch (Exception cex) {
+                rep.ok = false;
+                rep.error = "自动建表失败: " + cex.Message;
+                rep.summary = rep.error;
+                return rep;
+            }
+        }
+
+        if (dstMeta != null && !dstMeta.detailLoaded) {
+            await SchemaIntrospector.LoadTableDetailAsync(sess, dstMeta);
+        }
+
+        List<int> srcColIdx = new List<int>();
+        List<string> mappedColNames = new List<string>();
+        List<string> pkCols = new List<string>();
+
+        if (dstMeta != null && dstMeta.columns.Count > 0) {
+            pkCols = dstMeta.PrimaryKeyColumns();
+            for (int c = 0; c < parsed.ColumnCount(); c = c + 1) {
+                string sName = parsed.GetColumnName(c);
+                string sLow = sName.ToLower();
+                for (int m = 0; m < dstMeta.columns.Count; m = m + 1) {
+                    if (dstMeta.columns[m].name.ToLower() == sLow) {
+                        srcColIdx.Add(c);
+                        mappedColNames.Add(dstMeta.columns[m].name);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (int c = 0; c < parsed.ColumnCount(); c = c + 1) {
+                srcColIdx.Add(c);
+                mappedColNames.Add(parsed.GetColumnName(c));
+            }
+        }
+
+        if (mappedColNames.Count == 0) {
+            rep.ok = false;
+            rep.error = "文件列名与目标表「" + rep.targetTable + "」没有任何匹配字段";
+            rep.summary = rep.error;
+            return rep;
+        }
+
+        string qDstTable = Dialect.QuoteIdentifier(dstProv, rep.targetTable);
+        StringBuilder colListSb = new StringBuilder();
+        for (int i = 0; i < mappedColNames.Count; i = i + 1) {
+            if (i > 0) { colListSb.Append(", "); }
+            colListSb.Append(Dialect.QuoteIdentifier(dstProv, mappedColNames[i]));
+        }
+        string colListSql = colListSb.ToString();
+
+        bool startedOwnTx = !sess.inTransaction;
+        if (startedOwnTx) {
+            try { await sess.sqlConn.BeginTransactionAsync(); } catch (Exception te) { startedOwnTx = false; }
+        }
+
+        try {
+            int totalRows = parsed.RowCount();
+            for (int r = 0; r < totalRows; r = r + 1) {
+                DbParams prms = new DbParams();
+                StringBuilder phSb = new StringBuilder();
+                for (int k = 0; k < srcColIdx.Count; k = k + 1) {
+                    if (k > 0) { phSb.Append(", "); }
+                    phSb.Append("?");
+                    int sc = srcColIdx[k];
+                    if (parsed.IsNull(r, sc)) {
+                        prms.AddNull();
+                    } else {
+                        prms.Add(parsed.GetString(r, sc));
+                    }
+                }
+
+                string insSql = DataImporter.BuildRowInsertSql(dstProv, qDstTable, colListSql, phSb.ToString(), mappedColNames, pkCols, conflictPolicy);
+                try {
+                    int aff = await sess.sqlConn.ExecuteAsync(insSql, prms);
+                    if (conflictPolicy == MigrationPlan.ConflictSkip && aff == 0) {
+                        rep.skippedRows = rep.skippedRows + 1;
+                    } else {
+                        rep.insertedRows = rep.insertedRows + 1;
+                    }
+                } catch (Exception rowEx) {
+                    if (conflictPolicy == MigrationPlan.ConflictSkip) {
+                        rep.skippedRows = rep.skippedRows + 1;
+                    } else {
+                        throw rowEx;
+                    }
+                }
+            }
+            if (startedOwnTx) {
+                await sess.sqlConn.CommitAsync();
+            }
+            await SchemaIntrospector.RefreshCatalogAsync(sess);
+        } catch (Exception ex) {
+            if (startedOwnTx) {
+                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
+            }
+            rep.ok = false;
+            rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+            rep.error = ex.Message;
+            rep.summary = "导入中止并已回滚: " + ex.Message;
+            return rep;
+        }
+
+        rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+        rep.summary = (rep.createdTable ? ("已自动建表并导入「" + rep.targetTable + "」: ") : ("已导入「" + rep.targetTable + "」: "))
+            + "写入 " + Convert.ToString(rep.insertedRows) + " 行"
+            + (rep.skippedRows > 0 ? (" · 跳过冲突 " + Convert.ToString(rep.skippedRows) + " 行") : "")
+            + " (" + Convert.ToString(rep.elapsedMs) + " ms)";
+        return rep;
+    }
+
+    static string BuildRowInsertSql(
+            int dstProv, string qDstTable, string colListSql, string phSql,
+            List<string> cols, List<string> pkCols, int policy) {
+        bool isMy = dstProv == DbProvider.MySQL || dstProv == DbProvider.MariaDB;
+        bool isPg = dstProv == DbProvider.PostgreSQL || dstProv == DbProvider.OpenGauss || dstProv == DbProvider.Kingbase;
+
+        if (policy == MigrationPlan.ConflictSkip) {
+            if (dstProv == DbProvider.SQLite) {
+                return "INSERT OR IGNORE INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ")";
+            }
+            if (isMy) {
+                return "INSERT IGNORE INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ")";
+            }
+            if (isPg) {
+                return "INSERT INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ") ON CONFLICT DO NOTHING";
+            }
+        } else if (policy == MigrationPlan.ConflictOverwrite) {
+            if (dstProv == DbProvider.SQLite) {
+                return "INSERT OR REPLACE INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ")";
+            }
+            if (isMy) {
+                StringBuilder upd = new StringBuilder();
+                for (int i = 0; i < cols.Count; i = i + 1) {
+                    if (i > 0) { upd.Append(", "); }
+                    string qc = Dialect.QuoteIdentifier(dstProv, cols[i]);
+                    upd.Append(qc + " = VALUES(" + qc + ")");
+                }
+                return "INSERT INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ") ON DUPLICATE KEY UPDATE " + upd.ToString();
+            }
+            if (isPg && pkCols.Count > 0) {
+                StringBuilder pkList = new StringBuilder();
+                for (int p = 0; p < pkCols.Count; p = p + 1) {
+                    if (p > 0) { pkList.Append(", "); }
+                    pkList.Append(Dialect.QuoteIdentifier(dstProv, pkCols[p]));
+                }
+                StringBuilder setSb = new StringBuilder();
+                int sc = 0;
+                for (int i = 0; i < cols.Count; i = i + 1) {
+                    if (pkCols.Contains(cols[i])) { continue; }
+                    if (sc > 0) { setSb.Append(", "); }
+                    string qc = Dialect.QuoteIdentifier(dstProv, cols[i]);
+                    setSb.Append(qc + " = EXCLUDED." + qc);
+                    sc = sc + 1;
+                }
+                if (sc > 0) {
+                    return "INSERT INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ") ON CONFLICT ("
+                        + pkList.ToString() + ") DO UPDATE SET " + setSb.ToString();
+                }
+                return "INSERT INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ") ON CONFLICT ("
+                    + pkList.ToString() + ") DO NOTHING";
+            }
+        }
+        return "INSERT INTO " + qDstTable + " (" + colListSql + ") VALUES (" + phSql + ")";
+    }
+}

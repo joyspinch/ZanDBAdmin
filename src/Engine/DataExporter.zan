@@ -7,7 +7,7 @@ using Zan.Data.Orm;
 
 namespace ZanDBAdmin;
 
-// 查询结果集多格式导出（CSV RFC 4180 / JSON / SQL INSERT 语句）。
+// 查询结果集多格式导出（CSV RFC 4180 / TSV Excel 直贴 / Markdown 文档表格 / JSON / SQL INSERT 语句）。
 public class DataExporter {
     public static string ToCsv(DbResult res) {
         if (res == null) { return ""; }
@@ -25,6 +25,67 @@ public class DataExporter {
                 if (!res.IsNull(r, c)) {
                     sb.Append(DataExporter.EscapeCsv(res.GetString(r, c)));
                 }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    // 制表符分隔格式（TSV）：复制后可直接 Ctrl/Cmd+V 粘贴进 Excel / Numbers / 飞书表格。
+    public static string ToTsv(DbResult res) {
+        if (res == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int cols = res.ColumnCount();
+        for (int c = 0; c < cols; c = c + 1) {
+            if (c > 0) { sb.Append("\t"); }
+            sb.Append(DataExporter.SanitizeInlineCell(res.GetColumnName(c)));
+        }
+        sb.Append("\n");
+        int rows = res.RowCount();
+        for (int r = 0; r < rows; r = r + 1) {
+            for (int c = 0; c < cols; c = c + 1) {
+                if (c > 0) { sb.Append("\t"); }
+                if (!res.IsNull(r, c)) {
+                    sb.Append(DataExporter.SanitizeInlineCell(res.GetString(r, c)));
+                }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    // GitHub / Notion / Markdown 标准表格导出（数值列自动右对齐 ---:，自动转义竖线与换行）。
+    public static string ToMarkdownTable(DbResult res) {
+        if (res == null || res.ColumnCount() == 0) { return ""; }
+        int cols = res.ColumnCount();
+        int rows = res.RowCount();
+        int sample = rows < 32 ? rows : 32;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("|");
+        for (int c = 0; c < cols; c = c + 1) {
+            sb.Append(" ");
+            string h = res.GetColumnName(c);
+            sb.Append(DataExporter.EscapeMarkdownCell(h != null && h.Length > 0 ? h : ("col_" + Convert.ToString(c))));
+            sb.Append(" |");
+        }
+        sb.Append("\n|");
+        for (int c = 0; c < cols; c = c + 1) {
+            bool isNum = DataExporter.IsNumericColumnSample(res, c, sample);
+            sb.Append(isNum ? " ---: |" : " :--- |");
+        }
+        sb.Append("\n");
+
+        for (int r = 0; r < rows; r = r + 1) {
+            sb.Append("|");
+            for (int c = 0; c < cols; c = c + 1) {
+                sb.Append(" ");
+                if (res.IsNull(r, c)) {
+                    sb.Append("`NULL`");
+                } else {
+                    sb.Append(DataExporter.EscapeMarkdownCell(res.GetString(r, c)));
+                }
+                sb.Append(" |");
             }
             sb.Append("\n");
         }
@@ -80,6 +141,41 @@ public class DataExporter {
             sb.Append(");\n");
         }
         return sb.ToString();
+    }
+
+    static string SanitizeInlineCell(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+    }
+
+    static string EscapeMarkdownCell(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("|", "\\|").Replace("\r", "").Replace("\n", " ");
+    }
+
+    static bool IsNumericColumnSample(DbResult res, int colIdx, int sampleRows) {
+        if (sampleRows <= 0) { return false; }
+        int nonNull = 0;
+        for (int r = 0; r < sampleRows; r = r + 1) {
+            if (res.IsNull(r, colIdx)) { continue; }
+            string s = res.GetString(r, colIdx).Trim();
+            if (s.Length == 0) { return false; }
+            int i = ((s[0] & 255) == 45 || (s[0] & 255) == 43) ? 1 : 0;
+            if (i >= s.Length) { return false; }
+            bool dot = false;
+            while (i < s.Length) {
+                int c = s[i] & 255;
+                if (c == 46) {
+                    if (dot) { return false; }
+                    dot = true;
+                } else if (c < 48 || c > 57) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            nonNull = nonNull + 1;
+        }
+        return nonNull > 0;
     }
 
     static string EscapeCsv(string s) {

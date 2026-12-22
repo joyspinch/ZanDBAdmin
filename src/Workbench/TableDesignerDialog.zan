@@ -7,7 +7,10 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// 可视化表设计器弹窗：支持新建表（对齐列头 + 动态增删列 + 实时跨方言 DDL 预览）、添加字段与创建索引（FormGroup 对齐）。
+// 可视化表设计器弹窗：
+// - 新建表：对齐列头 + 默认值列 + 一键补充审计时间列 (created_at / updated_at) + 动态增删列 + 实时跨方言 DDL 预览；
+// - 添加字段：FormGroup 左对齐 + 常用类型一键填入胶囊 + 实时 ALTER TABLE DDL 预览；
+// - 新建索引：可直接点选目标表现有列名组合成联合索引（免手敲防拼写错） + 实时 CREATE INDEX DDL 预览。
 [ThreadSafe]
 public class TableDesignerDialog {
     App app;
@@ -21,6 +24,7 @@ public class TableDesignerDialog {
     List<Flex> colRows = new List<Flex>();
     List<Input> colNameInputs = new List<Input>();
     List<Input> colTypeInputs = new List<Input>();
+    List<Input> colDefInputs = new List<Input>();
     List<Checkbox> colPkChecks = new List<Checkbox>();
     List<Checkbox> colNotNullChecks = new List<Checkbox>();
     List<bool> colActive = new List<bool>();
@@ -39,11 +43,12 @@ public class TableDesignerDialog {
         this.colRows.Clear();
         this.colNameInputs.Clear();
         this.colTypeInputs.Clear();
+        this.colDefInputs.Clear();
         this.colPkChecks.Clear();
         this.colNotNullChecks.Clear();
         this.colActive.Clear();
 
-        this.modal = new Modal("新建表 · " + EngineKind.DisplayName(this.session.profile.engine));
+        this.modal = new Modal("新建数据表 · " + EngineKind.DisplayName(this.session.profile.engine));
         this.modal.Actions(new List<Control>());
         Panel body = Panel.Column();
         body.AddClass("db-modal-body");
@@ -57,18 +62,29 @@ public class TableDesignerDialog {
         this.tableNameInput.SetText("new_table");
         this.tableNameInput.Grow();
         this.tableNameInput.Change.Add(() => { this.RefreshDdlPreview(); });
+
+        Button addAuditBtn = new Button("+ 审计时间列").Ghost().Small();
+        addAuditBtn.AddClass("db-no-shrink");
+        addAuditBtn.Tip = "一键追加 created_at 与 updated_at 标准时间戳列";
+        addAuditBtn.Click.Add(() => {
+            this.AddColumnRow("created_at", "TIMESTAMP", "", false, true);
+            this.AddColumnRow("updated_at", "TIMESTAMP", "", false, false);
+            this.RefreshDdlPreview();
+        });
+
         Button addColBtn = new Button("+ 添加字段").Secondary().Small();
         addColBtn.AddClass("db-no-shrink");
         addColBtn.Click.Add(() => {
-            this.AddColumnRow("col_" + Convert.ToString(this.colNameInputs.Count + 1), "VARCHAR(120)", false, false);
+            this.AddColumnRow("col_" + Convert.ToString(this.colNameInputs.Count + 1), "VARCHAR(120)", "", false, false);
             this.RefreshDdlPreview();
         });
         nameRow.Add(nameLbl);
         nameRow.Add(this.tableNameInput);
+        nameRow.Add(addAuditBtn);
         nameRow.Add(addColBtn);
         body.Add(nameRow);
 
-        // 对齐表头行
+        // 严格对齐列头
         Flex hdrRow = Flex.Row().AlignCenter();
         hdrRow.AddClass("db-form-row");
         Label hName = new Label("字段名称");
@@ -76,18 +92,22 @@ public class TableDesignerDialog {
         hName.Grow();
         Label hType = new Label("数据类型");
         hType.AddClass("db-col-hdr-name");
-        hType.Grow();
+        hType.InlineStyle("width: 132px; flex-shrink: 0;");
+        Label hDef = new Label("默认值");
+        hDef.AddClass("db-col-hdr-name");
+        hDef.InlineStyle("width: 96px; flex-shrink: 0;");
         Label hPk = new Label("主键");
         hPk.AddClass("db-col-hdr-name");
-        hPk.InlineStyle("width: 56px; flex-shrink: 0;");
-        Label hNn = new Label("非空约束");
+        hPk.InlineStyle("width: 52px; flex-shrink: 0;");
+        Label hNn = new Label("非空");
         hNn.AddClass("db-col-hdr-name");
-        hNn.InlineStyle("width: 88px; flex-shrink: 0;");
+        hNn.InlineStyle("width: 78px; flex-shrink: 0;");
         Label hAct = new Label("操作");
         hAct.AddClass("db-col-hdr-name");
-        hAct.InlineStyle("width: 56px; flex-shrink: 0;");
+        hAct.InlineStyle("width: 52px; flex-shrink: 0;");
         hdrRow.Add(hName);
         hdrRow.Add(hType);
+        hdrRow.Add(hDef);
         hdrRow.Add(hPk);
         hdrRow.Add(hNn);
         hdrRow.Add(hAct);
@@ -100,19 +120,20 @@ public class TableDesignerDialog {
         colScroll.Add(this.colsHost);
         body.Add(colScroll);
 
-        this.AddColumnRow("id", "INTEGER", true, true);
-        this.AddColumnRow("name", "VARCHAR(120)", false, true);
-        this.AddColumnRow("created_at", "TIMESTAMP", false, false);
+        this.AddColumnRow("id", "INTEGER", "", true, true);
+        this.AddColumnRow("name", "VARCHAR(120)", "", false, true);
+        this.AddColumnRow("status", "VARCHAR(32)", "'active'", false, true);
+        this.AddColumnRow("created_at", "TIMESTAMP", "", false, false);
 
-        Label prevLbl = new Label("跨方言 DDL 预览");
-        prevLbl.AddClass("db-muted");
+        Label prevLbl = new Label("跨方言实时 CREATE TABLE DDL 预览");
+        prevLbl.AddClass("db-eyebrow");
         body.Add(prevLbl);
 
         this.ddlPreview = new TextArea("");
-        this.ddlPreview.AddClass("db-ddl-box");
+        this.ddlPreview.InlineStyle("min-height: 128px; max-height: 150px; font-family: monospace;");
         body.Add(this.ddlPreview);
 
-        this.statusLabel = new Label("确认 DDL 后点击“执行建表”。");
+        this.statusLabel = new Label("确认 DDL 无误后点击“执行建表”。");
         this.statusLabel.AddClass("db-muted");
         body.Add(this.statusLabel);
 
@@ -139,13 +160,14 @@ public class TableDesignerDialog {
 
         FormGroup fg = new FormGroup();
         fg.LabelPlacement("left");
-        fg.LabelWidth(0);
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(84);
 
         Input colName = new Input("字段名（例如：remark）");
         Input colType = new Input("例如：VARCHAR(200) / INTEGER / TEXT");
-        colType.SetText("TEXT");
-        Input colDef = new Input("可选，如 '' 或 0");
-        Checkbox chkNotNull = new Checkbox("NOT NULL");
+        colType.SetText("VARCHAR(128)");
+        Input colDef = new Input("可选，如 '' 或 0 或 CURRENT_TIMESTAMP");
+        Checkbox chkNotNull = new Checkbox("NOT NULL（非空约束）");
 
         fg.Add("字段名", colName);
         fg.Add("数据类型", colType);
@@ -153,7 +175,51 @@ public class TableDesignerDialog {
         fg.Add("约束", chkNotNull);
         body.Add(fg);
 
-        Label st = new Label("将自动按当前方言生成 ALTER TABLE ADD COLUMN 语句。");
+        // 常用类型快捷填入胶囊
+        Flex typePills = Flex.Row().AlignCenter();
+        typePills.AddClass("db-subbar");
+        Label pillHint = new Label("常用类型:");
+        pillHint.AddClass("db-subtle");
+        typePills.Add(pillHint);
+
+        TextArea previewBox = new TextArea("");
+        previewBox.InlineStyle("min-height: 76px; max-height: 92px; font-family: monospace;");
+
+        Action syncAddColPreview = () => {
+            string cn = colName.GetText().Trim();
+            if (cn.Length == 0) { cn = "new_column"; }
+            ColumnMeta cm = new ColumnMeta(cn, colType.GetText().Trim(), !chkNotNull.IsChecked(), false, colDef.GetText().Trim(), "");
+            previewBox.SetText(TableDdlBuilder.BuildAddColumn(this.session.ProviderId(), tableName, cm) + ";");
+            this.app.RequestRedraw();
+        };
+
+        List<string> presets = new List<string>();
+        presets.Add("INTEGER");
+        presets.Add("BIGINT");
+        presets.Add("VARCHAR(128)");
+        presets.Add("TEXT");
+        presets.Add("DECIMAL(10,2)");
+        presets.Add("BOOLEAN");
+        presets.Add("TIMESTAMP");
+        for (int i = 0; i < presets.Count; i = i + 1) {
+            string tp = presets[i];
+            Button b = new Button(tp).Ghost().Small();
+            b.Click.Add(() => {
+                colType.SetText(tp);
+                syncAddColPreview();
+            });
+            typePills.Add(b);
+        }
+        body.Add(typePills);
+
+        colName.Change.Add(() => { syncAddColPreview(); });
+        colType.Change.Add(() => { syncAddColPreview(); });
+        colDef.Change.Add(() => { syncAddColPreview(); });
+        chkNotNull.Change.Add(() => { syncAddColPreview(); });
+        body.Add(previewBox);
+        syncAddColPreview();
+
+        Label st = new Label("将按当前数据库方言执行上方 ALTER TABLE ADD COLUMN 语句。");
         st.AddClass("db-muted");
         body.Add(st);
 
@@ -189,11 +255,12 @@ public class TableDesignerDialog {
 
         FormGroup fg = new FormGroup();
         fg.LabelPlacement("left");
-        fg.LabelWidth(0);
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(84);
 
         Input idxName = new Input("索引名");
         idxName.SetText("idx_" + tableName + "_1");
-        Input idxCols = new Input("多列用英文逗号分隔，如 user_id, status");
+        Input idxCols = new Input("点击下方字段按钮快速追加，或手动以逗号分隔");
         Checkbox chkUnique = new Checkbox("唯一索引 (UNIQUE)");
 
         fg.Add("索引名称", idxName);
@@ -201,7 +268,56 @@ public class TableDesignerDialog {
         fg.Add("唯一约束", chkUnique);
         body.Add(fg);
 
-        Label st = new Label("将按当前方言生成 CREATE INDEX 语句。");
+        TextArea previewBox = new TextArea("");
+        previewBox.InlineStyle("min-height: 72px; max-height: 88px; font-family: monospace;");
+
+        Action syncIdxPreview = () => {
+            string iname = idxName.GetText().Trim();
+            if (iname.Length == 0) { iname = "idx_" + tableName; }
+            string colsTxt = idxCols.GetText().Trim();
+            if (colsTxt.Length == 0) {
+                previewBox.SetText("-- 请选择或输入至少一个索引列");
+            } else {
+                previewBox.SetText(TableDdlBuilder.BuildCreateIndex(this.session.ProviderId(), tableName, iname, colsTxt, chkUnique.IsChecked()) + ";");
+            }
+            this.app.RequestRedraw();
+        };
+
+        // 读取目标表现有列供一键点选组合联合索引
+        TableMeta meta = (this.session != null && this.session.catalog != null)
+            ? this.session.catalog.FindObject(tableName)
+            : null;
+        if (meta != null && meta.columns.Count > 0) {
+            Flex colChips = Flex.Row().AlignCenter();
+            colChips.AddClass("db-subbar");
+            Label chipHint = new Label("点选列:");
+            chipHint.AddClass("db-subtle");
+            colChips.Add(chipHint);
+            int maxChips = meta.columns.Count < 8 ? meta.columns.Count : 8;
+            for (int i = 0; i < maxChips; i = i + 1) {
+                string cn = meta.columns[i].name;
+                Button b = new Button("+ " + cn).Ghost().Small();
+                b.Click.Add(() => {
+                    string cur = idxCols.GetText().Trim();
+                    string next = cur.Length == 0 ? cn : (cur + ", " + cn);
+                    idxCols.SetText(next);
+                    if (idxName.GetText().Trim() == "idx_" + tableName + "_1") {
+                        idxName.SetText("idx_" + tableName + "_" + next.Replace(", ", "_").Replace(",", "_"));
+                    }
+                    syncIdxPreview();
+                });
+                colChips.Add(b);
+            }
+            body.Add(colChips);
+        }
+
+        idxName.Change.Add(() => { syncIdxPreview(); });
+        idxCols.Change.Add(() => { syncIdxPreview(); });
+        chkUnique.Change.Add(() => { syncIdxPreview(); });
+        body.Add(previewBox);
+        syncIdxPreview();
+
+        Label st = new Label("确认上方 CREATE INDEX 语句后点击“创建索引”。");
         st.AddClass("db-muted");
         body.Add(st);
 
@@ -229,7 +345,7 @@ public class TableDesignerDialog {
         this.modal.Show(this.app);
     }
 
-    void AddColumnRow(string name, string dataType, bool pk, bool notNull) {
+    void AddColumnRow(string name, string dataType, string defaultVal, bool pk, bool notNull) {
         int slot = this.colRows.Count;
         Flex row = Flex.Row().AlignCenter();
         row.AddClass("db-form-row");
@@ -241,21 +357,26 @@ public class TableDesignerDialog {
 
         Input tInp = new Input("类型");
         tInp.SetText(dataType);
-        tInp.Grow();
+        tInp.InlineStyle("width: 132px; flex-shrink: 0;");
         tInp.Change.Add(() => { this.RefreshDdlPreview(); });
 
+        Input dInp = new Input("可选");
+        dInp.SetText(defaultVal != null ? defaultVal : "");
+        dInp.InlineStyle("width: 96px; flex-shrink: 0;");
+        dInp.Change.Add(() => { this.RefreshDdlPreview(); });
+
         Checkbox pkChk = new Checkbox("PK");
-        pkChk.InlineStyle("width: 56px; flex-shrink: 0;");
+        pkChk.InlineStyle("width: 52px; flex-shrink: 0;");
         pkChk.SetChecked(pk);
         pkChk.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Checkbox nnChk = new Checkbox("NOT NULL");
-        nnChk.InlineStyle("width: 88px; flex-shrink: 0;");
+        nnChk.InlineStyle("width: 78px; flex-shrink: 0;");
         nnChk.SetChecked(notNull);
         nnChk.Change.Add(() => { this.RefreshDdlPreview(); });
 
         Button rmBtn = new Button("移除").Ghost().Small();
-        rmBtn.InlineStyle("width: 56px; flex-shrink: 0;");
+        rmBtn.InlineStyle("width: 52px; flex-shrink: 0;");
         int captured = slot;
         rmBtn.Click.Add(() => {
             this.colActive[captured] = false;
@@ -266,12 +387,14 @@ public class TableDesignerDialog {
         this.colRows.Add(row);
         this.colNameInputs.Add(nInp);
         this.colTypeInputs.Add(tInp);
+        this.colDefInputs.Add(dInp);
         this.colPkChecks.Add(pkChk);
         this.colNotNullChecks.Add(nnChk);
         this.colActive.Add(true);
 
         row.Add(nInp);
         row.Add(tInp);
+        row.Add(dInp);
         row.Add(pkChk);
         row.Add(nnChk);
         row.Add(rmBtn);
@@ -286,9 +409,10 @@ public class TableDesignerDialog {
             string cn = this.colNameInputs[i].GetText().Trim();
             if (cn.Length == 0) { continue; }
             string dt = this.colTypeInputs[i].GetText().Trim();
+            string dv = this.colDefInputs[i].GetText().Trim();
             bool pk = this.colPkChecks[i].IsChecked();
             bool nn = this.colNotNullChecks[i].IsChecked();
-            cols.Add(new ColumnMeta(cn, dt, !nn && !pk, pk, "", ""));
+            cols.Add(new ColumnMeta(cn, dt, !nn && !pk, pk, dv, ""));
         }
         return TableDdlBuilder.BuildCreateTable(this.session.ProviderId(), tname, cols, true);
     }
@@ -296,7 +420,7 @@ public class TableDesignerDialog {
     void RefreshDdlPreview() {
         if (this.ddlPreview == null) { return; }
         string ddl = this.BuildCurrentCreateDdl();
-        this.ddlPreview.SetText(ddl.Length > 0 ? ddl : "-- 请输入表名与至少一个字段");
+        this.ddlPreview.SetText(ddl.Length > 0 ? (ddl + ";") : "-- 请输入表名与至少一个字段");
         this.app.RequestRedraw();
     }
 

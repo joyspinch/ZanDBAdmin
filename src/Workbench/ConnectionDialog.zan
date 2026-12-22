@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zan.Gui;
+using Zan.Gui.Dialogs;
 using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
@@ -150,9 +151,21 @@ public class ConnectionDialog {
         this.groupInput.SetText(this.editing.groupName);
         fg.Add("所属分组", this.groupInput);
 
+        Flex fileRowBox = Flex.Row().AlignCenter();
+        fileRowBox.AddClass("db-subbar");
         this.fileInput = new Input("/path/to/database.db 或 :memory:");
         this.fileInput.SetText(this.editing.filePath);
-        this.rowFile = fg.Add("SQLite 文件", this.fileInput);
+        this.fileInput.Grow();
+        Button btnPickFile = new Button("浏览...").Secondary().Small();
+        btnPickFile.AddClass("db-no-shrink");
+        btnPickFile.Click.Add(() => { this.PickLocalDatabaseFile(false); });
+        Button btnNewFile = new Button("新建文件...").Ghost().Small();
+        btnNewFile.AddClass("db-no-shrink");
+        btnNewFile.Click.Add(() => { this.PickLocalDatabaseFile(true); });
+        fileRowBox.Add(this.fileInput);
+        fileRowBox.Add(btnPickFile);
+        fileRowBox.Add(btnNewFile);
+        this.rowFile = fg.Add("数据库文件", fileRowBox);
 
         this.odbcInput = new Input("Driver={...};Server=...;Database=...;");
         this.odbcInput.SetText(this.editing.odbcConnStr);
@@ -219,6 +232,42 @@ public class ConnectionDialog {
         this.modal.Add(body);
         this.SyncFieldVisibility(this.editing.engine);
         this.modal.Show(this.app);
+    }
+
+    void PickLocalDatabaseFile(bool createNew) {
+        if (!FileDialog.IsSupported) {
+            this.testStatus.Text = "当前环境未启用原生文件选择器，请直接输入本地数据库文件路径。";
+            this.app.RequestRedraw();
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = createNew ? "新建本地数据库文件" : "选择本地数据库文件";
+        opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+        if (createNew) { opts.DefaultName = "database.db"; }
+        FileDialogFilter fDb = new FileDialogFilter("数据库文件 (*.db, *.sqlite, *.sqlite3, *.fdb)");
+        fDb.Add("db");
+        fDb.Add("sqlite");
+        fDb.Add("sqlite3");
+        fDb.Add("fdb");
+        opts.Filters.Add(fDb);
+        opts.Filters.Add(new FileDialogFilter("所有文件"));
+
+        Action<FileDialogResult> onPicked = (FileDialogResult r) => {
+            if (r == null || r.Canceled) { return; }
+            if (!r.Ok || r.Path == null) {
+                this.testStatus.Text = "选择文件失败: " + (r != null ? r.Error : "");
+                this.app.RequestRedraw();
+                return;
+            }
+            this.fileInput.SetText(r.Path);
+            this.testStatus.Text = "已选择数据库文件：" + r.Path;
+            this.app.RequestRedraw();
+        };
+        if (createNew) {
+            FileDialog.SaveFile(opts, onPicked);
+        } else {
+            FileDialog.OpenFile(opts, onPicked);
+        }
     }
 
     void ApplyUriText(string rawUri) {

@@ -1,0 +1,404 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 商业级 CSV / TSV / JSON 可视化数据导入向导：
+// - 支持原生系统文件选择器（NSOpenPanel / IFileOpenDialog）与一键从剪贴板粘贴电子表格或 API JSON；
+// - 自动识别分隔符与数据格式，实时渲染前 20 行解析预览 DataTable（导入前即可核对列名与数据对齐）；
+// - 支持导入到已有数据表（同名列自动对齐）或按推断字段类型自动新建数据表，支持冲突跳过 / 覆盖更新 / 遇错整批回滚。
+[ThreadSafe]
+public class ImportDataDialog {
+    App app;
+    WorkbenchTaskQueue workQueue;
+    DbSession session;
+    Action<ImportReport> onImported;
+
+    Modal modal;
+    Input filePathInput;
+    SelectBox formatSelect;
+    Checkbox headerCheck;
+    SelectBox targetTableSelect;
+    List<string> existingTables = new List<string>();
+    Input targetTableInput;
+    SelectBox conflictSelect;
+    Label previewMetaLabel;
+    Panel previewGridHost;
+    Label statusLabel;
+    Button importBtn;
+
+    string rawContent = "";
+    DbResult parsedResult = null;
+
+    public ImportDataDialog(App app, WorkbenchTaskQueue workQueue, DbSession session, Action<ImportReport> onImported) {
+        this.app = app;
+        this.workQueue = workQueue;
+        this.session = session;
+        this.onImported = onImported;
+    }
+
+    public void Open(string preselectedTable) {
+        string connTitle = (this.session != null && this.session.profile != null)
+            ? MainWindow.CleanProfileDisplayName(this.session.profile)
+            : "";
+        this.modal = new Modal("导入数据 (CSV / TSV / JSON)" + (connTitle.Length > 0 ? (" · " + connTitle) : ""));
+        this.modal.Actions(new List<Control>());
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        // 1) 数据源栏：文件路径 + 原生浏览 + 剪贴板一键粘贴
+        Flex srcBar = Flex.Row().AlignCenter();
+        srcBar.AddClass("db-subbar");
+
+        this.filePathInput = new Input("选择本地 .csv / .tsv / .json 文件，或点击右侧“粘贴剪贴板”");
+        this.filePathInput.Clearable = true;
+        this.filePathInput.Grow();
+        this.filePathInput.Submit.Add(() => { this.LoadFileFromPath(this.filePathInput.GetText().Trim()); });
+
+        Button btnBrowse = new Button("浏览文件...").Secondary().Small();
+        btnBrowse.AddClass("db-no-shrink");
+        btnBrowse.Click.Add(() => { this.PickImportFileNative(); });
+
+        Button btnLoadPath = new Button("读取路径").Ghost().Small();
+        btnLoadPath.AddClass("db-no-shrink");
+        btnLoadPath.Click.Add(() => { this.LoadFileFromPath(this.filePathInput.GetText().Trim()); });
+
+        Button btnPaste = new Button("粘贴剪贴板").Ghost().Small();
+        btnPaste.AddClass("db-no-shrink");
+        btnPaste.Tip = "支持直接从 Excel / 飞书表格复制 TSV 或复制 API JSON 数组后一键粘贴解析";
+        btnPaste.Click.Add(() => { this.LoadFromClipboard(); });
+
+        srcBar.Add(this.filePathInput);
+        srcBar.Add(btnBrowse);
+        srcBar.Add(btnLoadPath);
+        srcBar.Add(btnPaste);
+        body.Add(srcBar);
+
+        // 2) 导入参数区（水平左对齐 FormGroup）
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(92);
+
+        Flex fmtRow = Flex.Row().AlignCenter();
+        fmtRow.AddClass("db-bar");
+        List<string> fmts = new List<string>();
+        fmts.Add("自动识别 (CSV / TSV / JSON)");
+        fmts.Add("CSV / TSV 分隔文本");
+        fmts.Add("JSON 数组或对象");
+        this.formatSelect = SelectBox.FromOptions(fmts, "数据格式");
+        this.formatSelect.SetIndex(0);
+        this.formatSelect.Grow();
+        this.formatSelect.Change.Add(() => { this.ReparsePreview(); });
+
+        this.headerCheck = new Checkbox("CSV 首行为列名");
+        this.headerCheck.AddClass("db-no-shrink");
+        this.headerCheck.SetChecked(true);
+        this.headerCheck.Change.Add(() => { this.ReparsePreview(); });
+        fmtRow.Add(this.formatSelect);
+        fmtRow.Add(this.headerCheck);
+        fg.Add("源文件格式", fmtRow);
+
+        Flex tblRow = Flex.Row().AlignCenter();
+        tblRow.AddClass("db-bar");
+        this.existingTables.Clear();
+        List<string> tblOpts = new List<string>();
+        tblOpts.Add("+ 自动新建数据表");
+        int preIdx = 0;
+        if (this.session != null && this.session.catalog != null) {
+            for (int i = 0; i < this.session.catalog.tables.Count; i = i + 1) {
+                string tn = this.session.catalog.tables[i].name;
+                this.existingTables.Add(tn);
+                tblOpts.Add("导入现有表: " + tn);
+                if (preselectedTable != null && preselectedTable == tn) {
+                    preIdx = i + 1;
+                }
+            }
+        }
+        this.targetTableSelect = SelectBox.FromOptions(tblOpts, "目标表模式");
+        this.targetTableSelect.SetIndex(preIdx);
+        this.targetTableSelect.InlineStyle("width: 210px; flex-shrink: 0;");
+        this.targetTableSelect.Change.Add(() => { this.OnTargetModeChanged(); });
+
+        this.targetTableInput = new Input("目标表名（如 imported_records）");
+        this.targetTableInput.SetText(preIdx > 0 ? preselectedTable : "imported_data");
+        this.targetTableInput.Grow();
+        tblRow.Add(this.targetTableSelect);
+        tblRow.Add(this.targetTableInput);
+        fg.Add("目标数据表", tblRow);
+
+        List<string> conflicts = new List<string>();
+        conflicts.Add("跳过冲突行 (保留表内旧数据)");
+        conflicts.Add("覆盖冲突行 (主键冲突时更新)");
+        conflicts.Add("遇错中止并整批事务回滚");
+        this.conflictSelect = SelectBox.FromOptions(conflicts, "冲突策略");
+        this.conflictSelect.SetIndex(0);
+        fg.Add("主键冲突处理", this.conflictSelect);
+
+        body.Add(fg);
+
+        // 3) 实时解析预览表格（前 20 行）
+        this.previewMetaLabel = new Label("解析预览：尚未加载文件或剪贴板数据");
+        this.previewMetaLabel.AddClass("db-eyebrow");
+        body.Add(this.previewMetaLabel);
+
+        this.previewGridHost = Panel.Column();
+        this.previewGridHost.InlineStyle("height: 196px; min-height: 196px; max-height: 196px;");
+        Empty initEmp = new Empty("选择 CSV / JSON 文件或粘贴剪贴板后在此预览字段映射");
+        initEmp.WithIcon("upload");
+        this.previewGridHost.Add(initEmp);
+        body.Add(this.previewGridHost);
+
+        this.statusLabel = new Label("支持 RFC 4180 引号转义 CSV、Excel 制表符 TSV 以及 JSON 对象数组。");
+        this.statusLabel.AddClass("db-muted");
+        this.statusLabel.wrap = true;
+        body.Add(this.statusLabel);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.modal.Hide(); });
+        this.importBtn = new Button("开始导入").Primary();
+        this.importBtn.Disabled.Set(true);
+        this.importBtn.Click.Add(() => { this.ExecuteImport(); });
+        footer.Add(cancelBtn);
+        footer.Add(this.importBtn);
+        body.Add(footer);
+
+        this.modal.Add(body);
+        this.modal.Show(this.app);
+    }
+
+    void OnTargetModeChanged() {
+        int idx = this.targetTableSelect.SelectedIndex;
+        if (idx > 0 && idx - 1 < this.existingTables.Count) {
+            this.targetTableInput.SetText(this.existingTables[idx - 1]);
+        }
+        this.app.RequestRedraw();
+    }
+
+    void PickImportFileNative() {
+        if (!FileDialog.IsSupported) {
+            this.statusLabel.Text = "当前运行环境未启用原生文件面板，请直接在上方输入框粘贴文件绝对路径并点“读取路径”。";
+            this.app.RequestRedraw();
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "选择要导入的 CSV / TSV / JSON 数据文件";
+        opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+        FileDialogFilter fData = new FileDialogFilter("数据文件 (*.csv, *.tsv, *.json)");
+        fData.Add("csv");
+        fData.Add("tsv");
+        fData.Add("json");
+        fData.Add("txt");
+        opts.Filters.Add(fData);
+        opts.Filters.Add(new FileDialogFilter("所有文件"));
+
+        FileDialog.OpenFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled) { return; }
+            if (!r.Ok || r.Path == null) {
+                this.statusLabel.Text = "打开文件失败: " + (r != null ? r.Error : "");
+                this.app.RequestRedraw();
+                return;
+            }
+            this.filePathInput.SetText(r.Path);
+            this.LoadFileFromPath(r.Path);
+        });
+    }
+
+    void LoadFileFromPath(string path) {
+        if (path == null || path.Length == 0) {
+            this.statusLabel.Text = "请先输入或选择数据文件路径";
+            this.app.RequestRedraw();
+            return;
+        }
+        if (!File.Exists(path)) {
+            this.statusLabel.Text = "文件不存在: " + path;
+            this.app.RequestRedraw();
+            return;
+        }
+        try {
+            this.rawContent = File.ReadAllText(path);
+        } catch (Exception ex) {
+            this.statusLabel.Text = "读取文件失败: " + ex.Message;
+            this.app.RequestRedraw();
+            return;
+        }
+
+        // 若当前处于“+ 自动新建数据表”且表名为默认名，自动按文件名填充目标表名
+        if (this.targetTableSelect.SelectedIndex == 0) {
+            string curTbl = this.targetTableInput.GetText().Trim();
+            if (curTbl.Length == 0 || curTbl == "imported_data") {
+                string stem = ImportDataDialog.SanitizeTableStem(path);
+                if (stem.Length > 0) { this.targetTableInput.SetText(stem); }
+            }
+        }
+        this.ReparsePreview();
+    }
+
+    void LoadFromClipboard() {
+        string clip = NativeClipboard.GetText();
+        if (clip == null || clip.Trim().Length == 0) {
+            this.statusLabel.Text = "剪贴板为空，请先复制 CSV / Excel 单元格或 JSON 文本";
+            this.app.RequestRedraw();
+            return;
+        }
+        this.rawContent = clip;
+        this.filePathInput.SetText("[剪贴板数据 · " + Convert.ToString(clip.Length) + " 字符]");
+        this.ReparsePreview();
+    }
+
+    static string SanitizeTableStem(string filePath) {
+        int slash = filePath.LastIndexOf("/");
+        int bslash = filePath.LastIndexOf("\\");
+        int cut = slash > bslash ? slash : bslash;
+        string name = cut >= 0 ? filePath.Substring(cut + 1, filePath.Length - cut - 1) : filePath;
+        int dot = name.LastIndexOf(".");
+        if (dot > 0) { name = name.Substring(0, dot); }
+        string outStr = "";
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int c = name[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            outStr = outStr + (ok ? name.Substring(i, 1) : "_");
+        }
+        if (outStr.Length > 0 && (outStr[0] & 255) >= 48 && (outStr[0] & 255) <= 57) {
+            outStr = "t_" + outStr;
+        }
+        return outStr;
+    }
+
+    bool ShouldParseAsJson() {
+        int fmt = this.formatSelect.SelectedIndex;
+        if (fmt == 1) { return false; }
+        if (fmt == 2) { return true; }
+        string path = this.filePathInput.GetText().Trim().ToLower();
+        if (path.EndsWith(".json")) { return true; }
+        string trimmed = DataImporter.StripBom(this.rawContent).Trim();
+        return trimmed.StartsWith("[") || trimmed.StartsWith("{");
+    }
+
+    void ReparsePreview() {
+        if (this.rawContent == null || this.rawContent.Trim().Length == 0) {
+            return;
+        }
+        bool asJson = this.ShouldParseAsJson();
+        this.headerCheck.SetShown(!asJson);
+
+        string err = "";
+        DbResult res = asJson
+            ? DataImporter.ParseJsonToResult(this.rawContent, out err)
+            : DataImporter.ParseCsvToResult(this.rawContent, this.headerCheck.IsChecked(), out err);
+
+        this.previewGridHost.RemoveChildren(this.previewGridHost.SnapshotChildren(), null);
+        if (err.Length > 0 || res == null || res.ColumnCount() == 0) {
+            this.parsedResult = null;
+            this.importBtn.Disabled.Set(true);
+            this.previewMetaLabel.Text = "解析失败";
+            string errDetail = "解析错误: " + (err.Length > 0 ? err : "未识别到有效列");
+            this.statusLabel.Text = errDetail;
+            Empty failEmp = new Empty("数据解析未通过");
+            failEmp.Description(errDetail);
+            failEmp.WithIcon("x");
+            this.previewGridHost.Add(failEmp);
+            this.app.RequestRedraw();
+            return;
+        }
+
+        this.parsedResult = res;
+        this.importBtn.Disabled.Set(res.RowCount() == 0);
+        int totalRows = res.RowCount();
+        int totalCols = res.ColumnCount();
+        int showRows = totalRows < 20 ? totalRows : 20;
+
+        DbResult preview = new DbResult();
+        preview.SetColumnCount(totalCols);
+        for (int c = 0; c < totalCols; c = c + 1) {
+            preview.AddColumnName(res.GetColumnName(c));
+        }
+        for (int r = 0; r < showRows; r = r + 1) {
+            List<string> vals = new List<string>();
+            List<bool> nulls = new List<bool>();
+            for (int c = 0; c < totalCols; c = c + 1) {
+                bool isN = res.IsNull(r, c);
+                nulls.Add(isN);
+                vals.Add(isN ? "" : res.GetString(r, c));
+            }
+            preview.AddRowNulls(vals, nulls);
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(preview, false);
+        DbResultRowSource src = new DbResultRowSource(preview);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.Grow();
+        this.previewGridHost.Add(grid);
+
+        this.previewMetaLabel.Text = "解析成功 (" + (asJson ? "JSON" : "CSV/TSV") + ")：共 "
+            + Convert.ToString(totalRows) + " 行 × " + Convert.ToString(totalCols)
+            + " 列（下方展示前 " + Convert.ToString(showRows) + " 行）";
+        this.statusLabel.Text = "核对预览无误后点击“开始导入”。";
+        this.app.RequestRedraw();
+    }
+
+    void ExecuteImport() {
+        if (this.parsedResult == null || this.parsedResult.RowCount() == 0) {
+            this.statusLabel.Text = "没有可导入的数据行";
+            this.app.RequestRedraw();
+            return;
+        }
+        string targetTbl = this.targetTableInput.GetText().Trim();
+        if (targetTbl.Length == 0) {
+            this.statusLabel.Text = "请填写目标数据表名称";
+            this.app.RequestRedraw();
+            return;
+        }
+
+        bool autoCreate = this.targetTableSelect.SelectedIndex == 0;
+        int cIdx = this.conflictSelect.SelectedIndex;
+        int policy = MigrationPlan.ConflictSkip;
+        if (cIdx == 1) { policy = MigrationPlan.ConflictOverwrite; }
+        else if (cIdx == 2) { policy = MigrationPlan.ConflictAbort; }
+
+        this.importBtn.Disabled.Set(true);
+        this.statusLabel.Text = "正在事务化批量写入 " + Convert.ToString(this.parsedResult.RowCount()) + " 行数据到「" + targetTbl + "」...";
+        this.app.RequestRedraw();
+
+        DbSession sess = this.session;
+        DbResult data = this.parsedResult;
+        ImportReport report = null;
+        this.workQueue.Submit(this.app, () => {
+            report = DataImporter.ImportIntoTableSync(sess, targetTbl, autoCreate, policy, data);
+        }, (Exception ex) => {
+            this.importBtn.Disabled.Set(false);
+            if (ex != null) {
+                this.statusLabel.Text = "导入异常: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            if (report != null && report.ok) {
+                this.modal.Hide();
+                if (this.onImported != null) { this.onImported(report); }
+            } else if (report != null) {
+                this.statusLabel.Text = report.summary;
+                this.app.RequestRedraw();
+            }
+        });
+    }
+}

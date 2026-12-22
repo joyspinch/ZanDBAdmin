@@ -42,6 +42,12 @@ public class Program {
             Console.WriteLine("FAIL: ConnectionUriParser safe export leaked password or malformed: " + exportedSafeUri);
             return 1;
         }
+        if (BrowseTabModel.ShortConnTag("示例电商库") != "示例电商库"
+            || BrowseTabModel.TruncateUtf8("PG生产订单主库集群A", 13, "…") != "PG生产订…"
+            || BrowseTabModel.TruncateUtf8("PG生产订单主库集群A", 14, "…") != "PG生产订单…") {
+            Console.WriteLine("FAIL: BrowseTabModel.TruncateUtf8 broke UTF-8 multi-byte boundary");
+            return 1;
+        }
 
         // 1. 多库并发管理（SessionManager 同时保持源库 + 目标库两个活跃连接）
         SessionManager mgr = new SessionManager();
@@ -123,10 +129,25 @@ public class Program {
         }
 
         string csv = DataExporter.ToCsv(qo.result);
+        string tsv = DataExporter.ToTsv(qo.result);
+        string mdTbl = DataExporter.ToMarkdownTable(qo.result);
         string json = DataExporter.ToJson(qo.result);
         string ins = DataExporter.ToSqlInserts(qo.result, "orders", DbProvider.MySQL);
-        if (csv.IndexOf("ORD-2026-0001", 0) < 0 || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
-            Console.WriteLine("FAIL: exporter verification failed");
+        if (csv.IndexOf("ORD-2026-0001", 0) < 0 || tsv.IndexOf("ORD-2026-0001\t", 0) < 0
+            || mdTbl.IndexOf("| order_no |", 0) < 0 || mdTbl.IndexOf("---:", 0) < 0
+            || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
+            Console.WriteLine("FAIL: exporter verification failed (CSV/TSV/Markdown/JSON/SQL)");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        int cmtS = 0;
+        int cmtE = 0;
+        string cmtSrc = "SELECT 1;\nSELECT 2;";
+        string cmtOn = SqlFormatter.ToggleLineComments(cmtSrc, 0, cmtSrc.Length, out cmtS, out cmtE);
+        string cmtOff = SqlFormatter.ToggleLineComments(cmtOn, 0, cmtOn.Length, out cmtS, out cmtE);
+        if (cmtOn.IndexOf("-- SELECT 1;", 0) < 0 || cmtOn.IndexOf("-- SELECT 2;", 0) < 0 || cmtOff != cmtSrc) {
+            Console.WriteLine("FAIL: SqlFormatter.ToggleLineComments round-trip failed");
             mgr.CloseAll();
             return 1;
         }
@@ -346,7 +367,45 @@ public class Program {
             return 1;
         }
 
-        // 9. 只读连接写拦截保护
+        // 9. RFC-4180 CSV / JSON 数据导入器（自动建表 + 冲突跳过 + 冲突覆盖 UPSERT）验证
+        string rawCsv = "\uFEFFid,code,note,amount\r\n1,\"SKU-A\",\"Line1\nLine2, quoted \"\"ok\"\"\",199\r\n2,\"SKU-B\",\"Normal\",299\r\n";
+        string csvErr = "";
+        DbResult parsedCsv = DataImporter.ParseCsvToResult(rawCsv, true, out csvErr);
+        if (csvErr.Length > 0 || parsedCsv.RowCount() != 2 || parsedCsv.ColumnCount() != 4
+            || parsedCsv.GetString(0, 2).IndexOf("Line2, quoted \"ok\"", 0) < 0) {
+            Console.WriteLine("FAIL: DataImporter.ParseCsvToResult RFC-4180 parse failed: " + csvErr);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impCreate = await DataImporter.ImportIntoTableAsync(src, "imported_skus", true, MigrationPlan.ConflictSkip, parsedCsv);
+        if (!impCreate.ok || !impCreate.createdTable || impCreate.insertedRows != 2) {
+            Console.WriteLine("FAIL: DataImporter auto-create & import failed: " + impCreate.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+        string rawJsonPatch = "[{\"id\": 2, \"code\": \"SKU-B-NEW\", \"note\": \"Updated\", \"amount\": 599}, {\"id\": 3, \"code\": \"SKU-C\", \"note\": null, \"amount\": 899}]";
+        string jsonErr = "";
+        DbResult parsedJson = DataImporter.ParseJsonToResult(rawJsonPatch, out jsonErr);
+        if (jsonErr.Length > 0 || parsedJson.RowCount() != 2 || !parsedJson.IsNull(1, 2)) {
+            Console.WriteLine("FAIL: DataImporter.ParseJsonToResult failed: " + jsonErr);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impSkip = await DataImporter.ImportIntoTableAsync(src, "imported_skus", false, MigrationPlan.ConflictSkip, parsedJson);
+        if (!impSkip.ok || impSkip.skippedRows != 1 || impSkip.insertedRows != 1) {
+            Console.WriteLine("FAIL: DataImporter ConflictSkip expected 1 skipped & 1 inserted: " + impSkip.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impUpsert = await DataImporter.ImportIntoTableAsync(src, "imported_skus", false, MigrationPlan.ConflictOverwrite, parsedJson);
+        QueryOutcome checkSku2 = await src.RunCommandAsync("SELECT code, amount FROM imported_skus WHERE id = 2");
+        if (!impUpsert.ok || !checkSku2.ok || checkSku2.result == null || checkSku2.result.GetString(0, 0) != "SKU-B-NEW") {
+            Console.WriteLine("FAIL: DataImporter ConflictOverwrite did not update existing row: " + impUpsert.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 10. 只读连接写拦截保护
         TableMeta ordMeta = cat.FindObject("orders");
         QueryOutcome ordRow = await src.RunCommandAsync("SELECT id, order_no, user_id, status, total_cents FROM orders WHERE id = 1");
         List<string> oCols = ordRow.result.GetColumnNames();

@@ -5,6 +5,7 @@ using System.Text;
 using Zan.Data;
 using Zan.Gui;
 using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
 using Zan.Gui.Markup.Forms;
 using Zan.Gui.Widget;
 
@@ -725,16 +726,42 @@ public partial class MainWindow {
                 this.app.RequestRedraw();
                 return;
             }
+            string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+            int tblCount = tables.Count;
+            string content = dumpText;
+            if (this.CanUseNativeFileDialog()) {
+                FileDialogOptions opts = new FileDialogOptions();
+                opts.Title = "保存数据库 SQL Dump 转储文件";
+                opts.DefaultName = "dump_" + stamp + ".sql";
+                opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+                FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql)");
+                fSql.Add("sql");
+                opts.Filters.Add(fSql);
+                FileDialog.SaveFile(opts, (FileDialogResult r) => {
+                    if (r == null || r.Canceled || !r.Ok || r.Path == null) {
+                        this.migStatusLabel.Text = "已取消保存 SQL Dump 文件";
+                        this.app.RequestRedraw();
+                        return;
+                    }
+                    File.WriteAllText(r.Path, content);
+                    string doneMsg = "SQL Dump 导出完成 (" + Convert.ToString(tblCount) + " 张表) -> " + r.Path;
+                    this.migStatusLabel.Text = doneMsg;
+                    this.SetStatus(doneMsg);
+                    Toast.Show(this.app, "已导出 SQL Dump (" + Convert.ToString(tblCount) + " 张表)");
+                    this.app.RequestRedraw();
+                });
+                return;
+            }
             string exportDir = this.store.baseDir + "/exports";
             if (!Directory.Exists(exportDir)) {
                 Directory.CreateDirectoryRecursive(exportDir);
             }
-            string path = exportDir + "/dump_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
-            File.WriteAllText(path, dumpText);
-            string doneMsg = "SQL Dump 导出完成 (" + Convert.ToString(tables.Count) + " 张表) -> " + path;
-            this.migStatusLabel.Text = doneMsg;
-            this.SetStatus(doneMsg);
-            Toast.Show(this.app, "已导出 SQL Dump (" + Convert.ToString(tables.Count) + " 张表)");
+            string path = exportDir + "/dump_" + stamp + ".sql";
+            File.WriteAllText(path, content);
+            string fallbackMsg = "SQL Dump 导出完成 (" + Convert.ToString(tblCount) + " 张表) -> " + path;
+            this.migStatusLabel.Text = fallbackMsg;
+            this.SetStatus(fallbackMsg);
+            Toast.Show(this.app, "已导出 SQL Dump (" + Convert.ToString(tblCount) + " 张表)");
             this.app.RequestRedraw();
         });
     }

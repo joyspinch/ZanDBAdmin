@@ -5,7 +5,7 @@ using Zan.Data;
 namespace ZanDBAdmin;
 
 // 单个独立 SQL / Redis 查询页签的状态快照：
-// - 独立绑定所属连接（connId / connName），切换查询标签页自动同步目标执行连接；
+// - 独立绑定所属连接（connId / connName）与外部 .sql 脚本路径（savedFilePath + isDirty 未保存星标）；
 // - 独立保存多语句批量执行产生的全部结果集（resultSets / resultTitles），支持多结果集标签页切换。
 [ThreadSafe]
 public class QueryTabModel {
@@ -20,6 +20,7 @@ public class QueryTabModel {
     public List<DbResult> resultSets = new List<DbResult>();
     public int activeResultIdx = 0;
     public string savedFilePath = "";
+    public bool isDirty = false;
 
     public QueryTabModel() { }
 
@@ -29,16 +30,18 @@ public class QueryTabModel {
     }
 
     public string DisplayTitle(bool showConnTag) {
+        string dirtyMark = (this.savedFilePath != null && this.savedFilePath.Length > 0 && this.isDirty) ? "● " : "";
+        string baseTitle = dirtyMark + this.title;
         if (!showConnTag || this.connName == null || this.connName.Length == 0) {
-            return this.title;
+            return baseTitle;
         }
         string shortTag = this.connName.Trim();
         int dot = shortTag.IndexOf(" · ", 0);
         if (dot > 0) { shortTag = shortTag.Substring(0, dot).Trim(); }
         int paren = shortTag.IndexOf(" (", 0);
         if (paren > 0) { shortTag = shortTag.Substring(0, paren).Trim(); }
-        if (shortTag.Length > 12) { shortTag = shortTag.Substring(0, 12) + "…"; }
-        return this.title + " @" + shortTag;
+        shortTag = BrowseTabModel.TruncateUtf8(shortTag, 21, "…");
+        return baseTitle + " @" + shortTag;
     }
 }
 

@@ -42,6 +42,18 @@ public class BrowseTabModel {
         return this.connId + "|" + (this.isView ? "V:" : "T:") + this.tableName;
     }
 
+    // 按 UTF-8 码点起始边界安全截断字符串，杜绝按字节切碎 3 字节中文汉字产生乱码残节。
+    public static string TruncateUtf8(string s, int maxBytes, string ellipsis) {
+        if (s == null) { return ""; }
+        if (maxBytes <= 0 || s.Length <= maxBytes) { return s; }
+        int cut = maxBytes;
+        while (cut > 0 && ((s[cut] & 192) == 128)) {
+            cut = cut - 1;
+        }
+        if (cut <= 0) { return s; }
+        return s.Substring(0, cut) + (ellipsis != null ? ellipsis : "…");
+    }
+
     public static string ShortConnTag(string raw) {
         if (raw == null) { return ""; }
         string s = raw.Trim();
@@ -49,8 +61,7 @@ public class BrowseTabModel {
         if (dot > 0) { s = s.Substring(0, dot).Trim(); }
         int paren = s.IndexOf(" (", 0);
         if (paren > 0) { s = s.Substring(0, paren).Trim(); }
-        if (s.Length > 14) { s = s.Substring(0, 14) + "…"; }
-        return s;
+        return BrowseTabModel.TruncateUtf8(s, 24, "…");
     }
 
     public string TabTitle() {

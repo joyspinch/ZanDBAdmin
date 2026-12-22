@@ -326,4 +326,105 @@ public class SqlFormatter {
         string cur = sb.ToString();
         return cur.Length > 0 && cur[cur.Length - 1] == (byte)c;
     }
+
+    // 代码编辑器级 Cmd/Ctrl + / 行注释切换：
+    // 若覆盖行内的全部非空行均已以 `--` 开头，则统一取消注释；否则为全部非空行统一添加 `-- ` 前缀，并同步修正选区/光标起止位置。
+    public static string ToggleLineComments(string text, int selStart, int selEnd, out int newSelStart, out int newSelEnd) {
+        if (text == null) { text = ""; }
+        int n = text.Length;
+        if (selStart < 0) { selStart = 0; }
+        if (selStart > n) { selStart = n; }
+        if (selEnd < selStart) { selEnd = selStart; }
+        if (selEnd > n) { selEnd = n; }
+
+        int effEnd = selEnd;
+        if (effEnd > selStart && effEnd > 0 && (text[effEnd - 1] & 255) == 10) {
+            effEnd = effEnd - 1;
+        }
+
+        int blockStart = selStart;
+        while (blockStart > 0 && (text[blockStart - 1] & 255) != 10) {
+            blockStart = blockStart - 1;
+        }
+        int blockEnd = effEnd;
+        while (blockEnd < n && (text[blockEnd] & 255) != 10) {
+            blockEnd = blockEnd + 1;
+        }
+
+        string block = text.Substring(blockStart, blockEnd - blockStart);
+        List<string> lines = block.Split("\n");
+
+        bool anyNonEmpty = false;
+        bool allCommented = true;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string trimmed = lines[i].Trim();
+            if (trimmed.Length == 0) { continue; }
+            anyNonEmpty = true;
+            if (!trimmed.StartsWith("--")) {
+                allCommented = false;
+                break;
+            }
+        }
+
+        StringBuilder outBlock = new StringBuilder();
+        int firstLineDelta = 0;
+        int totalDelta = 0;
+
+        if (!anyNonEmpty) {
+            outBlock.Append("-- ");
+            outBlock.Append(block);
+            firstLineDelta = 3;
+            totalDelta = 3;
+        } else if (allCommented) {
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                if (i > 0) { outBlock.Append("\n"); }
+                string ln = lines[i];
+                int p = 0;
+                while (p < ln.Length && ((ln[p] & 255) == 32 || (ln[p] & 255) == 9)) {
+                    p = p + 1;
+                }
+                if (p + 1 < ln.Length && (ln[p] & 255) == 45 && (ln[p + 1] & 255) == 45) {
+                    int rmLen = (p + 2 < ln.Length && (ln[p + 2] & 255) == 32) ? 3 : 2;
+                    string nextLn = (p > 0 ? ln.Substring(0, p) : "")
+                        + (p + rmLen < ln.Length ? ln.Substring(p + rmLen, ln.Length - p - rmLen) : "");
+                    outBlock.Append(nextLn);
+                    if (i == 0) { firstLineDelta = 0 - rmLen; }
+                    totalDelta = totalDelta - rmLen;
+                } else {
+                    outBlock.Append(ln);
+                }
+            }
+        } else {
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                if (i > 0) { outBlock.Append("\n"); }
+                string ln = lines[i];
+                if (ln.Trim().Length == 0) {
+                    outBlock.Append(ln);
+                } else {
+                    outBlock.Append("-- ");
+                    outBlock.Append(ln);
+                    if (i == 0) { firstLineDelta = 3; }
+                    totalDelta = totalDelta + 3;
+                }
+            }
+        }
+
+        string prefix = blockStart > 0 ? text.Substring(0, blockStart) : "";
+        string suffix = blockEnd < n ? text.Substring(blockEnd, n - blockEnd) : "";
+        string result = prefix + outBlock.ToString() + suffix;
+
+        if (selStart == selEnd) {
+            int nextPos = selStart + firstLineDelta;
+            if (nextPos < blockStart) { nextPos = blockStart; }
+            if (nextPos > result.Length) { nextPos = result.Length; }
+            newSelStart = nextPos;
+            newSelEnd = nextPos;
+        } else {
+            newSelStart = blockStart;
+            newSelEnd = blockEnd + totalDelta;
+            if (newSelEnd < newSelStart) { newSelEnd = newSelStart; }
+            if (newSelEnd > result.Length) { newSelEnd = result.Length; }
+        }
+        return result;
+    }
 }

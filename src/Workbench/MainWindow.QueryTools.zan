@@ -1,0 +1,465 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 查询编辑器辅助工具分片（遵循 WC §17.4 partial 职责切分）：
+// - 可收起 34px 内联 SQL 查找与替换栏（Cmd/Ctrl+F、上下跳转、单项/全部替换、Esc 收起）；
+// - 单行与选区多行 `--` 注释一键切换（Cmd/Ctrl+/）；
+// - 原生系统文件面板打开外部 `.sql` 脚本（Cmd/Ctrl+O）、原地保存/另存为（Cmd/Ctrl+S + `●` 脏标记）与结果集多格式保存导出。
+public partial class MainWindow {
+    Flex BuildSqlFindBar() {
+        Flex bar = Flex.Row().AlignCenter();
+        bar.AddClass("db-find-strip");
+        bar.SetShown(false);
+
+        this.sqlFindInput = new Input("查找关键字 (回车下一个)");
+        this.sqlFindInput.Clearable = true;
+        this.sqlFindInput.InlineStyle("width: 188px;");
+        this.sqlFindInput.Change.Add(() => { this.UpdateSqlFindCountOnly(); });
+        this.sqlFindInput.Submit.Add(() => { this.FindInSqlEditor(true, false); });
+
+        Button btnPrev = new Button("↑").Ghost().Small();
+        btnPrev.AddClass("db-no-shrink");
+        btnPrev.Tip = "上一个匹配项";
+        btnPrev.Click.Add(() => { this.FindInSqlEditor(false, true); });
+
+        Button btnNext = new Button("↓").Ghost().Small();
+        btnNext.AddClass("db-no-shrink");
+        btnNext.Tip = "下一个匹配项";
+        btnNext.Click.Add(() => { this.FindInSqlEditor(true, true); });
+
+        this.sqlReplaceInput = new Input("替换为...");
+        this.sqlReplaceInput.Clearable = true;
+        this.sqlReplaceInput.InlineStyle("width: 168px;");
+        this.sqlReplaceInput.Submit.Add(() => { this.ReplaceInSqlEditor(false); });
+
+        Button btnRepOne = new Button("替换").Secondary().Small();
+        btnRepOne.AddClass("db-no-shrink");
+        btnRepOne.Click.Add(() => { this.ReplaceInSqlEditor(false); });
+
+        Button btnRepAll = new Button("全部替换").Ghost().Small();
+        btnRepAll.AddClass("db-no-shrink");
+        btnRepAll.Click.Add(() => { this.ReplaceInSqlEditor(true); });
+
+        this.sqlFindCountLabel = new Label("0 / 0");
+        this.sqlFindCountLabel.AddClass("db-subtle");
+        this.sqlFindCountLabel.AddClass("db-no-shrink");
+        this.sqlFindCountLabel.Grow();
+
+        Button btnCloseFind = new Button("收起 ×").Ghost().Small();
+        btnCloseFind.AddClass("db-no-shrink");
+        btnCloseFind.Click.Add(() => { this.CloseSqlFindBar(); });
+
+        bar.Add(this.sqlFindInput);
+        bar.Add(btnPrev);
+        bar.Add(btnNext);
+        bar.Add(this.sqlReplaceInput);
+        bar.Add(btnRepOne);
+        bar.Add(btnRepAll);
+        bar.Add(this.sqlFindCountLabel);
+        bar.Add(btnCloseFind);
+        return bar;
+    }
+
+    public void ToggleSqlFindBar() {
+        this.HideCompletionPopup();
+        if (this.sqlFindBarOpen) {
+            string sel = this.sqlEditor != null ? this.sqlEditor.SelectedText().Trim() : "";
+            if (sel.Length > 0 && sel.IndexOf("\n", 0) < 0 && this.sqlFindInput != null) {
+                this.sqlFindInput.SetText(sel);
+                this.UpdateSqlFindCountOnly();
+                this.sqlFindInput.Focus();
+                this.app.RequestRedraw();
+                return;
+            }
+            this.CloseSqlFindBar();
+            return;
+        }
+        this.sqlFindBarOpen = true;
+        if (this.sqlFindBar != null) { this.sqlFindBar.SetShown(true); }
+        if (this.btnToggleFind != null) {
+            this.btnToggleFind.SwitchClass("secondary", true);
+            this.btnToggleFind.SwitchClass("ghost", false);
+        }
+        string initSel = this.sqlEditor != null ? this.sqlEditor.SelectedText().Trim() : "";
+        if (initSel.Length > 0 && initSel.IndexOf("\n", 0) < 0 && this.sqlFindInput != null) {
+            this.sqlFindInput.SetText(initSel);
+        }
+        this.UpdateSqlFindCountOnly();
+        if (this.sqlFindInput != null) { this.sqlFindInput.Focus(); }
+        this.app.RequestRedraw();
+    }
+
+    public void CloseSqlFindBar() {
+        this.sqlFindBarOpen = false;
+        this.sqlLastMatchStart = -1;
+        this.sqlLastMatchEnd = -1;
+        if (this.sqlFindBar != null) { this.sqlFindBar.SetShown(false); }
+        if (this.btnToggleFind != null) {
+            this.btnToggleFind.SwitchClass("secondary", false);
+            this.btnToggleFind.SwitchClass("ghost", true);
+        }
+        if (this.sqlEditor != null) { this.sqlEditor.Focus(); }
+        this.app.RequestRedraw();
+    }
+
+    List<int> CollectSqlFindMatches(string text, string needle) {
+        List<int> hits = new List<int>();
+        if (text == null || needle == null || needle.Length == 0 || text.Length < needle.Length) {
+            return hits;
+        }
+        string hayLow = text.ToLower();
+        string ndlLow = needle.ToLower();
+        int pos = 0;
+        while (pos <= hayLow.Length - ndlLow.Length) {
+            int found = hayLow.IndexOf(ndlLow, pos);
+            if (found < 0) { break; }
+            hits.Add(found);
+            pos = found + ndlLow.Length;
+        }
+        return hits;
+    }
+
+    void UpdateSqlFindCountOnly() {
+        if (this.sqlEditor == null || this.sqlFindInput == null || this.sqlFindCountLabel == null) { return; }
+        string needle = this.sqlFindInput.GetText();
+        if (needle.Length == 0) {
+            this.sqlLastMatchStart = -1;
+            this.sqlLastMatchEnd = -1;
+            this.sqlFindCountLabel.Text = "0 / 0";
+            this.app.RequestRedraw();
+            return;
+        }
+        List<int> hits = this.CollectSqlFindMatches(this.sqlEditor.GetText(), needle);
+        this.sqlFindCountLabel.Text = hits.Count > 0 ? ("共 " + Convert.ToString(hits.Count) + " 处") : "无匹配";
+        this.app.RequestRedraw();
+    }
+
+    public void FindInSqlEditor(bool forward, bool focusEditor) {
+        if (this.sqlEditor == null || this.sqlFindInput == null) { return; }
+        string needle = this.sqlFindInput.GetText();
+        string txt = this.sqlEditor.GetText();
+        List<int> hits = this.CollectSqlFindMatches(txt, needle);
+        if (hits.Count == 0) {
+            this.sqlLastMatchStart = -1;
+            this.sqlLastMatchEnd = -1;
+            if (this.sqlFindCountLabel != null) { this.sqlFindCountLabel.Text = "无匹配"; }
+            this.app.RequestRedraw();
+            return;
+        }
+        int anchor = this.sqlEditor.cursorPos;
+        int pickIdx = 0;
+        if (forward) {
+            pickIdx = 0;
+            for (int i = 0; i < hits.Count; i = i + 1) {
+                if (hits[i] >= anchor && hits[i] != this.sqlLastMatchStart) {
+                    pickIdx = i;
+                    break;
+                }
+                if (i == hits.Count - 1) { pickIdx = 0; }
+            }
+        } else {
+            pickIdx = hits.Count - 1;
+            for (int i = hits.Count - 1; i >= 0; i = i - 1) {
+                int searchBefore = this.sqlLastMatchStart >= 0 ? this.sqlLastMatchStart : anchor;
+                if (hits[i] < searchBefore) {
+                    pickIdx = i;
+                    break;
+                }
+            }
+        }
+        int mStart = hits[pickIdx];
+        int mEnd = mStart + needle.Length;
+        this.sqlLastMatchStart = mStart;
+        this.sqlLastMatchEnd = mEnd;
+        if (focusEditor) { this.sqlEditor.Focus(); }
+        this.sqlEditor.selAnchor = mStart;
+        this.sqlEditor.cursorPos = mEnd;
+        this.sqlEditor.ClampCursor();
+        this.sqlEditor.RevealPos(this.app, mStart);
+        if (this.sqlFindCountLabel != null) {
+            this.sqlFindCountLabel.Text = Convert.ToString(pickIdx + 1) + " / " + Convert.ToString(hits.Count);
+        }
+        this.UpdateQueryCaretAndSelectionUi();
+        this.app.RequestRedraw();
+    }
+
+    public void ReplaceInSqlEditor(bool replaceAll) {
+        if (this.sqlEditor == null || this.sqlFindInput == null || this.sqlReplaceInput == null) { return; }
+        string needle = this.sqlFindInput.GetText();
+        if (needle.Length == 0) { return; }
+        string rep = this.sqlReplaceInput.GetText();
+        string txt = this.sqlEditor.GetText();
+        List<int> hits = this.CollectSqlFindMatches(txt, needle);
+        if (hits.Count == 0) {
+            Toast.Show(this.app, "未找到匹配项");
+            return;
+        }
+
+        this.suppressEditorChangeCompletion = true;
+        if (replaceAll) {
+            StringBuilder sb = new StringBuilder();
+            int cursor = 0;
+            for (int i = 0; i < hits.Count; i = i + 1) {
+                int h = hits[i];
+                if (h > cursor) { sb.Append(txt.Substring(cursor, h - cursor)); }
+                sb.Append(rep);
+                cursor = h + needle.Length;
+            }
+            if (cursor < txt.Length) { sb.Append(txt.Substring(cursor, txt.Length - cursor)); }
+            string nextAll = sb.ToString();
+            this.sqlEditor.SetText(nextAll);
+            this.sqlEditor.cursorPos = Math.Min(this.sqlEditor.cursorPos, nextAll.Length);
+            this.sqlEditor.ClampCursor();
+            this.sqlLastMatchStart = -1;
+            this.sqlLastMatchEnd = -1;
+            Toast.Show(this.app, "已全部替换 " + Convert.ToString(hits.Count) + " 处");
+        } else {
+            int targetStart = -1;
+            if (this.sqlLastMatchStart >= 0 && this.sqlLastMatchEnd == this.sqlLastMatchStart + needle.Length
+                && this.sqlLastMatchEnd <= txt.Length
+                && txt.Substring(this.sqlLastMatchStart, needle.Length).ToLower() == needle.ToLower()) {
+                targetStart = this.sqlLastMatchStart;
+            } else {
+                targetStart = hits[0];
+            }
+            string nextOne = txt.Substring(0, targetStart) + rep
+                + txt.Substring(targetStart + needle.Length, txt.Length - targetStart - needle.Length);
+            this.sqlEditor.SetText(nextOne);
+            this.sqlEditor.cursorPos = targetStart + rep.Length;
+            this.sqlEditor.selAnchor = -1;
+            this.sqlEditor.ClampCursor();
+            this.sqlLastMatchStart = -1;
+            this.sqlLastMatchEnd = -1;
+        }
+        this.suppressEditorChangeCompletion = false;
+        this.MarkCurrentQueryTabDirtyOnEdit();
+        this.SaveCurrentQueryTabState();
+        this.UpdateQueryCaretAndSelectionUi();
+        if (!replaceAll) {
+            this.FindInSqlEditor(true, false);
+        } else {
+            this.UpdateSqlFindCountOnly();
+        }
+    }
+
+    public void ToggleEditorLineComment() {
+        if (this.sqlEditor == null) { return; }
+        this.HideCompletionPopup();
+        string cur = this.sqlEditor.GetText();
+        int selS = this.sqlEditor.HasSel() ? this.sqlEditor.SelStart() : this.sqlEditor.cursorPos;
+        int selE = this.sqlEditor.HasSel() ? this.sqlEditor.SelEnd() : this.sqlEditor.cursorPos;
+        bool hadSel = this.sqlEditor.HasSel();
+        int nextS = 0;
+        int nextE = 0;
+        string updated = SqlFormatter.ToggleLineComments(cur, selS, selE, out nextS, out nextE);
+        this.suppressEditorChangeCompletion = true;
+        this.sqlEditor.SetText(updated);
+        if (hadSel && nextE > nextS) {
+            this.sqlEditor.selAnchor = nextS;
+            this.sqlEditor.cursorPos = nextE;
+        } else {
+            this.sqlEditor.selAnchor = -1;
+            this.sqlEditor.cursorPos = nextE;
+        }
+        this.sqlEditor.ClampCursor();
+        this.suppressEditorChangeCompletion = false;
+        this.MarkCurrentQueryTabDirtyOnEdit();
+        this.SaveCurrentQueryTabState();
+        this.UpdateQueryCaretAndSelectionUi();
+        this.app.RequestRedraw();
+    }
+
+    void MarkCurrentQueryTabDirtyOnEdit() {
+        if (this.suppressEditorChangeCompletion) { return; }
+        if (this.activeQueryTabIdx < 0 || this.activeQueryTabIdx >= this.queryTabs.Count) { return; }
+        QueryTabModel cur = this.queryTabs[this.activeQueryTabIdx];
+        if (cur.savedFilePath != null && cur.savedFilePath.Length > 0 && !cur.isDirty) {
+            cur.isDirty = true;
+            this.RebuildQueryTabOptions();
+        }
+    }
+
+    static string ExtractFileNameOnly(string path) {
+        if (path == null || path.Length == 0) { return "script.sql"; }
+        int s1 = path.LastIndexOf("/");
+        int s2 = path.LastIndexOf("\\");
+        int cut = s1 > s2 ? s1 : s2;
+        return cut >= 0 ? path.Substring(cut + 1, path.Length - cut - 1) : path;
+    }
+
+    public void OpenSqlScriptFileNative() {
+        this.HideCompletionPopup();
+        if (!this.CanUseNativeFileDialog()) {
+            Toast.Show(this.app, "当前运行环境未启用系统文件面板");
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "打开外部 SQL 脚本";
+        opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+        FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql, *.txt)");
+        fSql.Add("sql");
+        fSql.Add("txt");
+        opts.Filters.Add(fSql);
+        opts.Filters.Add(new FileDialogFilter("所有文件"));
+
+        FileDialog.OpenFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled) { return; }
+            if (!r.Ok || r.Path == null || !File.Exists(r.Path)) {
+                Toast.Show(this.app, "打开脚本失败");
+                return;
+            }
+            string content = File.ReadAllText(r.Path);
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(content);
+            if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
+                QueryTabModel opened = this.queryTabs[this.activeQueryTabIdx];
+                opened.savedFilePath = r.Path;
+                opened.title = MainWindow.ExtractFileNameOnly(r.Path);
+                opened.isDirty = false;
+                this.RebuildQueryTabOptions();
+            }
+            string msg = "已打开 SQL 脚本：" + r.Path;
+            this.queryStatusLabel.Text = msg;
+            this.SetStatus(msg);
+            Toast.Show(this.app, "已载入 " + MainWindow.ExtractFileNameOnly(r.Path));
+            this.app.RequestRedraw();
+        });
+    }
+
+    public void SaveCurrentQueryScript(bool forceSaveAs) {
+        if (this.sqlEditor == null) { return; }
+        string content = this.sqlEditor.GetText();
+        if (content == null || content.Trim().Length == 0) {
+            Toast.Show(this.app, "当前编辑器内容为空");
+            return;
+        }
+        QueryTabModel cur = (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count)
+            ? this.queryTabs[this.activeQueryTabIdx]
+            : null;
+
+        if (!forceSaveAs && cur != null && cur.savedFilePath != null && cur.savedFilePath.Length > 0) {
+            File.WriteAllText(cur.savedFilePath, content);
+            cur.isDirty = false;
+            this.RebuildQueryTabOptions();
+            string savedMsg = "已保存 SQL 脚本 -> " + cur.savedFilePath;
+            this.queryStatusLabel.Text = savedMsg;
+            this.SetStatus(savedMsg);
+            Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(cur.savedFilePath));
+            this.app.RequestRedraw();
+            return;
+        }
+
+        if (this.CanUseNativeFileDialog()) {
+            FileDialogOptions opts = new FileDialogOptions();
+            opts.Title = forceSaveAs ? "SQL 脚本另存为" : "保存 SQL 脚本";
+            opts.DefaultName = (cur != null && cur.title != null && cur.title.EndsWith(".sql"))
+                ? cur.title
+                : ("query_" + Convert.ToString(this.activeQueryTabIdx + 1) + ".sql");
+            opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+            FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql)");
+            fSql.Add("sql");
+            opts.Filters.Add(fSql);
+            int tabIdx = this.activeQueryTabIdx;
+            string textSnapshot = content;
+            FileDialog.SaveFile(opts, (FileDialogResult r) => {
+                if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+                File.WriteAllText(r.Path, textSnapshot);
+                if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
+                    QueryTabModel qt = this.queryTabs[tabIdx];
+                    qt.savedFilePath = r.Path;
+                    qt.title = MainWindow.ExtractFileNameOnly(r.Path);
+                    qt.isDirty = false;
+                    this.RebuildQueryTabOptions();
+                }
+                string msg = "已保存 SQL 脚本 -> " + r.Path;
+                this.queryStatusLabel.Text = msg;
+                this.SetStatus(msg);
+                Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(r.Path));
+                this.app.RequestRedraw();
+            });
+            return;
+        }
+
+        string scriptDir = this.store.baseDir + "/scripts";
+        if (!Directory.Exists(scriptDir)) {
+            Directory.CreateDirectoryRecursive(scriptDir);
+        }
+        string fallbackPath = scriptDir + "/query_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
+        File.WriteAllText(fallbackPath, content);
+        if (cur != null) {
+            cur.savedFilePath = fallbackPath;
+            cur.isDirty = false;
+            this.RebuildQueryTabOptions();
+        }
+        string fbMsg = "已保存 SQL 脚本 -> " + fallbackPath;
+        this.queryStatusLabel.Text = fbMsg;
+        this.SetStatus(fbMsg);
+        Toast.Show(this.app, "已保存 SQL 脚本");
+        this.app.RequestRedraw();
+    }
+
+    void ExportResult(string fmt, DbResult res, string baseName) {
+        if (res == null || res.RowCount() == 0) {
+            Toast.Show(this.app, "没有可导出的结果数据");
+            this.SetStatus("没有可导出的结果数据");
+            return;
+        }
+        string safeName = baseName != null && baseName.Length > 0 ? baseName : "export";
+        string payload = "";
+        if (fmt == "csv") {
+            payload = DataExporter.ToCsv(res);
+        } else if (fmt == "json") {
+            payload = DataExporter.ToJson(res);
+        } else {
+            DbSession sess = this.ActiveSession();
+            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
+            payload = DataExporter.ToSqlInserts(res, safeName, prov);
+        }
+        int rowCount = res.RowCount();
+        string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+
+        if (this.CanUseNativeFileDialog()) {
+            FileDialogOptions opts = new FileDialogOptions();
+            opts.Title = "导出结果集 (" + fmt.ToUpper() + ")";
+            opts.DefaultName = safeName + "_" + stamp + "." + fmt;
+            opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
+            FileDialogFilter fExt = new FileDialogFilter(fmt.ToUpper() + " 文件 (*." + fmt + ")");
+            fExt.Add(fmt);
+            opts.Filters.Add(fExt);
+            string content = payload;
+            string fmtUpper = fmt.ToUpper();
+            FileDialog.SaveFile(opts, (FileDialogResult r) => {
+                if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+                File.WriteAllText(r.Path, content);
+                string doneMsg = "已导出 " + Convert.ToString(rowCount) + " 行 -> " + r.Path;
+                Toast.Show(this.app, "已导出 " + Convert.ToString(rowCount) + " 行 (" + fmtUpper + ")");
+                this.SetStatus(doneMsg);
+                if (this.queryStatusLabel != null) { this.queryStatusLabel.Text = doneMsg; }
+                this.app.RequestRedraw();
+            });
+            return;
+        }
+
+        string exportDir = this.store.baseDir + "/exports";
+        if (!Directory.Exists(exportDir)) {
+            Directory.CreateDirectoryRecursive(exportDir);
+        }
+        string path = exportDir + "/" + safeName + "_" + stamp + "." + fmt;
+        File.WriteAllText(path, payload);
+        string fbMsg = "已导出 " + Convert.ToString(rowCount) + " 行 -> " + path;
+        Toast.Show(this.app, "已导出 " + Convert.ToString(rowCount) + " 行 (" + fmt.ToUpper() + ")");
+        this.SetStatus(fbMsg);
+        if (this.queryStatusLabel != null) {
+            this.queryStatusLabel.Text = fbMsg;
+        }
+        this.app.RequestRedraw();
+    }
+}

@@ -728,16 +728,33 @@ public partial class MainWindow {
             });
             cm.AddItem("移动到其他分组...", () => { this.OpenMoveProfileGroupDialog(connId); });
             if (isConn) {
+                ConnectionProfile connProf = this.FindProfileById(connId);
+                bool connIsRedis = connProf != null && EngineKind.IsRedis(connProf.engine);
                 cm.AddSeparator();
                 cm.AddItem("新建查询\tCmd+T", () => {
                     this.ActivateConnectionSilent(connId);
                     this.ShowWorkspaceTab(2);
                     this.AddNewQueryTab("");
                 });
-                cm.AddItem("新建数据表...", () => {
-                    this.ActivateConnectionSilent(connId);
-                    this.OpenCreateTableDialog();
-                });
+                if (connIsRedis) {
+                    cm.AddItem("+ 新建 Redis Key...", () => {
+                        this.OpenCreateRedisKeyDialog(connId);
+                    });
+                } else {
+                    cm.AddItem("新建数据表...", () => {
+                        this.ActivateConnectionSilent(connId);
+                        this.OpenCreateTableDialog();
+                    });
+                    cm.AddItem("导入 CSV / JSON 数据...", () => {
+                        this.ActivateConnectionSilent(connId);
+                        this.OpenImportDataDialog("");
+                    });
+                    cm.AddItem("打开外部 SQL 脚本...\tCmd+O", () => {
+                        this.ActivateConnectionSilent(connId);
+                        this.ShowWorkspaceTab(2);
+                        this.OpenSqlScriptFileNative();
+                    });
+                }
                 cm.AddItem("刷新元数据\tCmd+R", () => {
                     this.ActivateConnectionSilent(connId);
                     this.RefreshActiveSchema();
@@ -767,6 +784,10 @@ public partial class MainWindow {
                 cm.AddItem("快速新增一行...", () => {
                     this.OpenOrActivateTableTab(connId, tblName, false, 0);
                     this.OpenAddRowDialog();
+                });
+                cm.AddItem("导入 CSV / JSON 到此表...", () => {
+                    this.ActivateConnectionSilent(connId);
+                    this.OpenImportDataDialog(tblName);
                 });
             }
             cm.AddItem("查看结构与 DDL", () => {
@@ -833,6 +854,7 @@ public partial class MainWindow {
             string key = rest.Substring(bar + 1, rest.Length - bar - 1);
 
             cm.AddItem("检视 Key 值与 TTL", () => { this.InspectRedisKeyInWorkspace(connId, key); });
+            cm.AddItem("设置过期时间 (TTL)...", () => { this.OpenEditRedisTtlDialog(connId, key); });
             cm.AddItem("复制 Key 名称", () => {
                 NativeClipboard.SetText(key);
                 Toast.Show(this.app, "已复制 Key: " + key);

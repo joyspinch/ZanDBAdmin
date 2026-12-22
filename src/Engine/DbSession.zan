@@ -119,6 +119,13 @@ public partial class DbSession {
     public QueryOutcome InspectRedisKeySync(string key) {
         return await this.InspectRedisKeyAsync(key);
     }
+    public async RedisReply ExecRedisArgsAsync(List<string> args) {
+        if (this.redisClient == null || args == null || args.Count == 0) { return null; }
+        return await this.redisClient.CommandAsync(args);
+    }
+    public RedisReply ExecRedisArgsSync(List<string> args) {
+        return await this.ExecRedisArgsAsync(args);
+    }
 
     // 多语句顺序批量执行（保留每一条 SELECT 的独立结果集 + 生成整体执行日志表）。
     public async BatchQueryOutcome RunBatchAsync(List<string> stmts) {

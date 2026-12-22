@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using Zan.Data;
 using Zan.Gui;
+using Zan.Gui.Dialogs;
 using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
@@ -134,10 +135,20 @@ public partial class MainWindow {
         Flex rightActs = Flex.Row().AlignCenter();
         rightActs.AddClass("db-subbar");
 
-        this.btnSaveSqlScript = new Button("保存脚本").Ghost().Small();
+        this.btnToggleFind = new Button("查找").Ghost().Small();
+        this.btnToggleFind.AddClass("db-no-shrink");
+        this.btnToggleFind.Tip = "Cmd/Ctrl+F 打开或收起 SQL 查找与替换栏";
+        this.btnToggleFind.Click.Add(() => { this.ToggleSqlFindBar(); });
+
+        this.btnOpenSqlScript = new Button("打开").Ghost().Small();
+        this.btnOpenSqlScript.AddClass("db-no-shrink");
+        this.btnOpenSqlScript.Tip = "Cmd/Ctrl+O 打开本地 .sql 脚本到查询标签页";
+        this.btnOpenSqlScript.Click.Add(() => { this.OpenSqlScriptFileNative(); });
+
+        this.btnSaveSqlScript = new Button("保存").Ghost().Small();
         this.btnSaveSqlScript.AddClass("db-no-shrink");
-        this.btnSaveSqlScript.Tip = "将当前页签 SQL 脚本保存到 ~/.zandbadmin/scripts/";
-        this.btnSaveSqlScript.Click.Add(() => { this.SaveCurrentQueryScriptToFile(); });
+        this.btnSaveSqlScript.Tip = "Cmd/Ctrl+S 保存当前 SQL 脚本（Cmd/Ctrl+Shift+S 另存为）";
+        this.btnSaveSqlScript.Click.Add(() => { this.SaveCurrentQueryScript(false); });
 
         this.btnExportCsv = new Button("CSV").Ghost().Small();
         this.btnExportCsv.Icon = "download";
@@ -153,6 +164,8 @@ public partial class MainWindow {
         this.btnExportSql.Tip = "导出当前激活结果集为 INSERT SQL";
         this.btnExportSql.Click.Add(() => { this.ExportResult("sql", this.lastQueryResult, "query_result"); });
 
+        rightActs.Add(this.btnToggleFind);
+        rightActs.Add(this.btnOpenSqlScript);
         rightActs.Add(this.btnSaveSqlScript);
         rightActs.Add(this.btnExportCsv);
         rightActs.Add(this.btnExportJson);
@@ -162,7 +175,7 @@ public partial class MainWindow {
         execBar.Add(rightActs);
         pane.Add(execBar);
 
-        // 3) 垂直可拖拽主编辑区 + 多结果集子页签与结果网格
+        // 3) 垂直可拖拽主编辑区（含可收起 34px 内联查找替换栏） + 多结果集子页签与结果网格
         SplitPanel vSplit = new SplitPanel(1, 226);
         vSplit.Grow();
 
@@ -170,13 +183,17 @@ public partial class MainWindow {
         topBox.AddClass("db-pane");
         topBox.Grow();
 
-        this.sqlEditor = new SqlCodeTextArea("输入 SQL 或 Redis 命令（输入表/列前缀或 . 自动弹出候选框，↑↓ 选择 · Tab 补全 · 划选局部可运行选中 · Cmd/Ctrl+Enter 运行）...");
+        this.sqlFindBar = this.BuildSqlFindBar();
+        topBox.Add(this.sqlFindBar);
+
+        this.sqlEditor = new SqlCodeTextArea("输入 SQL 或 Redis 命令（输入表/列前缀或 . 自动弹出候选框，↑↓ 选择 · Tab 补全 · Cmd/Ctrl+/ 注释 · Cmd/Ctrl+Enter 运行）...");
         this.sqlEditor.AddClass("db-editor");
         this.sqlEditor.Grow();
         this.sqlEditor.onCaretOrSelectionChanged = () => {
             this.UpdateQueryCaretAndSelectionUi();
         };
         this.sqlEditor.Change.Add(() => {
+            this.MarkCurrentQueryTabDirtyOnEdit();
             this.SaveCurrentQueryTabState();
             this.UpdateQueryCaretAndSelectionUi();
             if (!this.suppressEditorChangeCompletion) {
@@ -319,31 +336,6 @@ public partial class MainWindow {
         });
     }
 
-    void SaveCurrentQueryScriptToFile() {
-        if (this.sqlEditor == null) { return; }
-        string content = this.sqlEditor.GetText();
-        if (content == null || content.Trim().Length == 0) {
-            Toast.Show(this.app, "当前编辑器内容为空");
-            return;
-        }
-        string scriptDir = this.store.baseDir + "/scripts";
-        if (!Directory.Exists(scriptDir)) {
-            Directory.CreateDirectoryRecursive(scriptDir);
-        }
-        QueryTabModel cur = (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count)
-            ? this.queryTabs[this.activeQueryTabIdx]
-            : null;
-        string path = (cur != null && cur.savedFilePath != null && cur.savedFilePath.Length > 0)
-            ? cur.savedFilePath
-            : (scriptDir + "/query_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql");
-        File.WriteAllText(path, content);
-        if (cur != null) { cur.savedFilePath = path; }
-        string msg = "已保存 SQL 脚本 -> " + path;
-        this.queryStatusLabel.Text = msg;
-        this.SetStatus(msg);
-        Toast.Show(this.app, "已保存 SQL 脚本");
-        this.app.RequestRedraw();
-    }
 
     void BindCurrentQueryTabIfUnbound(ConnectionProfile prof) {
         if (prof == null || this.activeQueryTabIdx < 0 || this.activeQueryTabIdx >= this.queryTabs.Count) { return; }
@@ -858,37 +850,5 @@ public partial class MainWindow {
         });
     }
 
-    void ExportResult(string fmt, DbResult res, string baseName) {
-        if (res == null || res.RowCount() == 0) {
-            Toast.Show(this.app, "没有可导出的结果数据");
-            this.SetStatus("没有可导出的结果数据");
-            return;
-        }
-        string exportDir = this.store.baseDir + "/exports";
-        if (!Directory.Exists(exportDir)) {
-            Directory.CreateDirectoryRecursive(exportDir);
-        }
-        string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
-        string safeName = baseName != null && baseName.Length > 0 ? baseName : "export";
-        string path = exportDir + "/" + safeName + "_" + stamp + "." + fmt;
 
-        string payload = "";
-        if (fmt == "csv") {
-            payload = DataExporter.ToCsv(res);
-        } else if (fmt == "json") {
-            payload = DataExporter.ToJson(res);
-        } else {
-            DbSession sess = this.ActiveSession();
-            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-            payload = DataExporter.ToSqlInserts(res, safeName, prov);
-        }
-        File.WriteAllText(path, payload);
-        string doneMsg = "已导出 " + Convert.ToString(res.RowCount()) + " 行 -> " + path;
-        Toast.Show(this.app, "已导出 " + Convert.ToString(res.RowCount()) + " 行 (" + fmt.ToUpper() + ")");
-        this.SetStatus(doneMsg);
-        if (this.queryStatusLabel != null) {
-            this.queryStatusLabel.Text = doneMsg;
-        }
-        this.app.RequestRedraw();
-    }
 }
