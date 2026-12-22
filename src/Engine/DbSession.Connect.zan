@@ -30,6 +30,7 @@ public partial class DbSession {
                     this.lastError = "无法打开 SQLite 文件: " + path;
                     return false;
                 }
+                try { await c.ExecuteAsync("PRAGMA busy_timeout = 3000;", new DbParams()); } catch (Exception pe) { }
                 this.sqlConn = c;
                 this.connected = true;
                 return true;

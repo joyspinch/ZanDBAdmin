@@ -194,6 +194,40 @@ public partial class MainWindow {
         filterStrip.Add(this.btnToggleInspector);
         this.browseContentHost.Add(filterStrip);
 
+        // 1.5) 34px 固定高度：TablePlus 风格待提交草稿横幅（仅当存在未提交修改/待删行时显现，与底部栏及 Toast 彻底解耦零遮挡）
+        this.browseStageStrip = Flex.Row().Between().AlignCenter();
+        this.browseStageStrip.AddClass("db-stage-strip");
+        this.browseStageStrip.SetShown(false);
+
+        this.stagedBadgeLabel = new Label("");
+        this.stagedBadgeLabel.AddClass("db-stage-badge");
+        this.stagedBadgeLabel.Grow();
+
+        Flex stageActs = Flex.Row().AlignCenter();
+        stageActs.AddClass("db-subbar");
+
+        this.btnPreviewStaged = new Button("预览 SQL").Secondary().Small();
+        this.btnPreviewStaged.AddClass("db-no-shrink");
+        this.btnPreviewStaged.Tip = "查看即将提交的参数化事务 SQL 预览";
+        this.btnPreviewStaged.Click.Add(() => { this.OpenPreviewStagedSqlModal(); });
+
+        this.btnCommitStaged = new Button("提交变更 (0)").Primary().Small();
+        this.btnCommitStaged.AddClass("db-no-shrink");
+        this.btnCommitStaged.Tip = "Cmd/Ctrl+S 在单个数据库事务中原子提交全部暂存修改（失败自动回滚并保留草稿）";
+        this.btnCommitStaged.Click.Add(() => { this.CommitStagedBrowseChanges(); });
+
+        this.btnDiscardStaged = new Button("放弃草稿").Ghost().Small();
+        this.btnDiscardStaged.AddClass("db-no-shrink");
+        this.btnDiscardStaged.Tip = "放弃当前表所有尚未提交的草稿变更";
+        this.btnDiscardStaged.Click.Add(() => { this.DiscardStagedBrowseChanges(); });
+
+        stageActs.Add(this.btnPreviewStaged);
+        stageActs.Add(this.btnCommitStaged);
+        stageActs.Add(this.btnDiscardStaged);
+        this.browseStageStrip.Add(this.stagedBadgeLabel);
+        this.browseStageStrip.Add(stageActs);
+        this.browseContentHost.Add(this.browseStageStrip);
+
         // 2) 中央主数据区：左 DataTable（带行勾选框） + 右可折叠行详情检视器（双层清晰头部 + 显式“收起 ×”开关）
         Flex centerArea = Flex.Row();
         centerArea.AddClass("db-min-zero");
@@ -675,9 +709,13 @@ public partial class MainWindow {
             }
             bool canEdit = sess != null && sess.IsConnected() && !sess.profile.readOnly
                 && !this.activeObjectIsView && !EngineKind.IsRedis(sess.profile.engine);
+            if (tab.rowSource != null) {
+                tab.rowSource.SyncFromStaged(tab.staged);
+            }
             this.MountGridEx(this.dataGridHost, tab.lastResult, true, canEdit, this.inlineColFilterOpen, tab.gridState, tab.rowSource);
             this.totalRowsLabel.Text = "共 " + Convert.ToString(tab.totalRows) + " 行";
             this.SyncPagerTotals(tab.totalRows, tab.page + 1);
+            this.SyncBrowseStagingUi();
             int restoreRow = this.ResolvePrimarySelectedBrowseRow();
             this.SelectBrowseRowForInspector(restoreRow >= 0 ? restoreRow : 0);
             this.UpdateBrowseSelectionActionLabels();
@@ -686,6 +724,7 @@ public partial class MainWindow {
             return;
         }
 
+        this.SyncBrowseStagingUi();
         this.LoadSelectedTableBundle(true);
     }
 

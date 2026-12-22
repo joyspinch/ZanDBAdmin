@@ -10,9 +10,8 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 右侧行详情检视器与基于真实选中行（单选或多选复选框）的批量克隆/CRUD 操作：
-// - 双层防截断行检视器头部（第 1 行标题 + 显式“收起 ×”开关，第 2 行全宽不缩水动作栏）；
-// - 基于真实选中行（SelectedRowIndices 单选或多选复选框）的一键克隆、弹窗编辑与批量删除。
+// MainWindow 右侧行详情检视器（支持外键一键跳转、JSON 多行展开编辑器、TablePlus 草稿暂存）
+// 与基于真实选中行（单选或多选复选框）的批量克隆/CRUD 操作。
 public partial class MainWindow {
     public void ToggleRecordInspector() {
         this.inspectorOpen = !this.inspectorOpen;
@@ -141,7 +140,7 @@ public partial class MainWindow {
     void SelectBrowseRowForInspector(int rowIdx) {
         this.inspectorInsertMode = false;
         if (this.btnInspCancel != null) { this.btnInspCancel.SetShown(false); }
-        if (this.btnInspSave != null) { this.btnInspSave.SetText("保存修改"); }
+        if (this.btnInspSave != null) { this.btnInspSave.SetText("暂存修改"); }
 
         if (this.lastBrowseResult == null || this.lastBrowseResult.RowCount() == 0) {
             this.selectedBrowseRow = -1;
@@ -203,11 +202,42 @@ public partial class MainWindow {
             kLbl.AddClass("db-insp-key");
             topRow.Add(kLbl);
 
+            Flex fieldTools = Flex.Row().AlignCenter();
+            fieldTools.AddClass("db-subbar");
+
+            Input inp = new Input(isN ? "NULL" : "");
+            inp.SetText(rawVal);
+            inp.Disabled.Set(!editable || isN);
+            Input capInp = inp;
+
+            string fkTarget = MainWindow.ResolveForeignKeyTargetTable(sess, this.activeTableName, cn);
+            if (fkTarget.Length > 0) {
+                string capFkTbl = fkTarget;
+                Button btnFk = new Button("↗ " + capFkTbl).Ghost().Small();
+                btnFk.AddClass("db-no-shrink");
+                btnFk.Tip = "跳转到关联表 " + capFkTbl + " 查看此主键值对应的记录";
+                btnFk.Click.Add(() => {
+                    this.JumpToForeignKeyRecord(capFkTbl, capInp.GetText());
+                });
+                fieldTools.Add(btnFk);
+            }
+
+            int capRow = rowIdx;
+            int capCol = c;
+            Button btnExpand = new Button("展开").Ghost().Small();
+            btnExpand.AddClass("db-no-shrink");
+            btnExpand.Tip = "打开多行文本 / JSON 美化与语法校验编辑器";
+            btnExpand.Click.Add(() => {
+                this.OpenLargeFieldEditorModal(capRow, capCol);
+            });
+            fieldTools.Add(btnExpand);
+
             Checkbox chkNull = new Checkbox("NULL");
             chkNull.AddClass("db-no-shrink");
             chkNull.SetChecked(isN);
             chkNull.Disabled.Set(!editable);
-            topRow.Add(chkNull);
+            fieldTools.Add(chkNull);
+            topRow.Add(fieldTools);
             fld.Add(topRow);
 
             if (typeTag.Length > 0) {
@@ -216,10 +246,6 @@ public partial class MainWindow {
                 fld.Add(tLbl);
             }
 
-            Input inp = new Input(isN ? "NULL" : "");
-            inp.SetText(rawVal);
-            inp.Disabled.Set(!editable || isN);
-            Input capInp = inp;
             Checkbox capChk = chkNull;
             chkNull.Change.Add(() => {
                 capInp.Disabled.Set(!editable || capChk.IsChecked());
@@ -309,94 +335,7 @@ public partial class MainWindow {
         if (this.lastBrowseResult == null || rowIdx < 0 || rowIdx >= this.lastBrowseResult.RowCount()) {
             return;
         }
-        List<string> cols = new List<string>();
-        List<string> newVals = new List<string>();
-        List<bool> newNulls = new List<bool>();
-        List<string> origVals = new List<string>();
-        List<bool> origNulls = new List<bool>();
-
-        for (int c = 0; c < this.inspColNames.Count; c = c + 1) {
-            cols.Add(this.inspColNames[c]);
-            newVals.Add(this.inspInputs[c].GetText());
-            newNulls.Add(this.inspNullChecks[c].IsChecked());
-            bool oN = this.browseRowSource != null
-                ? this.browseRowSource.IsCellNull(rowIdx, c)
-                : this.lastBrowseResult.IsNull(rowIdx, c);
-            string oV = this.browseRowSource != null
-                ? this.browseRowSource.RawValue(rowIdx, c)
-                : (oN ? "" : this.lastBrowseResult.GetString(rowIdx, c));
-            origNulls.Add(oN);
-            origVals.Add(oV);
-        }
-
-        this.btnInspSave.Disabled.Set(true);
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.UpdateRowSync(sess, meta, cols, newVals, newNulls, origVals, origNulls);
-        }, (Exception ex) => {
-            this.btnInspSave.Disabled.Set(false);
-            if (ex != null) {
-                Toast.Show(this.app, "保存异常: " + ex.Message);
-                this.SetStatus("保存异常: " + ex.Message);
-            } else if (outcome != null && outcome.ok) {
-                Toast.Show(this.app, "已保存记录修改");
-                this.SetStatus("已保存记录修改 · " + outcome.SummaryText());
-                this.LoadActiveTableRows();
-            } else if (outcome != null) {
-                Toast.Show(this.app, outcome.error);
-                this.SetStatus(outcome.SummaryText());
-            }
-            this.app.RequestRedraw();
-        });
-    }
-
-    void CommitInlineCellEdit(int rowIdx, int colIdx, string nextVal, bool nextIsNull) {
-        DbSession sess = this.ActiveSession();
-        DbResult res = this.lastBrowseResult;
-        if (sess == null || !sess.IsConnected() || res == null
-            || rowIdx < 0 || rowIdx >= res.RowCount()
-            || colIdx < 0 || colIdx >= res.ColumnCount()) {
-            return;
-        }
-        TableMeta meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
-        int colCnt = res.ColumnCount();
-        List<string> colNames = new List<string>();
-        List<string> origVals = new List<string>();
-        List<bool> origNulls = new List<bool>();
-        for (int c = 0; c < colCnt; c = c + 1) {
-            colNames.Add(res.GetColumnName(c));
-            bool isN = (c == colIdx)
-                ? res.IsNull(rowIdx, c)
-                : (this.browseRowSource != null ? this.browseRowSource.IsCellNull(rowIdx, c) : res.IsNull(rowIdx, c));
-            string v = (c == colIdx)
-                ? (isN ? "" : res.GetString(rowIdx, c))
-                : (this.browseRowSource != null ? this.browseRowSource.RawValue(rowIdx, c) : (isN ? "" : res.GetString(rowIdx, c)));
-            origNulls.Add(isN);
-            origVals.Add(v);
-        }
-
-        string editedColName = colNames[colIdx];
-        QueryOutcome outcome = null;
-        this.workQueue.Submit(this.app, () => {
-            outcome = CrudEngine.UpdateSingleCellSync(sess, meta, colNames, origVals, origNulls, colIdx, nextVal, nextIsNull);
-        }, (Exception ex) => {
-            if (ex != null || outcome == null || !outcome.ok) {
-                if (this.browseRowSource != null) {
-                    this.browseRowSource.ClearOverride(rowIdx, colIdx);
-                }
-                string errMsg = ex != null ? ex.Message : (outcome != null ? outcome.error : "更新失败");
-                Toast.Show(this.app, "更新失败: " + errMsg);
-                this.SetStatus("单元格更新失败: " + errMsg);
-            } else {
-                this.perfMonitor.Record(EngineKind.DisplayName(sess.profile.engine), outcome.sql, outcome.elapsedMs, outcome.affectedRows, true);
-                Toast.Show(this.app, "已更新 " + editedColName);
-                this.SetStatus("已原地更新 " + this.activeTableName + "." + editedColName + " · " + outcome.SummaryText());
-                if (this.selectedBrowseRow == rowIdx && !this.inspectorInsertMode) {
-                    this.SelectBrowseRowForInspector(rowIdx);
-                }
-            }
-            this.app.RequestRedraw();
-        });
+        this.StageInspectorEditedRow(rowIdx);
     }
 
     void OpenActiveTableInNewQuery() {

@@ -161,11 +161,23 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + S（保存 SQL 脚本） / Cmd/Ctrl + Shift + S（另存为）
-        if ((keyCode == 83 || keyCode == 115) && this.win.ActiveWorkspaceTabIndex() == 2) {
-            this.win.HideCompletionPopup();
-            this.win.SaveCurrentQueryScript(hasShift);
+        // Cmd/Ctrl + .：中断当前正在运行的 SQL 查询
+        if (keyCode == 46 && !hasShift && this.win.ActiveWorkspaceTabIndex() == 2) {
+            this.win.StopActiveQueryExecution();
             return true;
+        }
+
+        // Cmd/Ctrl + S：数据浏览页原子提交草稿变更；查询编辑器页保存 SQL 脚本（Shift 另存为）
+        if (keyCode == 83 || keyCode == 115) {
+            if (this.win.ActiveWorkspaceTabIndex() == 0 && !hasShift) {
+                this.win.CommitStagedBrowseChanges();
+                return true;
+            }
+            if (this.win.ActiveWorkspaceTabIndex() == 2) {
+                this.win.HideCompletionPopup();
+                this.win.SaveCurrentQueryScript(hasShift);
+                return true;
+            }
         }
 
         // Cmd/Ctrl + O：打开外部 SQL 脚本

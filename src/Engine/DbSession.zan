@@ -38,6 +38,7 @@ public partial class DbSession {
 
     public void Close() {
         this.connected = false;
+        this.CloseAllTabSlots();
         if (this.sqlConn != null) {
             if (this.inTransaction) {
                 try { this.sqlConn.Rollback(); } catch (Exception re) { }
@@ -250,12 +251,15 @@ public partial class DbSession {
         return await this.BrowseTableSortedAsync(tableName, whereClause, "", false, limit, offset);
     }
 
-    // 分页 + 服务端 ORDER BY 浏览单表数据（带方言安全的标识符转义与 LIMIT/TOP/OFFSET 截断）。
+    // 分页 + 服务端 ORDER BY 浏览单表数据（带空闲断线透明自动重连、方言安全的标识符转义与 LIMIT/TOP/OFFSET 截断）。
     public async QueryOutcome BrowseTableSortedAsync(
             string tableName, string whereClause, string orderByCol, bool orderDesc, int limit, int offset) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
+        if (!this.connected || EngineKind.IsRedis(this.profile.engine)) {
             return QueryOutcome.Fail("", "当前会话不支持 SQL 表浏览", 0L);
+        }
+        if (!(await this.EnsureBrowseConnAliveAsync())) {
+            return QueryOutcome.Fail("", "连接已断开且自动重连失败: " + this.lastError, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         if (limit <= 0) { limit = 100; }
         if (offset < 0) { offset = 0; }
@@ -287,11 +291,23 @@ public partial class DbSession {
                 + " OFFSET " + Convert.ToString(offset);
         }
 
+        await this.EnsureBrowseConnAliveAsync();
         try {
             DbResult res = await this.sqlConn.QueryAsync(sql, new DbParams());
             long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Rows(sql, res, dt);
         } catch (Exception ex) {
+            if (!this.inTransaction && this.connected) {
+                try {
+                    if (this.sqlConn != null) { try { this.sqlConn.Close(); } catch (Exception ce) { } }
+                    this.sqlConn = null;
+                    if (await this.EnsureBrowseConnAliveAsync()) {
+                        DbResult retryRes = await this.sqlConn.QueryAsync(sql, new DbParams());
+                        long dtRetry = DateTime.GetCurrentUnixMilliseconds() - t0;
+                        return QueryOutcome.Rows(sql, retryRes, dtRetry);
+                    }
+                } catch (Exception retryEx) { }
+            }
             long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Fail(sql, ex.Message, dtErr);
         }

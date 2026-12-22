@@ -25,6 +25,7 @@ public partial class MainWindow {
     Form form;
     App app;
     WorkbenchTaskQueue workQueue = new WorkbenchTaskQueue();
+    WorkbenchTaskQueue cancelQueue = new WorkbenchTaskQueue();
     ConnectionStore store = new ConnectionStore();
     UiPrefsStore uiPrefs = new UiPrefsStore();
     SessionManager sessionMgr = new SessionManager();
@@ -53,6 +54,7 @@ public partial class MainWindow {
 
     // 左侧对象浏览器与选中连接状态卡
     Label connBadge;
+    Label envBadge;
     Label roBadge;
     Label serverInfoLabel;
     Button btnSideConnect;
@@ -155,9 +157,11 @@ public partial class MainWindow {
     SelectBox queryConnSelect;
     List<string> queryConnIds = new List<string>();
     bool suppressQueryConnSwitch = false;
+    Label queryEnvBadge;
     SqlCodeTextArea sqlEditor;
     Button btnRunQuery;
     Button btnRunAllQuery;
+    Button btnStopQuery;
     Button btnTxBegin;
     Button btnTxCommit;
     Button btnTxRollback;
@@ -382,11 +386,20 @@ public partial class MainWindow {
         connTop.AddClass("db-min-zero");
         this.connBadge = new Label("未连接");
         this.connBadge.AddClass("db-badge");
+
+        Flex statusPills = Flex.Row().AlignCenter();
+        statusPills.AddClass("db-subbar");
+        this.envBadge = new Label("");
+        this.envBadge.AddClass("db-env-dev");
+        this.envBadge.SetShown(false);
         this.roBadge = new Label("只读");
         this.roBadge.AddClass("db-badge-ro");
         this.roBadge.SetShown(false);
+        statusPills.Add(this.envBadge);
+        statusPills.Add(this.roBadge);
+
         connTop.Add(this.connBadge);
-        connTop.Add(this.roBadge);
+        connTop.Add(statusPills);
         connCard.Add(connTop);
 
         this.serverInfoLabel = new Label("点击下方连接查看/切换，双击打开连接");
@@ -560,6 +573,13 @@ public partial class MainWindow {
         DbResultRowSource src = existingSource != null ? existingSource : new DbResultRowSource(res);
         DataTableState st = existingState != null ? existingState : new DataTableState();
 
+        if (trackAsBrowseGrid) {
+            BrowseTabModel btForStaged = this.CurrentBrowseTab();
+            if (btForStaged != null && existingSource == null) {
+                src.SyncFromStaged(btForStaged.staged);
+            }
+        }
+
         if (existingState == null) {
             st.TitleRowHeight = 30;
             st.showRowNum = true;
@@ -572,7 +592,7 @@ public partial class MainWindow {
             if (trackAsBrowseGrid) {
                 if (allowInlineEdit) {
                     src.onInlineEdit = (int row, int col, string nextVal) => {
-                        this.CommitInlineCellEdit(row, col, nextVal, nextVal == "NULL");
+                        this.StageInlineBrowseCellEdit(row, col, nextVal, nextVal == "NULL");
                     };
                 } else {
                     st.CellDoubleClick.Add(() => { this.OpenEditSelectedRowDialog(); });
@@ -672,6 +692,19 @@ public partial class MainWindow {
         bool isNull = this.browseRowSource != null ? this.browseRowSource.IsCellNull(row, safeCol) : res.IsNull(row, safeCol);
         string cellVal = this.browseRowSource != null ? this.browseRowSource.RawValue(row, safeCol) : (isNull ? "" : res.GetString(row, safeCol));
 
+        string fkTarget = MainWindow.ResolveForeignKeyTargetTable(this.ActiveSession(), this.activeTableName, colName);
+        if (fkTarget.Length > 0 && !isNull && cellVal.Trim().Length > 0) {
+            string capTarget = fkTarget;
+            string capFkVal = cellVal;
+            items.Add(TableContextMenuItem.Item("↗ 跳转到关联表 " + capTarget + " (" + capFkVal + ")", "arrow-right", (s, ds, r, c) => {
+                this.JumpToForeignKeyRecord(capTarget, capFkVal);
+            }));
+        }
+
+        items.Add(TableContextMenuItem.Item("展开查看 / JSON 格式化 (" + colName + ")...", "code", (s, ds, r, c) => {
+            this.OpenLargeFieldEditorModal(row, safeCol);
+        }));
+
         if (allowInlineEdit) {
             items.Add(TableContextMenuItem.Item("一键克隆选中行" + selBadge, "copy", (s, ds, r, c) => {
                 this.DirectCloneSelectedRows();
@@ -718,15 +751,18 @@ public partial class MainWindow {
             this.OpenEditSelectedRowDialog();
         }));
         if (allowInlineEdit && !isNull) {
-            items.Add(TableContextMenuItem.Item("将此格设为 NULL", "minus", (s, ds, r, c) => {
+            items.Add(TableContextMenuItem.Item("将此格设为 NULL (暂存)", "minus", (s, ds, r, c) => {
                 if (this.browseRowSource != null) {
                     this.browseRowSource.ApplyLocalOverride(row, safeCol, "", true);
                 }
-                this.CommitInlineCellEdit(row, safeCol, "", true);
+                this.StageInlineBrowseCellEdit(row, safeCol, "", true);
             }));
         }
         if (allowInlineEdit) {
-            items.Add(TableContextMenuItem.Danger("删除选中行" + selBadge + "...", "trash", (s, ds, r, c) => {
+            items.Add(TableContextMenuItem.Item("标记/取消待删除选中行 (暂存)", "minus", (s, ds, r, c) => {
+                this.ToggleStageDeleteSelectedRows();
+            }));
+            items.Add(TableContextMenuItem.Danger("立即删除选中行" + selBadge + "...", "trash", (s, ds, r, c) => {
                 this.PromptDeleteSelectedRows();
             }));
         }

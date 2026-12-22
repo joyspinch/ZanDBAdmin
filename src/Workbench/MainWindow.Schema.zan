@@ -340,6 +340,7 @@ public partial class MainWindow {
     void DeleteProfileById(string id) {
         this.sessionMgr.CloseSession(id);
         this.CloseBrowseTabsForConnection(id);
+        this.store.DeleteProfileSecret(id);
         for (int i = this.profiles.Count - 1; i >= 0; i = i - 1) {
             if (this.profiles[i].id == id) {
                 this.profiles.RemoveAt(i);
@@ -382,6 +383,8 @@ public partial class MainWindow {
         this.SyncTransactionUi();
         if (target == null) {
             this.connBadge.Text = "无连接配置";
+            this.ApplyEnvBadge(this.envBadge, "");
+            this.ApplyEnvBadge(this.queryEnvBadge, "");
             this.roBadge.SetShown(false);
             this.serverInfoLabel.Text = "点击顶部“新建连接”添加数据库配置";
             this.btnSideConnect.SetShown(false);
@@ -395,6 +398,9 @@ public partial class MainWindow {
         bool isConn = sess != null && sess.IsConnected();
 
         this.connBadge.Text = EngineKind.ShortBadge(target.engine) + " · " + MainWindow.CleanProfileDisplayName(target);
+        this.ApplyEnvBadge(this.envBadge, target.colorTag);
+        DbSession actQuerySess = this.ActiveSession();
+        this.ApplyEnvBadge(this.queryEnvBadge, actQuerySess != null && actQuerySess.profile != null ? actQuerySess.profile.colorTag : target.colorTag);
         this.roBadge.SetShown(target.readOnly);
         this.btnSideEditConn.SetShown(true);
         this.btnSideConnect.SetShown(!isConn);
@@ -630,7 +636,8 @@ public partial class MainWindow {
                 string connPayload = "conn:" + p.id;
                 bool connExp = q.Length > 0 ? true : (isConnected && this.ResolveNodeExpanded(connPayload, true));
                 string suffix = isActive ? " · 活动" : (isConnected ? " · 在线" : "");
-                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + MainWindow.CleanProfileDisplayName(p) + suffix;
+                string envPfx = SqlSafetyGuard.EnvShortPrefix(p.colorTag);
+                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + envPfx + MainWindow.CleanProfileDisplayName(p) + suffix;
                 TreeNode connNode = isConnected
                     ? TreeNode.Dir(label, 1, connExp)
                     : TreeNode.FileIcon(label, 1, "database");
@@ -1087,6 +1094,7 @@ public partial class MainWindow {
                 targetTab.tableMeta = meta;
             }
             if (outcome != null && outcome.ok && outcome.result != null) {
+                targetTab.staged.Clear();
                 targetTab.lastResult = outcome.result;
                 targetTab.totalRows = total;
                 targetTab.page = page;
@@ -1105,6 +1113,7 @@ public partial class MainWindow {
                     this.MountGrid(this.dataGridHost, outcome.result, true);
                     this.totalRowsLabel.Text = "共 " + Convert.ToString(total) + " 行";
                     this.SyncPagerTotals(total, page + 1);
+                    this.SyncBrowseStagingUi();
                     this.SelectBrowseRowForInspector(0);
                     this.UpdateBrowseSelectionActionLabels();
                     string sortBadge = sortCol.Length > 0 ? (" · 排序 " + sortCol + (sortDesc ? " DESC" : " ASC")) : "";

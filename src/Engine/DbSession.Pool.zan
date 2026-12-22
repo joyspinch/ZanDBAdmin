@@ -1,0 +1,498 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Data;
+using Zan.Data.Sqlite;
+using Zan.Data.MySql;
+using Zan.Data.Postgres;
+using Zan.Data.SqlServer;
+using Zan.Data.Firebird;
+using Zan.Data.TDengine;
+#if ENABLE_ODBC
+using Zan.Data.Odbc;
+#endif
+
+namespace ZanDBAdmin;
+
+// 单个查询编辑器标签页的独立物理连接槽位：
+// - 与主浏览/监测连接（DbSession.sqlConn）物理隔离，确保某个查询页开启 BEGIN 事务或跑慢查询时，
+//   绝不污染或阻塞数据浏览页与其他查询页签；
+// - 记录底层会话标识（SQLite sqlite3* 句柄 / MySQL CONNECTION_ID() / PG pg_backend_pid()），支持真实中断正在运行的查询。
+[ThreadSafe]
+public class QueryTabSlot {
+    public string tabId = "";
+    public IDbConnection sqlConn = null;
+    public bool sharedFallback = false;
+    public bool inTransaction = false;
+    public bool isRunning = false;
+    public bool cancelRequested = false;
+    public long backendId = 0L;
+
+    public QueryTabSlot(string tabId) {
+        this.tabId = tabId != null ? tabId : "default";
+    }
+}
+
+public partial class DbSession {
+    [DllImport("sqlite3")]
+    static extern void sqlite3_interrupt(nint db);
+
+    Dictionary<string, QueryTabSlot> tabSlots = new Dictionary<string, QueryTabSlot>();
+    object tabSlotsLock = new object();
+
+    // 打开一条与当前 profile 配置一致的独立物理 SQL 连接（用于查询页签隔离、后台探针或断线自动重连）。
+    public async IDbConnection OpenStandaloneSqlConnectionAsync() {
+        int kind = this.profile.engine;
+        string host = this.profile.host.Length > 0 ? this.profile.host : "127.0.0.1";
+        int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
+
+        if (kind == EngineKind.SQLite) {
+            string path = this.profile.filePath.Length > 0 ? this.profile.filePath : ":memory:";
+            SqliteConnection c = SqliteConnection.Open(path);
+            if (c != null && c.IsConnected()) {
+                try { await c.ExecuteAsync("PRAGMA busy_timeout = 3000;", new DbParams()); } catch (Exception e) { }
+                return c;
+            }
+            return null;
+        }
+        if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
+            MySqlConnection c = this.profile.useTls
+                ? await MySqlConnection.OpenSecureParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
+                : await MySqlConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password, false);
+            return (c != null && c.IsConnected()) ? c : null;
+        }
+        if (EngineKind.IsPgFamily(kind)) {
+            PgConnection c = await PgConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
+            return (c != null && c.IsConnected()) ? c : null;
+        }
+        if (kind == EngineKind.SqlServer) {
+            SqlServerConnection c = this.profile.useTls
+                ? await SqlServerConnection.OpenSecureAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
+                : await SqlServerConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
+            return (c != null && c.IsConnected()) ? c : null;
+        }
+        if (kind == EngineKind.Firebird) {
+            FirebirdConnection c = await FirebirdConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls);
+            return (c != null && c.IsConnected()) ? c : null;
+        }
+        if (kind == EngineKind.TDengine) {
+            TDengineConnection c = TDengineConnection.Open(host, port, this.profile.user, this.profile.password);
+            return (c != null && c.IsConnected()) ? c : null;
+        }
+        if (kind == EngineKind.ODBC) {
+#if ENABLE_ODBC
+            if (this.profile.odbcConnStr.Length > 0) {
+                DbConnection c = DbConnection.OpenODBC(this.profile.odbcConnStr);
+                return (c != null && c.IsConnected()) ? c : null;
+            }
+#endif
+        }
+        return null;
+    }
+
+    // 主浏览连接空闲断线自动透明重连（当连接未处于未提交事务时自动恢复底层会话）。
+    public async bool EnsureBrowseConnAliveAsync() {
+        if (!this.connected) { return false; }
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            return this.redisClient != null;
+        }
+        if (this.sqlConn != null && this.sqlConn.IsConnected()) {
+            return true;
+        }
+        if (this.inTransaction) {
+            return false;
+        }
+        try {
+            IDbConnection fresh = await this.OpenStandaloneSqlConnectionAsync();
+            if (fresh != null && fresh.IsConnected()) {
+                this.sqlConn = fresh;
+                this.inTransaction = false;
+                return true;
+            }
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+        }
+        return false;
+    }
+
+    public bool EnsureBrowseConnAliveSync() {
+        return await this.EnsureBrowseConnAliveAsync();
+    }
+
+    QueryTabSlot FindOrCreateSlotRecord(string tabId) {
+        string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
+        lock (this.tabSlotsLock) {
+            QueryTabSlot found = null;
+            if (this.tabSlots.TryGetValue(key, out found) && found != null) {
+                return found;
+            }
+            QueryTabSlot created = new QueryTabSlot(key);
+            this.tabSlots[key] = created;
+            return created;
+        }
+    }
+
+    public bool IsTabInTransaction(string tabId) {
+        string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
+        lock (this.tabSlotsLock) {
+            QueryTabSlot s = null;
+            if (this.tabSlots.TryGetValue(key, out s) && s != null) {
+                return s.inTransaction;
+            }
+        }
+        return false;
+    }
+
+    public bool IsTabRunning(string tabId) {
+        string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
+        lock (this.tabSlotsLock) {
+            QueryTabSlot s = null;
+            if (this.tabSlots.TryGetValue(key, out s) && s != null) {
+                return s.isRunning;
+            }
+        }
+        return false;
+    }
+
+    async QueryTabSlot EnsureTabSlotOpenAsync(string tabId) {
+        QueryTabSlot slot = this.FindOrCreateSlotRecord(tabId);
+        if (slot.sqlConn != null && slot.sqlConn.IsConnected()) {
+            return slot;
+        }
+        slot.inTransaction = false;
+        slot.backendId = 0L;
+
+        // 纯内存匿名 SQLite (:memory:) 若新开物理句柄会得到空白内存库，因此仅 :memory: 共享主句柄
+        if (this.profile.engine == EngineKind.SQLite) {
+            string p = this.profile.filePath != null ? this.profile.filePath.Trim() : "";
+            if (p.Length == 0 || p == ":memory:") {
+                slot.sqlConn = this.sqlConn;
+                slot.sharedFallback = true;
+                return slot;
+            }
+        }
+
+        IDbConnection opened = await this.OpenStandaloneSqlConnectionAsync();
+        if (opened == null) {
+            return slot;
+        }
+        slot.sqlConn = opened;
+        slot.sharedFallback = false;
+
+        int kind = this.profile.engine;
+        if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
+            try {
+                DbResult r = await opened.QueryAsync("SELECT CONNECTION_ID()", new DbParams());
+                if (r != null && r.RowCount() > 0) { slot.backendId = r.GetLong(0, 0); }
+            } catch (Exception e) { }
+        } else if (EngineKind.IsPgFamily(kind)) {
+            try {
+                DbResult r = await opened.QueryAsync("SELECT pg_backend_pid()", new DbParams());
+                if (r != null && r.RowCount() > 0) { slot.backendId = r.GetLong(0, 0); }
+            } catch (Exception e) { }
+        }
+        return slot;
+    }
+
+    public void CloseTabSlot(string tabId) {
+        string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
+        QueryTabSlot slot = null;
+        lock (this.tabSlotsLock) {
+            if (this.tabSlots.TryGetValue(key, out slot)) {
+                this.tabSlots.Remove(key);
+            }
+        }
+        DbSession.DisposeSlotConnection(slot);
+    }
+
+    public void CloseAllTabSlots() {
+        List<QueryTabSlot> snapshot = new List<QueryTabSlot>();
+        lock (this.tabSlotsLock) {
+            foreach (QueryTabSlot s in this.tabSlots.Values) {
+                snapshot.Add(s);
+            }
+            this.tabSlots.Clear();
+        }
+        for (int i = 0; i < snapshot.Count; i = i + 1) {
+            DbSession.DisposeSlotConnection(snapshot[i]);
+        }
+    }
+
+    static void DisposeSlotConnection(QueryTabSlot slot) {
+        if (slot == null || slot.sqlConn == null) { return; }
+        if (!slot.sharedFallback) {
+            if (slot.inTransaction) {
+                try { slot.sqlConn.Rollback(); } catch (Exception re) { }
+            }
+            try { slot.sqlConn.Close(); } catch (Exception ce) { }
+        }
+        slot.inTransaction = false;
+        slot.isRunning = false;
+        slot.sqlConn = null;
+    }
+
+    // ---- 查询页签独立显式事务控制 ----
+
+    public async QueryOutcome TabBeginTxAsync(string tabId) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.connected || EngineKind.IsRedis(this.profile.engine)) {
+            return QueryOutcome.Fail("BEGIN", "当前连接不支持 SQL 事务", 0L);
+        }
+        if (this.profile.readOnly) {
+            return QueryOutcome.Fail("BEGIN", "只读保护模式下无需开启写入事务", 0L);
+        }
+        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+            return QueryOutcome.Fail("BEGIN", "无法打开查询页独立连接", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+        if (slot.inTransaction) {
+            return QueryOutcome.Exec("BEGIN", 0, 0L);
+        }
+        try {
+            await slot.sqlConn.BeginTransactionAsync();
+            slot.inTransaction = true;
+            return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("BEGIN TRANSACTION", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public async QueryOutcome TabCommitTxAsync(string tabId) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+            return QueryOutcome.Fail("COMMIT", "当前查询连接未打开", 0L);
+        }
+        try {
+            await slot.sqlConn.CommitAsync();
+            slot.inTransaction = false;
+            return QueryOutcome.Exec("COMMIT", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("COMMIT", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public async QueryOutcome TabRollbackTxAsync(string tabId) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+            return QueryOutcome.Fail("ROLLBACK", "当前查询连接未打开", 0L);
+        }
+        try {
+            await slot.sqlConn.RollbackAsync();
+            slot.inTransaction = false;
+            return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            slot.inTransaction = false;
+            return QueryOutcome.Fail("ROLLBACK", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public QueryOutcome TabBeginTxSync(string tabId) { return await this.TabBeginTxAsync(tabId); }
+    public QueryOutcome TabCommitTxSync(string tabId) { return await this.TabCommitTxAsync(tabId); }
+    public QueryOutcome TabRollbackTxSync(string tabId) { return await this.TabRollbackTxAsync(tabId); }
+
+    // ---- 查询页签独立执行与真实运行中断 (Cancel / Stop) ----
+
+    public async QueryOutcome RunTabCommandAsync(string tabId, string text) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (text == null) { return QueryOutcome.Fail("", "请输入 SQL 或命令", 0L); }
+        string cmd = text.Trim();
+        if (cmd.Length == 0) { return QueryOutcome.Fail("", "请输入 SQL 或命令", 0L); }
+        if (!this.connected) {
+            return QueryOutcome.Fail(cmd, "当前未连接数据库", 0L);
+        }
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            return await this.RunCommandAsync(cmd);
+        }
+
+        string head = DbSession.FirstKeywordUpper(cmd);
+        if (head == "BEGIN" || head == "START") { return await this.TabBeginTxAsync(tabId); }
+        if (head == "COMMIT" || head == "END") { return await this.TabCommitTxAsync(tabId); }
+        if (head == "ROLLBACK") { return await this.TabRollbackTxAsync(tabId); }
+
+        if (this.profile.readOnly && !DbSession.IsReadOnlySql(cmd)) {
+            return QueryOutcome.Fail(cmd, "当前连接为只读模式，已拦截写操作", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+
+        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        if (slot.sqlConn == null || !slot.sqlConn.IsConnected()) {
+            return QueryOutcome.Fail(cmd, "无法建立独立查询连接", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+
+        slot.cancelRequested = false;
+        slot.isRunning = true;
+        try {
+            if (DbSession.ExpectsResultSet(cmd)) {
+                DbResult res = await slot.sqlConn.QueryAsync(cmd, new DbParams());
+                slot.isRunning = false;
+                if (slot.cancelRequested) {
+                    return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
+                }
+                return QueryOutcome.Rows(cmd, res, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            int affected = await slot.sqlConn.ExecuteAsync(cmd, new DbParams());
+            slot.isRunning = false;
+            return QueryOutcome.Exec(cmd, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            slot.isRunning = false;
+            string errMsg = slot.cancelRequested ? ("查询已手动停止 (" + ex.Message + ")") : ex.Message;
+            return QueryOutcome.Fail(cmd, errMsg, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public async BatchQueryOutcome RunTabBatchAsync(string tabId, List<string> stmts) {
+        long tAll = DateTime.GetCurrentUnixMilliseconds();
+        BatchQueryOutcome batch = new BatchQueryOutcome();
+        if (stmts == null || stmts.Count == 0) {
+            batch.ok = false;
+            batch.firstError = "没有可执行的 SQL 语句";
+            batch.summary = batch.firstError;
+            return batch;
+        }
+
+        QueryTabSlot slot = this.FindOrCreateSlotRecord(tabId);
+        slot.cancelRequested = false;
+        batch.totalStatements = stmts.Count;
+
+        DbResult logRes = new DbResult();
+        logRes.SetColumnCount(5);
+        logRes.AddColumnName("#");
+        logRes.AddColumnName("状态");
+        logRes.AddColumnName("返回/影响行");
+        logRes.AddColumnName("耗时(ms)");
+        logRes.AddColumnName("执行语句 / 信息");
+
+        int rsSeq = 1;
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            if (slot.cancelRequested) {
+                batch.ok = false;
+                if (batch.firstError.Length == 0) {
+                    batch.firstError = "第 " + Convert.ToString(i + 1) + " 条前已由用户手动停止";
+                }
+                break;
+            }
+            string oneSql = stmts[i];
+            QueryOutcome outOne = await this.RunTabCommandAsync(tabId, oneSql);
+            batch.statementSqls.Add(oneSql);
+            batch.outcomes.Add(outOne);
+
+            int rows = (outOne.hasResultSet && outOne.result != null) ? outOne.result.RowCount() : outOne.affectedRows;
+            List<string> logRow = new List<string>();
+            logRow.Add(Convert.ToString(i + 1));
+            logRow.Add(outOne.ok ? "OK" : "ERROR");
+            logRow.Add(Convert.ToString(rows));
+            logRow.Add(Convert.ToString(outOne.elapsedMs));
+            string compactSql = oneSql.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (!outOne.ok && outOne.error != null && outOne.error.Length > 0) {
+                compactSql = "[" + outOne.error + "] " + compactSql;
+            }
+            logRow.Add(compactSql);
+            logRes.AddRow(logRow);
+
+            if (outOne.ok) {
+                batch.succeededStatements = batch.succeededStatements + 1;
+                if (outOne.hasResultSet && outOne.result != null) {
+                    string title = "结果集 " + Convert.ToString(rsSeq) + " (" + Convert.ToString(outOne.result.RowCount()) + " 行)";
+                    rsSeq = rsSeq + 1;
+                    batch.resultTabTitles.Add(title);
+                    batch.resultTables.Add(outOne.result);
+                }
+            } else {
+                batch.ok = false;
+                if (batch.firstError.Length == 0) {
+                    batch.firstError = "第 " + Convert.ToString(i + 1) + " 条失败: " + outOne.error;
+                }
+                break;
+            }
+        }
+
+        batch.totalElapsedMs = DateTime.GetCurrentUnixMilliseconds() - tAll;
+        if (stmts.Count > 1 || batch.resultTables.Count == 0) {
+            batch.resultTabTitles.Add("执行汇总 (" + Convert.ToString(batch.succeededStatements) + "/" + Convert.ToString(batch.totalStatements) + ")");
+            batch.resultTables.Add(logRes);
+        }
+        batch.summary = batch.ok
+            ? ("已顺序执行 " + Convert.ToString(batch.succeededStatements) + " 条语句"
+                + (rsSeq > 1 ? (" · " + Convert.ToString(rsSeq - 1) + " 个结果集") : "")
+                + " (" + Convert.ToString(batch.totalElapsedMs) + " ms)")
+            : (batch.firstError + " (已执行 " + Convert.ToString(batch.succeededStatements)
+                + "/" + Convert.ToString(batch.totalStatements) + " 条 · " + Convert.ToString(batch.totalElapsedMs) + " ms)");
+        return batch;
+    }
+
+    public QueryOutcome RunTabCommandSync(string tabId, string text) {
+        return await this.RunTabCommandAsync(tabId, text);
+    }
+
+    public BatchQueryOutcome RunTabBatchSync(string tabId, List<string> stmts) {
+        return await this.RunTabBatchAsync(tabId, stmts);
+    }
+
+    // 中断指定查询页签正在运行的 SQL：
+    // - SQLite：调用线程安全的原生 sqlite3_interrupt(sqlite3*) 立即终止 sqlite3_step 循环，不断开句柄与事务；
+    // - MySQL / MariaDB：建立短控制连接发送 KILL QUERY <connection_id>；
+    // - PostgreSQL 生态：建立短控制连接发送 SELECT pg_cancel_backend(<pid>)；
+    // - 其余驱动：安全关闭该槽位独立 socket 连接以唤醒阻塞读取，下次执行自动透明重开。
+    public async bool CancelTabQueryAsync(string tabId) {
+        string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
+        QueryTabSlot slot = null;
+        lock (this.tabSlotsLock) {
+            this.tabSlots.TryGetValue(key, out slot);
+        }
+        if (slot == null) { return false; }
+        slot.cancelRequested = true;
+        if (!slot.isRunning || slot.sqlConn == null) {
+            return true;
+        }
+
+        int kind = this.profile.engine;
+        if (kind == EngineKind.SQLite) {
+            SqliteConnection sc = slot.sqlConn as SqliteConnection;
+            if (sc != null && sc.handle != (nint)0) {
+                DbSession.sqlite3_interrupt(sc.handle);
+                return true;
+            }
+        }
+
+        if ((kind == EngineKind.MySQL || kind == EngineKind.MariaDB) && slot.backendId > 0L) {
+            IDbConnection ctrl = null;
+            try {
+                ctrl = await this.OpenStandaloneSqlConnectionAsync();
+                if (ctrl != null) {
+                    await ctrl.ExecuteAsync("KILL QUERY " + Convert.ToString(slot.backendId), new DbParams());
+                    ctrl.Close();
+                    return true;
+                }
+            } catch (Exception e) {
+                if (ctrl != null) { try { ctrl.Close(); } catch (Exception ce) { } }
+            }
+        }
+
+        if (EngineKind.IsPgFamily(kind) && slot.backendId > 0L) {
+            IDbConnection ctrl = null;
+            try {
+                ctrl = await this.OpenStandaloneSqlConnectionAsync();
+                if (ctrl != null) {
+                    await ctrl.QueryAsync("SELECT pg_cancel_backend(" + Convert.ToString(slot.backendId) + ")", new DbParams());
+                    ctrl.Close();
+                    return true;
+                }
+            } catch (Exception e) {
+                if (ctrl != null) { try { ctrl.Close(); } catch (Exception ce) { } }
+            }
+        }
+
+        if (!slot.sharedFallback && slot.sqlConn != null) {
+            try { slot.sqlConn.Close(); } catch (Exception e) { }
+            slot.sqlConn = null;
+            slot.inTransaction = false;
+            return true;
+        }
+        return false;
+    }
+
+    public bool CancelTabQuerySync(string tabId) {
+        return await this.CancelTabQueryAsync(tabId);
+    }
+}

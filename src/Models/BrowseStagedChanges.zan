@@ -1,0 +1,258 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 单个暂存的单元格变更项。
+[ThreadSafe]
+public class StagedCellEdit {
+    public int row = 0;
+    public int col = 0;
+    public string newValue = "";
+    public bool newIsNull = false;
+
+    public StagedCellEdit() { }
+
+    public StagedCellEdit(int row, int col, string newValue, bool newIsNull) {
+        this.row = row;
+        this.col = col;
+        this.newValue = newValue != null ? newValue : "";
+        this.newIsNull = newIsNull;
+    }
+}
+
+// TablePlus 风格数据浏览多格/多行草稿暂存集（支持修改自动抵消回原值、SQL Diff 预览与单事务原子提交/失败保草稿）。
+[ThreadSafe]
+public class BrowseChangeSet {
+    public List<StagedCellEdit> cellEdits = new List<StagedCellEdit>();
+    public List<int> deletedRows = new List<int>();
+
+    public BrowseChangeSet() { }
+
+    public void Clear() {
+        this.cellEdits.Clear();
+        this.deletedRows.Clear();
+    }
+
+    public bool HasChanges() {
+        return this.cellEdits.Count > 0 || this.deletedRows.Count > 0;
+    }
+
+    public int CellEditCount() {
+        return this.cellEdits.Count;
+    }
+
+    public int DeletedRowCount() {
+        return this.deletedRows.Count;
+    }
+
+    public bool IsRowDeleted(int row) {
+        return this.deletedRows.Contains(row);
+    }
+
+    public StagedCellEdit FindCellEdit(int row, int col) {
+        for (int i = 0; i < this.cellEdits.Count; i = i + 1) {
+            StagedCellEdit e = this.cellEdits[i];
+            if (e.row == row && e.col == col) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    public bool IsCellEdited(int row, int col) {
+        return this.FindCellEdit(row, col) != null;
+    }
+
+    // 暂存单元格修改：若改回与数据库原始结果集一致的值，自动移除该暂存条目。
+    public void StageCellEdit(DbResult baseRes, int row, int col, string nextVal, bool nextIsNull) {
+        if (baseRes == null || row < 0 || row >= baseRes.RowCount() || col < 0 || col >= baseRes.ColumnCount()) {
+            return;
+        }
+        string cleanVal = nextIsNull ? "" : (nextVal != null ? nextVal : "");
+        bool origNull = baseRes.IsNull(row, col);
+        string origVal = origNull ? "" : baseRes.GetString(row, col);
+        bool matchesOrig = (nextIsNull && origNull) || (!nextIsNull && !origNull && cleanVal == origVal);
+
+        for (int i = this.cellEdits.Count - 1; i >= 0; i = i - 1) {
+            if (this.cellEdits[i].row == row && this.cellEdits[i].col == col) {
+                this.cellEdits.RemoveAt(i);
+            }
+        }
+        if (!matchesOrig) {
+            this.cellEdits.Add(new StagedCellEdit(row, col, cleanVal, nextIsNull));
+        }
+    }
+
+    public void ToggleRowDeleted(int row) {
+        int idx = this.deletedRows.IndexOf(row);
+        if (idx >= 0) {
+            this.deletedRows.RemoveAt(idx);
+        } else if (row >= 0) {
+            this.deletedRows.Add(row);
+        }
+    }
+
+    public void StageRowDeletes(List<int> rows) {
+        if (rows == null) { return; }
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            int r = rows[i];
+            if (r >= 0 && !this.deletedRows.Contains(r)) {
+                this.deletedRows.Add(r);
+            }
+        }
+    }
+
+    // 返回存在有效单元格修改（且未被标记为整行删除）的升序行号列表。
+    public List<int> EditedActiveRows() {
+        List<int> rows = new List<int>();
+        for (int i = 0; i < this.cellEdits.Count; i = i + 1) {
+            int r = this.cellEdits[i].row;
+            if (!this.deletedRows.Contains(r) && !rows.Contains(r)) {
+                rows.Add(r);
+            }
+        }
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            for (int j = i + 1; j < rows.Count; j = j + 1) {
+                if (rows[j] < rows[i]) {
+                    int tmp = rows[i];
+                    rows[i] = rows[j];
+                    rows[j] = tmp;
+                }
+            }
+        }
+        return rows;
+    }
+
+    public List<int> DeletedRowsSorted() {
+        List<int> rows = new List<int>();
+        for (int i = 0; i < this.deletedRows.Count; i = i + 1) {
+            rows.Add(this.deletedRows[i]);
+        }
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            for (int j = i + 1; j < rows.Count; j = j + 1) {
+                if (rows[j] < rows[i]) {
+                    int tmp = rows[i];
+                    rows[i] = rows[j];
+                    rows[j] = tmp;
+                }
+            }
+        }
+        return rows;
+    }
+
+    public int TotalOperationCount() {
+        return this.EditedActiveRows().Count + this.deletedRows.Count;
+    }
+
+    public string SummaryBadgeText() {
+        int updRows = this.EditedActiveRows().Count;
+        int delRows = this.deletedRows.Count;
+        if (updRows > 0 && delRows > 0) {
+            return "待提交: 改 " + Convert.ToString(updRows) + " 行 · 删 " + Convert.ToString(delRows) + " 行";
+        }
+        if (updRows > 0) {
+            return "待提交: 改 " + Convert.ToString(updRows) + " 行 (" + Convert.ToString(this.cellEdits.Count) + " 格)";
+        }
+        if (delRows > 0) {
+            return "待提交: 删 " + Convert.ToString(delRows) + " 行";
+        }
+        return "";
+    }
+
+    // 构建与真实参数化提交完全对应的可读 SQL 预览脚本（供提交前审查或一键复制）。
+    public string BuildPreviewSql(int providerId, string tableName, TableMeta meta, DbResult baseRes) {
+        if (baseRes == null || !this.HasChanges()) {
+            return "-- 当前无待提交草稿变更";
+        }
+        string qTbl = Dialect.QuoteIdentifier(providerId, tableName);
+        List<string> colNames = baseRes.GetColumnNames();
+        List<int> keyIndices = BrowseChangeSet.ResolveKeyColumnIndices(meta, colNames);
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("-- ZanDBAdmin 待提交变更 SQL 预览（共 ");
+        sb.Append(Convert.ToString(this.TotalOperationCount()));
+        sb.Append(" 条原子事务语句，实际落库走 DbParams 参数化绑定）\n");
+        sb.Append("BEGIN TRANSACTION;\n\n");
+
+        List<int> updRows = this.EditedActiveRows();
+        for (int ri = 0; ri < updRows.Count; ri = ri + 1) {
+            int row = updRows[ri];
+            if (row < 0 || row >= baseRes.RowCount()) { continue; }
+            StringBuilder setSb = new StringBuilder();
+            int sc = 0;
+            for (int c = 0; c < colNames.Count; c = c + 1) {
+                StagedCellEdit ed = this.FindCellEdit(row, c);
+                if (ed == null) { continue; }
+                if (sc > 0) { setSb.Append(", "); }
+                setSb.Append(Dialect.QuoteIdentifier(providerId, colNames[c]));
+                setSb.Append(" = ");
+                setSb.Append(ed.newIsNull ? "NULL" : CrudEngine.QuoteSqlLiteral(ed.newValue));
+                sc = sc + 1;
+            }
+            if (sc > 0) {
+                sb.Append("UPDATE ");
+                sb.Append(qTbl);
+                sb.Append("\n   SET ");
+                sb.Append(setSb.ToString());
+                sb.Append("\n WHERE ");
+                sb.Append(BrowseChangeSet.FormatPreviewWhere(providerId, colNames, keyIndices, baseRes, row));
+                sb.Append(";\n\n");
+            }
+        }
+
+        List<int> delRows = this.DeletedRowsSorted();
+        for (int di = 0; di < delRows.Count; di = di + 1) {
+            int row = delRows[di];
+            if (row < 0 || row >= baseRes.RowCount()) { continue; }
+            sb.Append("DELETE FROM ");
+            sb.Append(qTbl);
+            sb.Append("\n WHERE ");
+            sb.Append(BrowseChangeSet.FormatPreviewWhere(providerId, colNames, keyIndices, baseRes, row));
+            sb.Append(";\n\n");
+        }
+
+        sb.Append("COMMIT;");
+        return sb.ToString();
+    }
+
+    public static List<int> ResolveKeyColumnIndices(TableMeta meta, List<string> colNames) {
+        List<int> keyIndices = new List<int>();
+        if (meta != null && colNames != null) {
+            for (int i = 0; i < colNames.Count; i = i + 1) {
+                string cn = colNames[i].ToLower();
+                for (int j = 0; j < meta.columns.Count; j = j + 1) {
+                    if (meta.columns[j].primaryKey && meta.columns[j].name.ToLower() == cn) {
+                        keyIndices.Add(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if (keyIndices.Count == 0 && colNames != null) {
+            for (int i = 0; i < colNames.Count; i = i + 1) {
+                keyIndices.Add(i);
+            }
+        }
+        return keyIndices;
+    }
+
+    static string FormatPreviewWhere(int providerId, List<string> colNames, List<int> keyIndices, DbResult baseRes, int row) {
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < keyIndices.Count; k = k + 1) {
+            int idx = keyIndices[k];
+            if (k > 0) { sb.Append(" AND "); }
+            sb.Append(Dialect.QuoteIdentifier(providerId, colNames[idx]));
+            if (baseRes.IsNull(row, idx)) {
+                sb.Append(" IS NULL");
+            } else {
+                sb.Append(" = ");
+                sb.Append(CrudEngine.QuoteSqlLiteral(baseRes.GetString(row, idx)));
+            }
+        }
+        return sb.ToString();
+    }
+}

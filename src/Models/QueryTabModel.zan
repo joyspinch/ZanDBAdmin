@@ -9,6 +9,9 @@ namespace ZanDBAdmin;
 // - 独立保存多语句批量执行产生的全部结果集（resultSets / resultTitles），支持多结果集标签页切换。
 [ThreadSafe]
 public class QueryTabModel {
+    static int s_nextUid = 1;
+
+    public string tabId = "";
     public string title = "查询 1";
     public string connId = "";
     public string connName = "";
@@ -21,12 +24,22 @@ public class QueryTabModel {
     public int activeResultIdx = 0;
     public string savedFilePath = "";
     public bool isDirty = false;
+    public bool isRunning = false;
 
-    public QueryTabModel() { }
+    public QueryTabModel() {
+        this.tabId = QueryTabModel.AllocTabId();
+    }
 
     public QueryTabModel(string title, string sql) {
+        this.tabId = QueryTabModel.AllocTabId();
         this.title = title != null ? title : "查询";
         this.sql = sql != null ? sql : "";
+    }
+
+    static string AllocTabId() {
+        int seq = QueryTabModel.s_nextUid;
+        QueryTabModel.s_nextUid = seq + 1;
+        return "qtab-" + Convert.ToString(seq);
     }
 
     public string DisplayTitle(bool showConnTag) {

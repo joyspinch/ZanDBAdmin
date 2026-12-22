@@ -79,8 +79,29 @@ public class DbResultRowSource : DataSource {
         if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
             return "";
         }
-        if (this.IsCellNull(row, col)) { return "NULL"; }
-        return this.RawValue(row, col);
+        string rawDisp = this.IsCellNull(row, col) ? "NULL" : this.RawValue(row, col);
+        if (this.stagedRef != null) {
+            if (col == 0 && this.stagedRef.IsRowDeleted(row)) {
+                return "[待删] " + rawDisp;
+            }
+            if (this.stagedRef.IsCellEdited(row, col)) {
+                return "● " + rawDisp;
+            }
+        }
+        return rawDisp;
+    }
+
+    public BrowseChangeSet stagedRef = null;
+
+    public void SyncFromStaged(BrowseChangeSet staged) {
+        this.cellOverrides.Clear();
+        this.nullOverrides.Clear();
+        this.stagedRef = staged;
+        if (staged == null) { return; }
+        for (int i = 0; i < staged.cellEdits.Count; i = i + 1) {
+            StagedCellEdit ed = staged.cellEdits[i];
+            this.ApplyLocalOverride(ed.row, ed.col, ed.newValue, ed.newIsNull);
+        }
     }
 
     public override string CellEditText(int row, int col) {

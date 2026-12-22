@@ -4,8 +4,8 @@ using Zan.Gui.DataTable;
 
 namespace ZanDBAdmin;
 
-// 单个已打开数据表/视图浏览标签页的完整会话状态（对标 Navicat 多表多标签页并行浏览：
-// 独立保存所属连接、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集与表格勾选状态）。
+// 单个已打开数据表/视图浏览标签页的完整会话状态（对标 Navicat 多表多标签页并行浏览 + TablePlus 草稿暂存：
+// 独立保存所属连接、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集、勾选状态与待提交草稿集）。
 [ThreadSafe]
 public class BrowseTabModel {
     public string connId = "";
@@ -28,6 +28,7 @@ public class BrowseTabModel {
     public TableMeta tableMeta = null;
     public DbResultRowSource rowSource = null;
     public DataTableState gridState = null;
+    public BrowseChangeSet staged = new BrowseChangeSet();
 
     public BrowseTabModel() { }
 
@@ -65,10 +66,11 @@ public class BrowseTabModel {
     }
 
     public string TabTitle() {
+        string dirtyPrefix = (this.staged != null && this.staged.HasChanges()) ? "● " : "";
         string tag = BrowseTabModel.ShortConnTag(this.connName);
         if (tag.Length > 0) {
-            return this.tableName + " @" + tag;
+            return dirtyPrefix + this.tableName + " @" + tag;
         }
-        return this.tableName;
+        return dirtyPrefix + this.tableName;
     }
 }

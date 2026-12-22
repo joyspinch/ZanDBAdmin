@@ -6,13 +6,16 @@ using Zan.Data.Orm;
 
 namespace ZanDBAdmin;
 
-// 强安全参数化 CRUD 引擎 + Sequel Ace 风格可视化条件筛选构建器：
-// 全部写入统一走 DbParams + ? 占位符与 Dialect.QuoteIdentifier，内置只读连接守卫与主键精准定位。
+// 强安全参数化 CRUD 引擎 + Sequel Ace 风格可视化条件筛选构建器 + TablePlus 风格单事务批量提交：
+// - 全部写入统一走 DbParams + ? 占位符与 Dialect.QuoteIdentifier；
+// - 内置只读连接守卫、空闲断线透明重连、主键精准定位，以及无主键表重复行误改/误删安全拦截。
 public class CrudEngine {
     public static async long CountRowsAsync(DbSession sess, string tableName, string whereClause) {
-        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+        if (sess == null || !sess.connected || EngineKind.IsRedis(sess.profile.engine)) {
             return 0L;
         }
+        await sess.EnsureBrowseConnAliveAsync();
+        if (sess.sqlConn == null) { return 0L; }
         string qTable = Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         string filter = whereClause != null ? whereClause.Trim() : "";
         string sql = "SELECT COUNT(*) FROM " + qTable + (filter.Length > 0 ? " WHERE " + filter : "");
@@ -99,13 +102,13 @@ public class CrudEngine {
         return "'" + s.Replace("'", "''") + "'";
     }
 
-    // 原地单元格直改（DataTable 双击改值回车即落库，或右键一键设为 NULL）。
+    // 原地单元格直改（DataTable 单格立即落库 API，带无主键表重复行误改拦截）。
     public static async QueryOutcome UpdateSingleCellAsync(
             DbSession sess, TableMeta table,
             List<string> colNames, List<string> origValues, List<bool> origNulls,
             int targetColIdx, string newValue, bool newIsNull) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (sess == null || !sess.IsConnected()) {
+        if (sess == null || !sess.connected) {
             return QueryOutcome.Fail("", "未连接数据库", 0L);
         }
         if (sess.profile.readOnly) {
@@ -113,6 +116,15 @@ public class CrudEngine {
         }
         if (table == null || colNames == null || targetColIdx < 0 || targetColIdx >= colNames.Count) {
             return QueryOutcome.Fail("", "无效的目标列", 0L);
+        }
+        await sess.EnsureBrowseConnAliveAsync();
+        if (sess.sqlConn == null) {
+            return QueryOutcome.Fail("", "数据库连接已断开且重连失败", 0L);
+        }
+
+        string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origValues, origNulls);
+        if (dupErr.Length > 0) {
+            return QueryOutcome.Fail("", dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
 
         int p = sess.ProviderId();
@@ -142,15 +154,135 @@ public class CrudEngine {
         return await CrudEngine.UpdateSingleCellAsync(sess, table, colNames, origValues, origNulls, targetColIdx, newValue, newIsNull);
     }
 
+    // TablePlus 风格单事务批量原子提交：在单个事务内顺序执行全部暂存的 UPDATE 与 DELETE，任一失败自动整批回滚并汇报精确错误。
+    public static async QueryOutcome CommitStagedChangesAsync(
+            DbSession sess, TableMeta table, DbResult baseRes, BrowseChangeSet staged) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (sess == null || !sess.connected) {
+            return QueryOutcome.Fail("", "未连接数据库", 0L);
+        }
+        if (sess.profile.readOnly) {
+            return QueryOutcome.Fail("", "当前连接为只读模式，已拦截草稿提交", 0L);
+        }
+        if (table == null || baseRes == null || staged == null || !staged.HasChanges()) {
+            return QueryOutcome.Exec("-- 无待提交变更", 0, 0L);
+        }
+        await sess.EnsureBrowseConnAliveAsync();
+        if (sess.sqlConn == null) {
+            return QueryOutcome.Fail("", "数据库连接已断开且重连失败", 0L);
+        }
+
+        int p = sess.ProviderId();
+        string qTbl = Dialect.QuoteIdentifier(p, table.name);
+        List<string> colNames = baseRes.GetColumnNames();
+        List<int> updRows = staged.EditedActiveRows();
+        List<int> delRows = staged.DeletedRowsSorted();
+
+        bool startedLocalTx = false;
+        int totalAffected = 0;
+        int executedStmts = 0;
+        string lastSql = "";
+
+        try {
+            if (!sess.inTransaction) {
+                await sess.sqlConn.BeginTransactionAsync();
+                startedLocalTx = true;
+            }
+
+            for (int ri = 0; ri < updRows.Count; ri = ri + 1) {
+                int row = updRows[ri];
+                if (row < 0 || row >= baseRes.RowCount()) { continue; }
+                List<string> origVals = new List<string>();
+                List<bool> origNulls = new List<bool>();
+                CrudEngine.ExtractBaseRow(baseRes, row, colNames.Count, origVals, origNulls);
+
+                string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origVals, origNulls);
+                if (dupErr.Length > 0) {
+                    if (startedLocalTx) { try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { } }
+                    return QueryOutcome.Fail("", "第 #" + Convert.ToString(row + 1) + " 行" + dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
+                }
+
+                StringBuilder setSb = new StringBuilder();
+                DbParams prms = new DbParams();
+                int setCount = 0;
+                for (int c = 0; c < colNames.Count; c = c + 1) {
+                    StagedCellEdit ed = staged.FindCellEdit(row, c);
+                    if (ed == null) { continue; }
+                    if (setCount > 0) { setSb.Append(", "); }
+                    setSb.Append(Dialect.QuoteIdentifier(p, colNames[c]));
+                    setSb.Append(" = ?");
+                    if (ed.newIsNull) { prms.AddNull(); }
+                    else { prms.Add(ed.newValue); }
+                    setCount = setCount + 1;
+                }
+                if (setCount == 0) { continue; }
+
+                string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origVals, origNulls, prms);
+                lastSql = "UPDATE " + qTbl + " SET " + setSb.ToString() + " WHERE " + whereSql;
+                int aff = await sess.sqlConn.ExecuteAsync(lastSql, prms);
+                totalAffected = totalAffected + aff;
+                executedStmts = executedStmts + 1;
+            }
+
+            for (int di = 0; di < delRows.Count; di = di + 1) {
+                int row = delRows[di];
+                if (row < 0 || row >= baseRes.RowCount()) { continue; }
+                List<string> origVals = new List<string>();
+                List<bool> origNulls = new List<bool>();
+                CrudEngine.ExtractBaseRow(baseRes, row, colNames.Count, origVals, origNulls);
+
+                string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origVals, origNulls);
+                if (dupErr.Length > 0) {
+                    if (startedLocalTx) { try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { } }
+                    return QueryOutcome.Fail("", "第 #" + Convert.ToString(row + 1) + " 行" + dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
+                }
+
+                DbParams prms = new DbParams();
+                string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origVals, origNulls, prms);
+                lastSql = "DELETE FROM " + qTbl + " WHERE " + whereSql;
+                int aff = await sess.sqlConn.ExecuteAsync(lastSql, prms);
+                totalAffected = totalAffected + aff;
+                executedStmts = executedStmts + 1;
+            }
+
+            if (startedLocalTx) {
+                await sess.sqlConn.CommitAsync();
+            }
+            string summarySql = executedStmts > 1
+                ? ("COMMIT BATCH (" + Convert.ToString(executedStmts) + " stmts on " + qTbl + ")")
+                : lastSql;
+            return QueryOutcome.Exec(summarySql, totalAffected, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            if (startedLocalTx) {
+                try { await sess.sqlConn.RollbackAsync(); } catch (Exception re) { }
+            }
+            return QueryOutcome.Fail(lastSql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public static QueryOutcome CommitStagedChangesSync(
+            DbSession sess, TableMeta table, DbResult baseRes, BrowseChangeSet staged) {
+        return await CrudEngine.CommitStagedChangesAsync(sess, table, baseRes, staged);
+    }
+
+    static void ExtractBaseRow(DbResult baseRes, int row, int colCount, List<string> outVals, List<bool> outNulls) {
+        for (int c = 0; c < colCount; c = c + 1) {
+            bool isN = baseRes.IsNull(row, c);
+            outNulls.Add(isN);
+            outVals.Add(isN ? "" : baseRes.GetString(row, c));
+        }
+    }
+
     // 清空整表数据（带只读守卫）。
     public static async QueryOutcome ClearTableAsync(DbSession sess, string tableName) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (sess == null || !sess.IsConnected()) {
+        if (sess == null || !sess.connected) {
             return QueryOutcome.Fail("", "未连接数据库", 0L);
         }
         if (sess.profile.readOnly) {
             return QueryOutcome.Fail("", "当前连接为只读模式，已拦截清空表操作", 0L);
         }
+        await sess.EnsureBrowseConnAliveAsync();
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         try {
             int affected = await sess.sqlConn.ExecuteAsync(sql, new DbParams());
@@ -169,7 +301,7 @@ public class CrudEngine {
             DbSession sess, TableMeta table, List<string> colNames,
             List<string> values, List<bool> isNullFlags) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (sess == null || !sess.IsConnected()) {
+        if (sess == null || !sess.connected) {
             return QueryOutcome.Fail("", "未连接数据库", 0L);
         }
         if (sess.profile.readOnly) {
@@ -178,6 +310,7 @@ public class CrudEngine {
         if (table == null || colNames == null || values == null || colNames.Count == 0) {
             return QueryOutcome.Fail("", "插入列为空", 0L);
         }
+        await sess.EnsureBrowseConnAliveAsync();
 
         int p = sess.ProviderId();
         StringBuilder colsSb = new StringBuilder();
@@ -217,13 +350,13 @@ public class CrudEngine {
         return await CrudEngine.InsertRowAsync(sess, table, colNames, values, isNullFlags);
     }
 
-    // 参数化更新单行：优先使用主键列作为 WHERE 条件，无主键表回退全列原值比对。
+    // 参数化更新单行：优先使用主键列作为 WHERE 条件，无主键表回退全列原值比对并拦截重复行批量误改。
     public static async QueryOutcome UpdateRowAsync(
             DbSession sess, TableMeta table,
             List<string> colNames, List<string> newValues, List<bool> newNulls,
             List<string> origValues, List<bool> origNulls) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (sess == null || !sess.IsConnected()) {
+        if (sess == null || !sess.connected) {
             return QueryOutcome.Fail("", "未连接数据库", 0L);
         }
         if (sess.profile.readOnly) {
@@ -231,6 +364,12 @@ public class CrudEngine {
         }
         if (table == null || colNames == null || colNames.Count == 0) {
             return QueryOutcome.Fail("", "更新列为空", 0L);
+        }
+        await sess.EnsureBrowseConnAliveAsync();
+
+        string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origValues, origNulls);
+        if (dupErr.Length > 0) {
+            return QueryOutcome.Fail("", dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
 
         int p = sess.ProviderId();
@@ -279,17 +418,24 @@ public class CrudEngine {
         return await CrudEngine.UpdateRowAsync(sess, table, colNames, newValues, newNulls, origValues, origNulls);
     }
 
-    // 参数化删除单行。
+    // 参数化删除单行（带无主键重复行误删守卫）。
     public static async QueryOutcome DeleteRowAsync(
             DbSession sess, TableMeta table,
             List<string> colNames, List<string> origValues, List<bool> origNulls) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (sess == null || !sess.IsConnected()) {
+        if (sess == null || !sess.connected) {
             return QueryOutcome.Fail("", "未连接数据库", 0L);
         }
         if (sess.profile.readOnly) {
             return QueryOutcome.Fail("", "当前连接为只读模式，已拦截 DELETE", 0L);
         }
+        await sess.EnsureBrowseConnAliveAsync();
+
+        string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origValues, origNulls);
+        if (dupErr.Length > 0) {
+            return QueryOutcome.Fail("", dupErr, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+
         int p = sess.ProviderId();
         DbParams prms = new DbParams();
         string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origValues, origNulls, prms);
@@ -309,6 +455,47 @@ public class CrudEngine {
             DbSession sess, TableMeta table,
             List<string> colNames, List<string> origValues, List<bool> origNulls) {
         return await CrudEngine.DeleteRowAsync(sess, table, colNames, origValues, origNulls);
+    }
+
+    public static bool HasPrimaryKeyInColumns(TableMeta table, List<string> colNames) {
+        if (table == null || colNames == null) { return false; }
+        for (int i = 0; i < colNames.Count; i = i + 1) {
+            string cn = colNames[i].ToLower();
+            for (int j = 0; j < table.columns.Count; j = j + 1) {
+                if (table.columns[j].primaryKey && table.columns[j].name.ToLower() == cn) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 无主键表安全守卫：若当前表没有主键列，先用全列原值探测匹配行数；若 > 1 行完全相同，拒绝原地单行修改/删除以防误伤全部重复行。
+    static async string CheckNoPkDuplicateRowAsync(
+            DbSession sess, TableMeta table,
+            List<string> colNames, List<string> origValues, List<bool> origNulls) {
+        if (CrudEngine.HasPrimaryKeyInColumns(table, colNames)) {
+            return "";
+        }
+        if (sess == null || sess.sqlConn == null || table == null || colNames == null || colNames.Count == 0) {
+            return "";
+        }
+        int p = sess.ProviderId();
+        DbParams checkParams = new DbParams();
+        string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origValues, origNulls, checkParams);
+        if (whereSql.Length == 0) { return ""; }
+        string countSql = "SELECT COUNT(*) FROM " + Dialect.QuoteIdentifier(p, table.name) + " WHERE " + whereSql;
+        try {
+            DbResult r = await sess.sqlConn.QueryAsync(countSql, checkParams);
+            if (r != null && r.RowCount() > 0) {
+                long matches = r.GetLong(0, 0);
+                if (matches > 1L) {
+                    return "安全拦截：表「" + table.name + "」未定义主键，且存在 "
+                        + Convert.ToString(matches) + " 行完全重复的记录，已阻止单行操作误改/误删多行（请先添加主键或在查询编辑器精确处理）";
+                }
+            }
+        } catch (Exception e) { }
+        return "";
     }
 
     static string BuildRowWhere(

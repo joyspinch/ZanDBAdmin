@@ -20,6 +20,7 @@ public class ConnectionDialog {
 
     Input uriImportInput;
     SelectBox engineSelect;
+    SelectBox envGuardSelect;
     Input nameInput;
     Input groupInput;
     Input hostInput;
@@ -205,6 +206,15 @@ public class ConnectionDialog {
         this.readOnlyCheck.SetChecked(this.editing.readOnly);
         fg.Add("写入保护", this.readOnlyCheck);
 
+        List<string> envOpts = new List<string>();
+        envOpts.Add("常规连接（仅拦截无 WHERE 全表修改/删除）");
+        envOpts.Add("本地开发 (Dev · 绿色标识)");
+        envOpts.Add("测试预发 (Staging · 琥珀标识)");
+        envOpts.Add("生产环境 (Prod · 红色高危 DDL/DELETE 护栏)");
+        this.envGuardSelect = SelectBox.FromOptions(envOpts, "环境级别");
+        this.envGuardSelect.SetIndex(SqlSafetyGuard.EnvOptionIndex(this.editing.colorTag));
+        fg.Add("环境护栏", this.envGuardSelect);
+
         body.Add(fg);
 
         this.testStatus = new Label("提示：支持粘贴连接 URL 自动填入，或点击左下“测试连接”验证连通性。");
@@ -373,6 +383,9 @@ public class ConnectionDialog {
         }
         p.useTls = this.tlsCheck.IsChecked();
         p.readOnly = this.readOnlyCheck.IsChecked();
+        if (this.envGuardSelect != null) {
+            p.colorTag = SqlSafetyGuard.EnvTagFromOptionIndex(this.envGuardSelect.SelectedIndex);
+        }
         return p;
     }
 

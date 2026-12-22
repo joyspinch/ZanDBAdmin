@@ -5,11 +5,13 @@ using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 持久化连接配置与结构化 SQL/Redis 执行历史（含 ★ 收藏置顶、连接名、引擎标识、耗时与行数；向后兼容旧版纯字符串 history.json）。
+// 持久化连接配置（密码经 CredentialVault AES-256-GCM 认证加密 + Keychain 隔离，磁盘零明文）
+// 与结构化 SQL/Redis 执行历史（含 ★ 收藏置顶、连接名、引擎标识、耗时与行数；自动无缝迁移旧版明文 password）。
 public class ConnectionStore {
     public string baseDir;
     public string connectionsPath;
     public string historyPath;
+    public CredentialVault vault;
 
     public ConnectionStore() {
         string home = Environment.GetEnvironmentVariable("HOME");
@@ -17,12 +19,27 @@ public class ConnectionStore {
         this.baseDir = home + "/.zandbadmin";
         this.connectionsPath = this.baseDir + "/connections.json";
         this.historyPath = this.baseDir + "/history.json";
+        this.vault = new CredentialVault(this.baseDir);
     }
 
     public ConnectionStore(string customDir) {
         this.baseDir = customDir != null && customDir.Length > 0 ? customDir : "/tmp/zandbadmin";
         this.connectionsPath = this.baseDir + "/connections.json";
         this.historyPath = this.baseDir + "/history.json";
+        this.vault = new CredentialVault(this.baseDir);
+    }
+
+    public ConnectionStore WithKeychain(Zan.Keychain.Keychain kc) {
+        if (this.vault != null) {
+            this.vault.WithKeychain(kc);
+        }
+        return this;
+    }
+
+    public void DeleteProfileSecret(string profileId) {
+        if (this.vault != null) {
+            this.vault.DeleteSecret(profileId);
+        }
     }
 
     void EnsureDir() {
@@ -41,11 +58,19 @@ public class ConnectionStore {
         JsonValue arr = root.Get("connections");
         if (arr == null) { return list; }
         int n = arr.Count();
+        bool migratedLegacyPlaintext = false;
         for (int i = 0; i < n; i = i + 1) {
             JsonValue item = arr.At(i);
             if (item == null) { continue; }
-            ConnectionProfile p = ConnectionStore.FromJson(item);
-            if (p != null) { list.Add(p); }
+            bool hadLegacyPlain = false;
+            ConnectionProfile p = this.FromJson(item, out hadLegacyPlain);
+            if (p != null) {
+                list.Add(p);
+                if (hadLegacyPlain) { migratedLegacyPlaintext = true; }
+            }
+        }
+        if (migratedLegacyPlaintext) {
+            this.SaveConnections(list);
         }
         return list;
     }
@@ -56,7 +81,7 @@ public class ConnectionStore {
         JsonValue arr = JsonValue.NewArray();
         if (profiles != null) {
             for (int i = 0; i < profiles.Count; i = i + 1) {
-                arr.Append(ConnectionStore.ToJson(profiles[i]));
+                arr.Append(this.ToJson(profiles[i]));
             }
         }
         root.Put("connections", arr);
@@ -245,7 +270,10 @@ public class ConnectionStore {
         this.SaveHistory(history);
     }
 
-    static JsonValue ToJson(ConnectionProfile p) {
+    JsonValue ToJson(ConnectionProfile p) {
+        if (p.id == null || p.id.Length == 0) {
+            p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        }
         JsonValue o = JsonValue.NewObject();
         o.PutStr("id", p.id);
         o.PutStr("name", p.name);
@@ -255,7 +283,8 @@ public class ConnectionStore {
         o.PutInt("port", p.port);
         o.PutStr("database", p.database);
         o.PutStr("user", p.user);
-        o.PutStr("password", p.password);
+        string sealedCipher = this.vault != null ? this.vault.SealSecret(p.id, p.password) : "";
+        o.PutStr("passwordCipher", sealedCipher);
         o.PutStr("filePath", p.filePath);
         o.PutStr("odbcConnStr", p.odbcConnStr);
         o.PutInt("redisDb", p.redisDb);
@@ -265,10 +294,14 @@ public class ConnectionStore {
         return o;
     }
 
-    static ConnectionProfile FromJson(JsonValue o) {
+    ConnectionProfile FromJson(JsonValue o, out bool hadLegacyPlain) {
+        hadLegacyPlain = false;
         ConnectionProfile p = new ConnectionProfile();
         JsonValue vId = o.Get("id");
         if (vId != null) { p.id = vId.Str(); }
+        if (p.id.Length == 0) {
+            p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        }
         JsonValue vName = o.Get("name");
         if (vName != null) { p.name = vName.Str(); }
         JsonValue vGroup = o.Get("groupName");
@@ -283,8 +316,22 @@ public class ConnectionStore {
         if (vDb != null) { p.database = vDb.Str(); }
         JsonValue vUser = o.Get("user");
         if (vUser != null) { p.user = vUser.Str(); }
-        JsonValue vPwd = o.Get("password");
-        if (vPwd != null) { p.password = vPwd.Str(); }
+
+        JsonValue vCipher = o.Get("passwordCipher");
+        string cipherToken = vCipher != null ? vCipher.Str() : "";
+        JsonValue vLegacyPwd = o.Get("password");
+        string legacyPlain = vLegacyPwd != null ? vLegacyPwd.Str() : "";
+        if (cipherToken != null && cipherToken.Length > 0 && this.vault != null) {
+            bool authOk = false;
+            p.password = this.vault.UnsealSecret(p.id, cipherToken, out authOk);
+        } else if (legacyPlain != null && legacyPlain.Length > 0) {
+            p.password = legacyPlain;
+            hadLegacyPlain = true;
+        } else if (this.vault != null) {
+            bool kcOk = false;
+            p.password = this.vault.UnsealSecret(p.id, "", out kcOk);
+        }
+
         JsonValue vFile = o.Get("filePath");
         if (vFile != null) { p.filePath = vFile.Str(); }
         JsonValue vOdbc = o.Get("odbcConnStr");
@@ -297,9 +344,6 @@ public class ConnectionStore {
         if (vRo != null) { p.readOnly = vRo.Bool(); }
         JsonValue vColor = o.Get("colorTag");
         if (vColor != null) { p.colorTag = vColor.Str(); }
-        if (p.id.Length == 0) {
-            p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
-        }
         return p;
     }
 }

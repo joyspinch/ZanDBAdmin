@@ -1,0 +1,304 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 高危 SQL 风险评估结果。
+[ThreadSafe]
+public class SqlRiskAssessment {
+    public const int LevelSafe = 0;
+    public const int LevelHigh = 1;
+    public const int LevelCritical = 2;
+
+    public int level = 0;
+    public string title = "";
+    public string summary = "";
+    public string confirmVerb = "确认继续执行";
+    public List<string> reasons = new List<string>();
+    public List<string> flaggedSqls = new List<string>();
+
+    public bool RequiresConfirmation() {
+        return this.level > SqlRiskAssessment.LevelSafe;
+    }
+}
+
+// 确定性环境护栏与高危 SQL 词法预拦截器（零 AI，纯状态机词法扫描）：
+// - 精确跳过单引号/双引号/反引号/方括号字面量以及 -- 行注释与 /* */ 块注释，绝不因字符串内含 WHERE 或 DROP 误判；
+// - 全局拦截无顶层 WHERE 的全表 UPDATE / DELETE 以及 DROP DATABASE / SCHEMA；
+// - 生产环境（colorTag == "prod"）额外拦截 DROP TABLE / TRUNCATE / ALTER TABLE ... DROP 等破坏性 DDL。
+public class SqlSafetyGuard {
+    public const string EnvNone = "";
+    public const string EnvDev = "dev";
+    public const string EnvStaging = "staging";
+    public const string EnvProd = "prod";
+
+    public static string NormalizeEnvTag(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim().ToLower();
+        if (s == "prod" || s == "production" || s == "red" || s == "生产" || s == "生产环境") {
+            return SqlSafetyGuard.EnvProd;
+        }
+        if (s == "staging" || s == "stage" || s == "test" || s == "amber" || s == "yellow" || s == "测试" || s == "测试预发") {
+            return SqlSafetyGuard.EnvStaging;
+        }
+        if (s == "dev" || s == "local" || s == "green" || s == "开发" || s == "本地开发") {
+            return SqlSafetyGuard.EnvDev;
+        }
+        return "";
+    }
+
+    public static bool IsProd(ConnectionProfile p) {
+        return p != null && SqlSafetyGuard.NormalizeEnvTag(p.colorTag) == SqlSafetyGuard.EnvProd;
+    }
+
+    public static string EnvDisplayLabel(string rawTag) {
+        string norm = SqlSafetyGuard.NormalizeEnvTag(rawTag);
+        if (norm == SqlSafetyGuard.EnvProd) { return "生产环境"; }
+        if (norm == SqlSafetyGuard.EnvStaging) { return "测试预发"; }
+        if (norm == SqlSafetyGuard.EnvDev) { return "本地开发"; }
+        return "";
+    }
+
+    public static string EnvShortPrefix(string rawTag) {
+        string norm = SqlSafetyGuard.NormalizeEnvTag(rawTag);
+        if (norm == SqlSafetyGuard.EnvProd) { return "[生产] "; }
+        if (norm == SqlSafetyGuard.EnvStaging) { return "[预发] "; }
+        if (norm == SqlSafetyGuard.EnvDev) { return "[开发] "; }
+        return "";
+    }
+
+    public static int EnvOptionIndex(string rawTag) {
+        string norm = SqlSafetyGuard.NormalizeEnvTag(rawTag);
+        if (norm == SqlSafetyGuard.EnvDev) { return 1; }
+        if (norm == SqlSafetyGuard.EnvStaging) { return 2; }
+        if (norm == SqlSafetyGuard.EnvProd) { return 3; }
+        return 0;
+    }
+
+    public static string EnvTagFromOptionIndex(int idx) {
+        if (idx == 1) { return SqlSafetyGuard.EnvDev; }
+        if (idx == 2) { return SqlSafetyGuard.EnvStaging; }
+        if (idx == 3) { return SqlSafetyGuard.EnvProd; }
+        return SqlSafetyGuard.EnvNone;
+    }
+
+    public static SqlRiskAssessment AssessSql(string rawSql, bool isProd) {
+        List<string> stmts = SqlFormatter.SplitStatements(rawSql != null ? rawSql : "");
+        return SqlSafetyGuard.AssessStatements(stmts, isProd);
+    }
+
+    public static SqlRiskAssessment AssessStatements(List<string> stmts, bool isProd) {
+        SqlRiskAssessment res = new SqlRiskAssessment();
+        if (stmts == null || stmts.Count == 0) {
+            return res;
+        }
+
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            string stmt = stmts[i] != null ? stmts[i].Trim() : "";
+            if (stmt.Length == 0) { continue; }
+            string reason = "";
+            int lvl = SqlSafetyGuard.AssessSingleStatement(stmt, isProd, out reason);
+            if (lvl > SqlRiskAssessment.LevelSafe) {
+                if (lvl > res.level) { res.level = lvl; }
+                res.reasons.Add(reason);
+                res.flaggedSqls.Add(BrowseTabModel.TruncateUtf8(stmt.Replace("\r", " ").Replace("\n", " "), 140, "…"));
+            }
+        }
+
+        if (res.level == SqlRiskAssessment.LevelSafe) {
+            return res;
+        }
+
+        res.title = isProd ? "生产环境高危 SQL 拦截确认" : "高危 SQL 执行预拦截";
+        res.confirmVerb = isProd ? "我已核实生产影响，强制执行" : "确认无误，继续执行";
+
+        StringBuilder sb = new StringBuilder();
+        if (isProd) {
+            sb.Append("当前连接标记为【生产环境】，检测到 ");
+        } else {
+            sb.Append("检测到 ");
+        }
+        sb.Append(Convert.ToString(res.reasons.Count));
+        sb.Append(" 条高风险语句：\n");
+        for (int k = 0; k < res.reasons.Count; k = k + 1) {
+            sb.Append("\n• ");
+            sb.Append(res.reasons[k]);
+            sb.Append("\n  语句: ");
+            sb.Append(res.flaggedSqls[k]);
+        }
+        res.summary = sb.ToString();
+        return res;
+    }
+
+    static int AssessSingleStatement(string sql, bool isProd, out string reason) {
+        reason = "";
+        List<string> topWords = new List<string>();
+        SqlSafetyGuard.ScanTopLevelWords(sql, topWords);
+        if (topWords.Count == 0) {
+            return SqlRiskAssessment.LevelSafe;
+        }
+
+        int verbIdx = 0;
+        if (topWords[0] == "WITH") {
+            // 跳过顶层 CTE 头部：定位紧随括号块之后的顶层主动作词 (SELECT / UPDATE / DELETE / INSERT)
+            verbIdx = -1;
+            for (int i = 1; i < topWords.Count; i = i + 1) {
+                string w = topWords[i];
+                if (w == "DELETE" || w == "UPDATE" || w == "SELECT" || w == "INSERT") {
+                    verbIdx = i;
+                    break;
+                }
+            }
+            if (verbIdx < 0) { return SqlRiskAssessment.LevelSafe; }
+        }
+
+        string verb = topWords[verbIdx];
+        if (verb == "DELETE") {
+            bool hasWhere = SqlSafetyGuard.ContainsWordFrom(topWords, "WHERE", verbIdx + 1);
+            if (!hasWhere) {
+                reason = "DELETE 语句缺少顶层 WHERE 条件，将清空整张数据表";
+                return SqlRiskAssessment.LevelCritical;
+            }
+            if (isProd) {
+                reason = "生产环境执行 DELETE 删除数据，请核对 WHERE 过滤范围";
+                return SqlRiskAssessment.LevelHigh;
+            }
+            return SqlRiskAssessment.LevelSafe;
+        }
+
+        if (verb == "UPDATE") {
+            bool hasWhere = SqlSafetyGuard.ContainsWordFrom(topWords, "WHERE", verbIdx + 1);
+            if (!hasWhere) {
+                reason = "UPDATE 语句缺少顶层 WHERE 条件，将批量覆写整张表所有行";
+                return SqlRiskAssessment.LevelCritical;
+            }
+            return SqlRiskAssessment.LevelSafe;
+        }
+
+        if (verb == "TRUNCATE") {
+            reason = "TRUNCATE 将立即不可逆清空目标表全部数据（且多数引擎无法在事务中回滚）";
+            return isProd ? SqlRiskAssessment.LevelCritical : SqlRiskAssessment.LevelHigh;
+        }
+
+        if (verb == "DROP") {
+            string objKind = (verbIdx + 1 < topWords.Count) ? topWords[verbIdx + 1] : "对象";
+            if (objKind == "DATABASE" || objKind == "SCHEMA") {
+                reason = "DROP " + objKind + " 将永久销毁整个数据库/Schema";
+                return SqlRiskAssessment.LevelCritical;
+            }
+            if (isProd) {
+                reason = "生产环境执行 DROP " + objKind + " 永久销毁数据库对象";
+                return SqlRiskAssessment.LevelCritical;
+            }
+            return SqlRiskAssessment.LevelSafe;
+        }
+
+        if (verb == "ALTER" && isProd) {
+            if (SqlSafetyGuard.ContainsWordFrom(topWords, "DROP", verbIdx + 1)) {
+                reason = "生产环境执行 ALTER ... DROP 删除字段或约束";
+                return SqlRiskAssessment.LevelHigh;
+            }
+        }
+
+        return SqlRiskAssessment.LevelSafe;
+    }
+
+    static bool ContainsWordFrom(List<string> words, string target, int startIdx) {
+        for (int i = startIdx; i < words.Count; i = i + 1) {
+            if (words[i] == target) { return true; }
+        }
+        return false;
+    }
+
+    // 扫描括号深度 == 0 的顶层 SQL 关键字（跳过单双引号、反引号、方括号、行注释与块注释）。
+    static void ScanTopLevelWords(string sql, List<string> outWords) {
+        int n = sql.Length;
+        int i = 0;
+        int depth = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            if (c <= 32) { i = i + 1; continue; }
+
+            // -- 行注释
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                i = i + 2;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            // # MySQL 行注释
+            if (c == 35) {
+                i = i + 1;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            // /* ... */ 块注释
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) {
+                    i = i + 1;
+                }
+                i = i + 2;
+                continue;
+            }
+            // '单引号' / "双引号" / `反引号`
+            if (c == 39 || c == 34 || c == 96) {
+                int q = c;
+                i = i + 1;
+                while (i < n) {
+                    int ch = sql[i] & 255;
+                    if (ch == 92 && q != 96 && i + 1 < n) {
+                        i = i + 2;
+                        continue;
+                    }
+                    if (ch == q) {
+                        if (i + 1 < n && (sql[i + 1] & 255) == q) {
+                            i = i + 2;
+                            continue;
+                        }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+            // [SQL Server 标识符]
+            if (c == 91) {
+                i = i + 1;
+                while (i < n && (sql[i] & 255) != 93) { i = i + 1; }
+                if (i < n) { i = i + 1; }
+                continue;
+            }
+            if (c == 40) {
+                depth = depth + 1;
+                i = i + 1;
+                continue;
+            }
+            if (c == 41) {
+                if (depth > 0) { depth = depth - 1; }
+                i = i + 1;
+                continue;
+            }
+
+            bool isWordStart = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            if (isWordStart) {
+                int start = i;
+                i = i + 1;
+                while (i < n) {
+                    int wc = sql[i] & 255;
+                    bool isWord = (wc >= 65 && wc <= 90) || (wc >= 97 && wc <= 122)
+                        || (wc >= 48 && wc <= 57) || wc == 95;
+                    if (!isWord) { break; }
+                    i = i + 1;
+                }
+                if (depth == 0) {
+                    outWords.Add(sql.Substring(start, i - start).ToUpper());
+                }
+                continue;
+            }
+
+            i = i + 1;
+        }
+    }
+}

@@ -10,10 +10,10 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 多标签页查询编辑器、显式事务边界控制与多结果集子页签：
-// - 独立双层头部：第 1 层 32px 可关闭卡片式查询标签栏（独立绑定所属连接 + 内置 + 新建与 × 关闭），第 2 层 40px 固定高度执行与事务工具条；
-// - 支持高亮选区执行（“运行选中” / “运行当前” 自动切换）、多语句批量顺序执行与多结果集子标签页切换；
-// - 支持显式 SQL 事务边界控制（开启事务 / 提交 / 回滚 + 状态徽标）与 .sql 脚本一键保存（自动补全引擎见 MainWindow.Autocomplete.zan）。
+// MainWindow 多标签页查询编辑器、每页签独立物理连接与显式事务边界、高危 SQL 预拦截、运行中断（停止）与多结果集子页签：
+// - 每个查询页签拥有独立物理数据库连接槽位（tab.tabId -> DbSession.Pool），开启 BEGIN 事务或运行慢查询绝不污染/阻塞数据浏览与其他页签；
+// - 执行前接入 SqlSafetyGuard 词法风险扫描：拦截无 WHERE 全表 UPDATE/DELETE 与生产环境高危 DDL；
+// - 运行态提供醒目红色「停止」按钮（Cmd/Ctrl+.），通过独立取消队列触发 sqlite3_interrupt / KILL QUERY / pg_cancel_backend 立即中断。
 public partial class MainWindow {
     Panel BuildQueryPane() {
         Panel pane = Panel.Column();
@@ -44,7 +44,7 @@ public partial class MainWindow {
         docBar.Add(this.querySubTabs);
         pane.Add(docBar);
 
-        // 2) 40px 固定高度：查询执行、显式事务控制与导出工具条（常驻连接选择器，零高度跳动）
+        // 2) 40px 固定高度：查询执行、停止中断、环境徽标、独立事务控制与导出工具条
         Flex execBar = Flex.Row().Between().AlignCenter();
         execBar.AddClass("db-toolbar-strip");
 
@@ -58,6 +58,10 @@ public partial class MainWindow {
         this.queryConnSelect.InlineStyle("width: 172px; min-width: 172px;");
         this.queryConnSelect.SetIndex(0);
         this.queryConnSelect.Change.Add(() => { this.OnQueryConnSelectChanged(); });
+
+        this.queryEnvBadge = new Label("");
+        this.queryEnvBadge.AddClass("db-env-dev");
+        this.queryEnvBadge.SetShown(false);
 
         this.btnRunQuery = new Button("运行当前").Primary().Small();
         this.btnRunQuery.AddClass("db-no-shrink");
@@ -76,25 +80,33 @@ public partial class MainWindow {
             this.ExecuteEditorQuery(true);
         });
 
+        this.btnStopQuery = new Button("停止").Danger().Small();
+        this.btnStopQuery.AddClass("db-no-shrink");
+        this.btnStopQuery.SetShown(false);
+        this.btnStopQuery.Tip = "Cmd/Ctrl+. 立即中断当前页签正在运行的 SQL 查询";
+        this.btnStopQuery.Click.Add(() => {
+            this.StopActiveQueryExecution();
+        });
+
         this.btnTxBegin = new Button("开启事务").Ghost().Small();
         this.btnTxBegin.AddClass("db-no-shrink");
-        this.btnTxBegin.Tip = "在当前 SQL 连接上显式开启事务 (BEGIN TRANSACTION)，测试改写后可随时回滚";
+        this.btnTxBegin.Tip = "在此查询页签独立物理连接上开启事务 (BEGIN TRANSACTION)，不影响数据浏览与其他查询页";
         this.btnTxBegin.Click.Add(() => { this.RunExplicitTxAction(0); });
 
-        this.txBadgeLabel = new Label("事务中");
+        this.txBadgeLabel = new Label("页签事务中");
         this.txBadgeLabel.AddClass("db-tx-badge");
         this.txBadgeLabel.SetShown(false);
 
         this.btnTxCommit = new Button("提交").Primary().Small();
         this.btnTxCommit.AddClass("db-no-shrink");
         this.btnTxCommit.SetShown(false);
-        this.btnTxCommit.Tip = "提交当前事务的全部变更 (COMMIT)";
+        this.btnTxCommit.Tip = "提交此查询页签的事务变更 (COMMIT)";
         this.btnTxCommit.Click.Add(() => { this.RunExplicitTxAction(1); });
 
         this.btnTxRollback = new Button("回滚").Danger().Small();
         this.btnTxRollback.AddClass("db-no-shrink");
         this.btnTxRollback.SetShown(false);
-        this.btnTxRollback.Tip = "撤销当前事务内的全部未提交变更 (ROLLBACK)";
+        this.btnTxRollback.Tip = "回滚此查询页签的未提交变更 (ROLLBACK)";
         this.btnTxRollback.Click.Add(() => { this.RunExplicitTxAction(2); });
 
         this.btnExplainQuery = new Button("EXPLAIN").Ghost().Small();
@@ -122,8 +134,10 @@ public partial class MainWindow {
         });
 
         leftActs.Add(this.queryConnSelect);
+        leftActs.Add(this.queryEnvBadge);
         leftActs.Add(this.btnRunQuery);
         leftActs.Add(this.btnRunAllQuery);
+        leftActs.Add(this.btnStopQuery);
         leftActs.Add(this.btnTxBegin);
         leftActs.Add(this.txBadgeLabel);
         leftActs.Add(this.btnTxCommit);
@@ -264,7 +278,14 @@ public partial class MainWindow {
         return pane;
     }
 
-    // ---- 实时光标 (行, 列)、选区运行按钮态与显式事务控制 ----
+    QueryTabModel CurrentQueryTab() {
+        if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
+            return this.queryTabs[this.activeQueryTabIdx];
+        }
+        return null;
+    }
+
+    // ---- 实时光标 (行, 列)、选区运行按钮态、运行中断按钮与页签独立显式事务控制 ----
 
     void UpdateQueryCaretAndSelectionUi() {
         if (this.sqlEditor == null) { return; }
@@ -279,7 +300,9 @@ public partial class MainWindow {
         }
         if (this.queryCaretLabel != null) {
             DbSession sess = this.ActiveSession();
-            string txPrefix = (sess != null && sess.inTransaction) ? "● 事务未提交 · " : "";
+            QueryTabModel curTab = this.CurrentQueryTab();
+            bool inTx = (sess != null && curTab != null && sess.IsTabInTransaction(curTab.tabId));
+            string txPrefix = inTx ? "● 页签事务未提交 · " : "";
             string selPrefix = selTxt.Length > 0 ? ("已选 " + Convert.ToString(selTxt.Length) + " 字符 · ") : "";
             this.queryCaretLabel.Text = txPrefix + selPrefix + "行 " + Convert.ToString(line1) + ", 列 " + Convert.ToString(col1);
         }
@@ -287,31 +310,68 @@ public partial class MainWindow {
 
     void SyncTransactionUi() {
         DbSession sess = this.ActiveSession();
+        QueryTabModel curTab = this.CurrentQueryTab();
         bool isSqlReady = sess != null && sess.IsConnected() && !EngineKind.IsRedis(sess.profile.engine);
-        bool inTx = isSqlReady && sess.inTransaction;
+        bool inTx = isSqlReady && curTab != null && sess.IsTabInTransaction(curTab.tabId);
+        bool running = curTab != null && curTab.isRunning;
+
+        if (this.btnRunQuery != null) { this.btnRunQuery.Disabled.Set(running); }
+        if (this.btnRunAllQuery != null) { this.btnRunAllQuery.Disabled.Set(running); }
+        if (this.btnStopQuery != null) { this.btnStopQuery.SetShown(running); }
+
         if (this.btnTxBegin != null) {
             this.btnTxBegin.SetShown(!inTx);
-            this.btnTxBegin.Disabled.Set(!isSqlReady || sess.profile.readOnly);
+            this.btnTxBegin.Disabled.Set(!isSqlReady || sess.profile.readOnly || running);
         }
         if (this.txBadgeLabel != null) { this.txBadgeLabel.SetShown(inTx); }
-        if (this.btnTxCommit != null) { this.btnTxCommit.SetShown(inTx); }
-        if (this.btnTxRollback != null) { this.btnTxRollback.SetShown(inTx); }
+        if (this.btnTxCommit != null) {
+            this.btnTxCommit.SetShown(inTx);
+            this.btnTxCommit.Disabled.Set(running);
+        }
+        if (this.btnTxRollback != null) {
+            this.btnTxRollback.SetShown(inTx);
+            this.btnTxRollback.Disabled.Set(running);
+        }
         this.UpdateQueryCaretAndSelectionUi();
+    }
+
+    public void StopActiveQueryExecution() {
+        QueryTabModel curTab = this.CurrentQueryTab();
+        DbSession sess = this.ActiveSession();
+        if (curTab == null || sess == null || !curTab.isRunning) {
+            return;
+        }
+        string tabId = curTab.tabId;
+        this.queryStatusLabel.Text = "正在向数据库发送中断信号 (Stop / Interrupt) ...";
+        this.SetStatus("正在中断查询执行...");
+        this.app.RequestRedraw();
+
+        bool interrupted = false;
+        this.cancelQueue.Submit(this.app, () => {
+            interrupted = sess.CancelTabQuerySync(tabId);
+        }, (Exception ex) => {
+            if (interrupted) {
+                Toast.Show(this.app, "已发送查询中断指令");
+            }
+            this.app.RequestRedraw();
+        });
     }
 
     void RunExplicitTxAction(int actionKind) {
         this.HideCompletionPopup();
         DbSession sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+        QueryTabModel curTab = this.CurrentQueryTab();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || curTab == null) {
             Toast.Show(this.app, "当前连接不支持 SQL 事务");
             return;
         }
+        string tabId = curTab.tabId;
         int kind = actionKind;
         QueryOutcome outcome = null;
         this.workQueue.Submit(this.app, () => {
-            if (kind == 0) { outcome = sess.BeginTxSync(); }
-            else if (kind == 1) { outcome = sess.CommitTxSync(); }
-            else { outcome = sess.RollbackTxSync(); }
+            if (kind == 0) { outcome = sess.TabBeginTxSync(tabId); }
+            else if (kind == 1) { outcome = sess.TabCommitTxSync(tabId); }
+            else { outcome = sess.TabRollbackTxSync(tabId); }
         }, (Exception ex) => {
             this.SyncTransactionUi();
             if (ex != null || outcome == null || !outcome.ok) {
@@ -320,9 +380,9 @@ public partial class MainWindow {
                 this.queryStatusLabel.Text = err;
             } else {
                 string msg = kind == 0
-                    ? "已开启显式事务 (BEGIN) — 后续写入可在验证后点击“提交”或“回滚”"
-                    : (kind == 1 ? "已提交事务 (COMMIT)" : "已回滚事务 (ROLLBACK) — 未提交变更已全部撤销");
-                Toast.Show(this.app, kind == 0 ? "已开启事务" : (kind == 1 ? "事务已提交" : "事务已回滚"));
+                    ? "已在当前查询页独立连接开启事务 (BEGIN) — 未提交前不影响数据浏览与其他页签"
+                    : (kind == 1 ? "已提交当前查询页事务 (COMMIT)" : "已回滚当前查询页事务 (ROLLBACK) — 未提交变更已全部撤销");
+                Toast.Show(this.app, kind == 0 ? "已开启页签独立事务" : (kind == 1 ? "事务已提交" : "事务已回滚"));
                 this.queryStatusLabel.Text = msg;
                 this.SetStatus(msg);
                 if (kind == 1 || kind == 2) {
@@ -335,7 +395,6 @@ public partial class MainWindow {
             this.app.RequestRedraw();
         });
     }
-
 
     void BindCurrentQueryTabIfUnbound(ConnectionProfile prof) {
         if (prof == null || this.activeQueryTabIdx < 0 || this.activeQueryTabIdx >= this.queryTabs.Count) { return; }
@@ -366,7 +425,8 @@ public partial class MainWindow {
         for (int i = 0; i < open.Count; i = i + 1) {
             DbSession s = open[i];
             this.queryConnIds.Add(s.profile.id);
-            this.queryConnSelect.AddOption("[" + EngineKind.ShortBadge(s.profile.engine) + "] " + MainWindow.CleanProfileDisplayName(s.profile));
+            string envPfx = SqlSafetyGuard.EnvShortPrefix(s.profile.colorTag);
+            this.queryConnSelect.AddOption("[" + EngineKind.ShortBadge(s.profile.engine) + "] " + envPfx + MainWindow.CleanProfileDisplayName(s.profile));
             if (s.profile.id == this.sessionMgr.activeId) {
                 activeIdx = i;
             }
@@ -382,8 +442,13 @@ public partial class MainWindow {
         string cid = this.queryConnIds[idx];
         DbSession picked = this.sessionMgr.GetById(cid);
         if (picked != null && this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
-            this.queryTabs[this.activeQueryTabIdx].connId = cid;
-            this.queryTabs[this.activeQueryTabIdx].connName = MainWindow.CleanProfileDisplayName(picked.profile);
+            QueryTabModel cur = this.queryTabs[this.activeQueryTabIdx];
+            if (cur.connId.Length > 0 && cur.connId != cid) {
+                DbSession prevSess = this.sessionMgr.GetById(cur.connId);
+                if (prevSess != null) { prevSess.CloseTabSlot(cur.tabId); }
+            }
+            cur.connId = cid;
+            cur.connName = MainWindow.CleanProfileDisplayName(picked.profile);
             this.RebuildQueryTabOptions();
         }
         if (cid != this.sessionMgr.activeId) {
@@ -450,7 +515,7 @@ public partial class MainWindow {
         this.app.RequestRedraw();
     }
 
-    // ---- 多查询标签页管理（含独立连接绑定与多结果集恢复） ----
+    // ---- 多查询标签页管理（含独立连接槽位回收与多结果集恢复） ----
 
     void SaveCurrentQueryTabState() {
         if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count && this.sqlEditor != null) {
@@ -513,6 +578,13 @@ public partial class MainWindow {
             return;
         }
         this.SaveCurrentQueryTabState();
+        QueryTabModel closing = this.queryTabs[idx];
+        if (closing != null && closing.connId != null && closing.connId.Length > 0) {
+            DbSession ownerSess = this.sessionMgr.GetById(closing.connId);
+            if (ownerSess != null) {
+                ownerSess.CloseTabSlot(closing.tabId);
+            }
+        }
         this.queryTabs.RemoveAt(idx);
         if (this.activeQueryTabIdx > idx) {
             this.activeQueryTabIdx = this.activeQueryTabIdx - 1;
@@ -663,6 +735,10 @@ public partial class MainWindow {
     }
 
     public void ExecuteEditorQuery(bool runAll) {
+        this.ExecuteEditorQueryWithGuard(runAll, false);
+    }
+
+    void ExecuteEditorQueryWithGuard(bool runAll, bool bypassSafetyGuard) {
         this.HideCompletionPopup();
         DbSession sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) {
@@ -695,17 +771,33 @@ public partial class MainWindow {
         bool useBatch = !isRedis && batchStmts.Count > 1;
         string singleSql = (!isRedis && batchStmts.Count == 1) ? batchStmts[0] : targetSql;
 
-        int tabIdx = this.activeQueryTabIdx;
-        if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
-            this.queryTabs[tabIdx].connId = sess.profile.id;
-            this.queryTabs[tabIdx].connName = MainWindow.CleanProfileDisplayName(sess.profile);
+        // 确定性高危 SQL 词法预拦截（无 WHERE 的 UPDATE/DELETE、DROP DATABASE，以及生产环境的 DROP TABLE / TRUNCATE）
+        if (!isRedis && !bypassSafetyGuard && !sess.profile.readOnly) {
+            List<string> stmtsToCheck = batchStmts.Count > 0 ? batchStmts : new List<string>{ singleSql };
+            SqlRiskAssessment risk = SqlSafetyGuard.AssessStatements(stmtsToCheck, SqlSafetyGuard.IsProd(sess.profile));
+            if (risk.RequiresConfirmation()) {
+                bool capRunAll = runAll;
+                this.ConfirmDanger(risk.title, risk.summary, risk.confirmVerb, () => {
+                    this.ExecuteEditorQueryWithGuard(capRunAll, true);
+                });
+                return;
+            }
         }
 
-        this.btnRunQuery.Disabled.Set(true);
-        this.btnRunAllQuery.Disabled.Set(true);
+        int tabIdx = this.activeQueryTabIdx;
+        string tabSlotId = "default";
+        if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
+            QueryTabModel curQt = this.queryTabs[tabIdx];
+            curQt.connId = sess.profile.id;
+            curQt.connName = MainWindow.CleanProfileDisplayName(sess.profile);
+            curQt.isRunning = true;
+            tabSlotId = curQt.tabId;
+        }
+
+        this.SyncTransactionUi();
         string runningHint = useBatch
-            ? ("正在顺序执行 " + Convert.ToString(batchStmts.Count) + " 条语句...")
-            : (selText.Length > 0 ? "正在执行选区语句..." : "正在执行语句...");
+            ? ("正在顺序执行 " + Convert.ToString(batchStmts.Count) + " 条语句（可点击“停止”或 Cmd/Ctrl+. 中断）...")
+            : (selText.Length > 0 ? "正在执行选区语句（可点击“停止”中断）..." : "正在执行语句（可点击“停止”中断）...");
         this.queryStatusLabel.Text = runningHint;
         this.SetStatus(runningHint);
         this.app.RequestRedraw();
@@ -717,10 +809,11 @@ public partial class MainWindow {
         if (useBatch) {
             BatchQueryOutcome batchOut = null;
             this.workQueue.Submit(this.app, () => {
-                batchOut = sess.RunBatchSync(batchStmts);
+                batchOut = sess.RunTabBatchSync(tabSlotId, batchStmts);
             }, (Exception ex) => {
-                this.btnRunQuery.Disabled.Set(false);
-                this.btnRunAllQuery.Disabled.Set(false);
+                if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
+                    this.queryTabs[tabIdx].isRunning = false;
+                }
                 this.SyncTransactionUi();
                 if (ex != null || batchOut == null) {
                     string errText = "批量执行异常: " + (ex != null ? ex.Message : "未知错误");
@@ -765,10 +858,11 @@ public partial class MainWindow {
 
         QueryOutcome outcome = null;
         this.workQueue.Submit(this.app, () => {
-            outcome = sess.RunCommandSync(singleSql);
+            outcome = sess.RunTabCommandSync(tabSlotId, singleSql);
         }, (Exception ex) => {
-            this.btnRunQuery.Disabled.Set(false);
-            this.btnRunAllQuery.Disabled.Set(false);
+            if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
+                this.queryTabs[tabIdx].isRunning = false;
+            }
             this.SyncTransactionUi();
             if (ex != null) {
                 string errText = "执行异常: " + ex.Message;
@@ -849,6 +943,4 @@ public partial class MainWindow {
             this.app.RequestRedraw();
         });
     }
-
-
 }
