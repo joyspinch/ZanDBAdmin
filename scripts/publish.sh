@@ -49,6 +49,10 @@ while IFS= read -r f; do
 done < <(find "$ROOT/src" -name "*.zan" | sort)
 
 TARGETS="${1:-all}"
+PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/scripts/verify_compliance.py"
+if [[ "$TARGETS" == "check" || "$TARGETS" == "--check-compliance" ]]; then
+  exit 0
+fi
 mkdir -p "$DIST"
 
 build_macos_arm64() {
@@ -69,6 +73,9 @@ build_macos_arm64() {
     -o "$app_dir/Contents/MacOS/ZanDBAdmin"
 
   cp "$ROOT/assets/ZanDBAdmin.icns" "$app_dir/Contents/Resources/ZanDBAdmin.icns"
+  for doc in LICENSE EULA.md PRIVACY.md THIRD_PARTY_NOTICES.md; do
+    cp "$ROOT/$doc" "$app_dir/Contents/Resources/$doc"
+  done
   printf 'APPL????' > "$app_dir/Contents/PkgInfo"
   cat > "$app_dir/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -103,6 +110,7 @@ EOF
     install_name_tool -add_rpath "@executable_path" "$app_dir/Contents/MacOS/ZanDBAdmin" 2>/dev/null || true
   fi
 
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/scripts/verify_compliance.py" --stage-dir "$app_dir" --require-staged-legal --quiet
   python3 "$PIPELINE" verify-mac "$app_dir" --arch macos-arm64 --manifest-out "$out_dir/release-manifest.json"
   local sign_args=(--identity "${ZAN_CODESIGN_IDENTITY:--}")
   if [[ -n "${ZAN_ENTITLEMENTS:-}" ]]; then sign_args+=(--entitlements "$ZAN_ENTITLEMENTS"); fi
@@ -135,6 +143,10 @@ build_win_x64() {
     --strip \
     -o "$out_dir/ZanDBAdmin.exe"
 
+  for doc in LICENSE EULA.md PRIVACY.md THIRD_PARTY_NOTICES.md; do
+    cp "$ROOT/$doc" "$out_dir/$doc"
+  done
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/scripts/verify_compliance.py" --stage-dir "$out_dir" --require-staged-legal --quiet
   python3 "$PIPELINE" verify-win "$out_dir" --arch win-x64 --manifest-out "$out_dir/release-manifest.json"
   if [[ -n "${ZAN_WIN_CERT_PFX:-}" || -n "${ZAN_WIN_CERT_THUMBPRINT:-}" ]]; then
     python3 "$PIPELINE" sign-win "$out_dir"
