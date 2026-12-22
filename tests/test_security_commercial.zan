@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.AppUpdate;
+using Zan.Commercial;
+using Zan.Keychain;
+
+namespace ZanDBAdmin;
+
+public class DbAdminSecurityCommercialTest {
+    static int failures = 0;
+
+    static string TestModulus() {
+        return "debcb3b7008e48defc8db6000d2126eff4aa4433d5763c155a64abef69235e231e947ce814ca501305a8766d8ff195cf9acc60cc9689ca4d65c16bef4e4e7d24062e1c2ac331532ce97449b849afbec021e15af89dd7cbf11a557fa98e349975c56cf7978fa666b78e8f2dfe7f4741b722aed320016c7fee08b622d05c3e62f2aef1f5a9a7a090321c0dfaceaf7782ca21865402ed2059050218fc067553367be4017e991b65eb23da72ae67a65f97b26639130bbf6018290db1614c2fd43995bd71d2c3711e2505775e249f8d75ae60d32907f36b837b1c5e3fab703fab109884c47446556aff3b067788b6992f430b341c9c5b74c002d4d5cc26f36bdeb73d";
+    }
+
+    static string TestPrivExp() {
+        return "0a4be65c916d17bf73cf82e8408875b740d3f07db097e68ca52658bab89d443032ed1c7e125ca234283e37faa0c818a11025490744214005c66c592be6ee8d6de6cee709ef5bde735f2265f85bddab8a25b6cd76073e99cf538f3c177a3b026a15938fe42f7ae5838596a702bd5f02fc6f366e3796a142f908698fb545425eb55bae5e6015d373aa985e2cf65ff641979f544ef539af323f675d90c418ef544f36299e032e440a69ead2c7f175c7d876ac8834bc1e6c60f11fc9052b83fc72d52d83bc57029ecbb7a3cc32515e4c3b09cc2a0c818c984ebd015cfee2f2f7b5331289ea58a1dd15b8e4253e201cc49a9e09ab398981b90b33067bfa30d29600f1";
+    }
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.ErrorWriteLine("[FAIL] " + label);
+            DbAdminSecurityCommercialTest.failures = DbAdminSecurityCommercialTest.failures + 1;
+        }
+    }
+
+    public static async int Main() {
+        string root = Path.Combine("/Users/qq/Desktop/ZanDBAdmin", "_scratch_sec_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        Directory.CreateDirectoryRecursive(root);
+
+        // 1. Fresh CredentialVault seals master key inside Zan.Keychain without writing plaintext .vault.key
+        string vDir = root + "/fresh";
+        Keychain memKc = Keychain.CreateInMemory();
+        ConnectionStore store = new ConnectionStore(vDir).WithKeychain(memKc);
+        ConnectionProfile p = new ConnectionProfile();
+        p.id = "prod-pg-1";
+        p.name = "ProdPG";
+        p.engine = EngineKind.PostgreSQL;
+        p.host = "127.0.0.1";
+        p.port = 5432;
+        p.user = "admin";
+        p.password = "DbSecret!2026#Keychain";
+        List<ConnectionProfile> list = new List<ConnectionProfile>();
+        list.Add(p);
+        store.SaveConnections(list);
+
+        Check(!File.Exists(store.vault.keyFilePath), "fresh CredentialVault never writes plaintext .vault.key");
+        string connJson = File.ReadAllText(store.connectionsPath);
+        Check(connJson.IndexOf("DbSecret!2026") < 0 && connJson.IndexOf("gcm1:") >= 0,
+            "connections.json contains only gcm1 AES-256-GCM ciphertext");
+
+        ConnectionStore reload = new ConnectionStore(vDir);
+        List<ConnectionProfile> reloaded = reload.LoadConnections();
+        Check(reloaded.Count == 1 && reloaded[0].password == "DbSecret!2026#Keychain",
+            "reloaded ConnectionStore recovers password via Zan.Keychain-sealed master key");
+
+        string sealedA = reload.vault.SealSecret("conn-A", "TopSecret");
+        bool badAadOk = true;
+        string badAadPlain = reload.vault.UnsealSecret("conn-B", sealedA, out badAadOk);
+        Check(!badAadOk && badAadPlain == "", "cross-profile AAD swap fails closed");
+
+        // 2. Legacy plaintext .vault.key + plaintext password in connections.json auto-migrate & scrub from disk
+        string legDir = root + "/legacy";
+        Directory.CreateDirectoryRecursive(legDir);
+        string legMasterHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        File.WriteAllText(legDir + "/.vault.key", legMasterHex + "\n");
+        File.WriteAllText(legDir + "/connections.json",
+            "{\"connections\":[{\"id\":\"leg-mysql\",\"name\":\"Legacy\",\"engine\":\"mysql\",\"host\":\"127.0.0.1\",\"port\":3306,\"user\":\"root\",\"password\":\"OldPlainPass99\"}]}");
+        ConnectionStore legStore = new ConnectionStore(legDir);
+        List<ConnectionProfile> legLoaded = legStore.LoadConnections();
+        Check(legLoaded.Count == 1 && legLoaded[0].password == "OldPlainPass99", "legacy plaintext password loaded");
+        Check(!File.Exists(legDir + "/.vault.key"), "legacy plaintext .vault.key migrated to Zan.Keychain and deleted from disk");
+        string scrubbedJson = File.ReadAllText(legStore.connectionsPath);
+        Check(scrubbedJson.IndexOf("OldPlainPass99") < 0 && scrubbedJson.IndexOf("gcm1:") >= 0,
+            "legacy plaintext password scrubbed from connections.json");
+
+        // 3. DbAdminCommercial RS256 offline certificate + Zan.AppUpdate signed manifest & SHA-256 package check
+        string licDir = root + "/lic";
+        LicenseClient cli = DbAdminCommercial.CreateLicenseClient(licDir, memKc);
+        cli.VendorPublicKey(TestModulus(), "010001");
+        Check(!DbAdminCommercial.IsAuthorizedOfflineCertificate(cli, 1750000000L), "unactivated license defaults to unauthorized");
+
+        long exp = DateTime.UtcNow().ToUnixSeconds() + 86400L;
+        string certJson = LicenseClient.MakeCertificate(
+            DbAdminCommercial.ProductId,
+            cli.DeviceFp(),
+            "dbadmin-enterprise",
+            exp,
+            TestModulus(),
+            TestPrivExp());
+        Check(cli.InstallCertificate(certJson).ok, "RS256 offline certificate installed");
+        LicenseCheckResult ckRes = await cli.Check();
+        Check(ckRes.ok && DbAdminCommercial.IsAuthorizedOfflineCertificate(cli, DateTime.UtcNow().ToUnixSeconds()),
+            "RS256 offline certificate verified");
+        string licDisk = File.ReadAllText(licDir + "/license.json");
+        Check(licDisk.IndexOf("\"session\":\"\"") >= 0 || licDisk.IndexOf("tok_") < 0, "license.json stores zero plaintext session token");
+
+        string badCert = certJson.Replace("dbadmin-enterprise", "forged-enterprise");
+        cli.InstallCertificate(badCert);
+        LicenseCheckResult badRes = await cli.Check();
+        Check(!badRes.ok, "tampered RS256 certificate rejected fail-closed");
+
+        // 4. Signed update bundle verification via Zan.AppUpdate
+        string appSrc = root + "/app_src";
+        string relOut = root + "/rel_out";
+        Directory.CreateDirectoryRecursive(appSrc);
+        Directory.CreateDirectoryRecursive(relOut);
+        File.WriteAllText(appSrc + "/ZanDBAdmin", "zandbadmin-bin-v1.1.0");
+        string zipPath = relOut + "/release.zip";
+        string mfPath = relOut + "/manifest.json";
+        UpdateManifest? built = ReleasePackager.Pack(appSrc, zipPath, mfPath, "ZanDBAdmin", "1.1.0", "Security hardening", "", null);
+        Check(built != null, "ReleasePackager packed update bundle");
+        if (built != null) {
+            ReleasePackager.SignManifest(built, TestModulus(), TestPrivExp());
+            built.SaveToFile(mfPath);
+            AppUpdater.SetTrustedSigner(TestModulus(), "010001");
+            Check(AppUpdater.VerifyManifestSignature(UpdateManifest.LoadFromFile(mfPath), null)
+                && AppUpdater.VerifyZipPackage(zipPath, built.packageSha256, null),
+                "AppUpdater verifies RS256 manifest + SHA-256 package");
+            File.Copy(mfPath, appSrc + "/manifest.json");
+            string instDetail = "";
+            Check(DbAdminCommercial.VerifyInstalledDirectory(appSrc, out instDetail) && instDetail == "clean",
+                "TamperDetector verifies installed directory clean");
+            File.WriteAllText(appSrc + "/ZanDBAdmin", "tampered-bin");
+            Check(!DbAdminCommercial.VerifyInstalledDirectory(appSrc, out instDetail),
+                "TamperDetector detects tampered installed binary");
+            AppUpdater.SetTrustedSigner("", "");
+        }
+
+        try { Directory.DeleteRecursive(root); } catch (Exception) { }
+        if (DbAdminSecurityCommercialTest.failures > 0) {
+            Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));
+            return 1;
+        }
+        Console.WriteLine("[ZanDBAdmin] All Keychain, zero-.vault.key, Commercial RS256 & AppUpdate tests passed with zero leaks.");
+        return 0;
+    }
+}
