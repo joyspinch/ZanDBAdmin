@@ -8,7 +8,8 @@ using Zan.Data.Redis;
 namespace ZanDBAdmin;
 
 // 跨方言实时元数据探测器：拉取数据库列表、表/视图、列定义、主外键、索引与 CREATE DDL。
-// 注意：全部内部协程一律返回 async bool（禁止 async void），确保在 GUI TryPost 帧调度下严格同步完成。
+// - LoadTableDetailAsync 在后台线程使用局部列表构建完成后原子替换 TableMeta.columns / indexes 引用，杜绝与 UI 线程自动补全并发读写冲突；
+// - 补齐 PostgreSQL / openGauss / Kingbase（pg_index indisprimary）与 SQL Server / 通用方言（KEY_COLUMN_USAGE）真实主键列探测。
 public class SchemaIntrospector {
     public static SchemaCatalog RefreshCatalogSync(DbSession session) {
         return await SchemaIntrospector.RefreshCatalogAsync(session);
@@ -53,19 +54,26 @@ public class SchemaIntrospector {
         if (session == null || !session.IsConnected() || table == null) { return false; }
         if (EngineKind.IsRedis(session.profile.engine)) { return false; }
         int kind = session.profile.engine;
-        table.columns.Clear();
-        table.indexes.Clear();
+
+        TableMeta scratch = new TableMeta(table.name, table.kind);
+        scratch.ddl = table.ddl;
 
         if (kind == EngineKind.SQLite) {
-            await SchemaIntrospector.LoadSqliteTableDetailAsync(session, table);
+            await SchemaIntrospector.LoadSqliteTableDetailAsync(session, scratch);
         } else if (EngineKind.IsMySqlFamily(kind)) {
-            await SchemaIntrospector.LoadMySqlTableDetailAsync(session, table);
+            await SchemaIntrospector.LoadMySqlTableDetailAsync(session, scratch);
         } else if (EngineKind.IsPgFamily(kind)) {
-            await SchemaIntrospector.LoadPgTableDetailAsync(session, table);
+            await SchemaIntrospector.LoadPgTableDetailAsync(session, scratch);
         } else if (kind == EngineKind.SqlServer) {
-            await SchemaIntrospector.LoadSqlServerTableDetailAsync(session, table);
+            await SchemaIntrospector.LoadSqlServerTableDetailAsync(session, scratch);
         } else {
-            await SchemaIntrospector.LoadGenericColumnsAsync(session, table);
+            await SchemaIntrospector.LoadGenericColumnsAsync(session, scratch, false);
+        }
+
+        table.columns = scratch.columns;
+        table.indexes = scratch.indexes;
+        if (scratch.ddl.Length > 0) {
+            table.ddl = scratch.ddl;
         }
         table.detailLoaded = true;
         return true;
@@ -83,15 +91,16 @@ public class SchemaIntrospector {
         DbResult r = await session.sqlConn!.QueryAsync(
             "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name");
         if (r == null) { return false; }
-        for (int i = 0; i < r.RowCount(); i = i + 1) {
+        int totalObjs = r.RowCount();
+        for (int i = 0; i < totalObjs; i = i + 1) {
             string name = r.GetString(i, 0);
             string tp = r.GetString(i, 1).ToUpper();
             string ddl = r.GetString(i, 2);
             TableMeta t = new TableMeta(name, tp == "VIEW" ? "VIEW" : "TABLE");
             t.ddl = ddl;
-            // 预加载 SQLite 列结构与实时行数（本地微秒级，让对象树显示表行数、补全开箱全表感知）
             await SchemaIntrospector.LoadSqliteTableDetailAsync(session, t);
-            if (t.kind == "TABLE") {
+            // 对象数可控时预取行数；超大 Schema (> 64 张表) 延迟到打开表时按需统计，防止首连长阻塞
+            if (t.kind == "TABLE" && totalObjs <= 64) {
                 try {
                     string qTbl = Dialect.QuoteIdentifier(DbProvider.SQLite, name);
                     DbResult cntRes = await session.sqlConn!.QueryAsync("SELECT COUNT(*) FROM " + qTbl, new DbParams());
@@ -170,7 +179,6 @@ public class SchemaIntrospector {
                     cat.AddTable(t);
                 }
             }
-            // 单次批量预加载当前库全部表字段，使 MySQL 自动补全连接后开箱即感知全库列结构
             DbResult allCols = await session.sqlConn!.QueryAsync(
                 "SELECT table_name, column_name, column_type, is_nullable, column_key, column_default, column_comment FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position");
             if (allCols != null) {
@@ -199,11 +207,12 @@ public class SchemaIntrospector {
                 new DbParams().Add(table.name));
             if (cr != null) {
                 for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    bool pk = cr.GetString(i, 3).ToUpper() == "PRI";
                     table.columns.Add(new ColumnMeta(
                         cr.GetString(i, 0),
                         cr.GetString(i, 1),
-                        cr.GetString(i, 2).ToUpper() == "YES",
-                        cr.GetString(i, 3).ToUpper() == "PRI",
+                        !pk && cr.GetString(i, 2).ToUpper() == "YES",
+                        pk,
                         cr.IsNull(i, 4) ? "" : cr.GetString(i, 4),
                         cr.GetString(i, 5)));
                 }
@@ -250,17 +259,33 @@ public class SchemaIntrospector {
                     cat.AddTable(new TableMeta(r.GetString(i, 0), tp.IndexOf("VIEW", 0) >= 0 ? "VIEW" : "TABLE"));
                 }
             }
+
+            // 预拉取当前 Schema 全部主键列集合（table_low|col_low），保障 PG / openGauss / Kingbase 行级 CRUD、克隆自增识别与 UPSERT 准确命中主键
+            HashSet<string> pgPkPairs = new HashSet<string>();
+            try {
+                DbResult pkr = await session.sqlConn!.QueryAsync(
+                    "SELECT kcu.table_name, kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = current_schema()");
+                if (pkr != null) {
+                    for (int i = 0; i < pkr.RowCount(); i = i + 1) {
+                        pgPkPairs.Add(pkr.GetString(i, 0).ToLower() + "|" + pkr.GetString(i, 1).ToLower());
+                    }
+                }
+            } catch (Exception pke) { }
+
             DbResult allCols = await session.sqlConn!.QueryAsync(
                 "SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position");
             if (allCols != null) {
                 for (int i = 0; i < allCols.RowCount(); i = i + 1) {
-                    TableMeta? tm = cat.FindObject(allCols.GetString(i, 0));
+                    string tName = allCols.GetString(i, 0);
+                    string cName = allCols.GetString(i, 1);
+                    TableMeta? tm = cat.FindObject(tName);
                     if (tm != null) {
+                        bool isPk = pgPkPairs.Contains(tName.ToLower() + "|" + cName.ToLower());
                         tm.columns.Add(new ColumnMeta(
-                            allCols.GetString(i, 1),
+                            cName,
                             allCols.GetString(i, 2),
-                            allCols.GetString(i, 3).ToUpper() == "YES",
-                            false,
+                            !isPk && allCols.GetString(i, 3).ToUpper() == "YES",
+                            isPk,
                             allCols.IsNull(i, 4) ? "" : allCols.GetString(i, 4),
                             ""));
                     }
@@ -271,17 +296,31 @@ public class SchemaIntrospector {
     }
 
     static async bool LoadPgTableDetailAsync(DbSession session, TableMeta table) {
+        HashSet<string> pkCols = new HashSet<string>();
+        try {
+            DbResult pkr = await session.sqlConn!.QueryAsync(
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = current_schema() AND tc.table_name = ? ORDER BY kcu.ordinal_position",
+                new DbParams().Add(table.name));
+            if (pkr != null) {
+                for (int i = 0; i < pkr.RowCount(); i = i + 1) {
+                    pkCols.Add(pkr.GetString(i, 0).ToLower());
+                }
+            }
+        } catch (Exception pke) { }
+
         try {
             DbResult cr = await session.sqlConn!.QueryAsync(
                 "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
                 new DbParams().Add(table.name));
             if (cr != null) {
                 for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    string cName = cr.GetString(i, 0);
+                    bool isPk = pkCols.Contains(cName.ToLower());
                     table.columns.Add(new ColumnMeta(
-                        cr.GetString(i, 0),
+                        cName,
                         cr.GetString(i, 1),
-                        cr.GetString(i, 2).ToUpper() == "YES",
-                        false,
+                        !isPk && cr.GetString(i, 2).ToUpper() == "YES",
+                        isPk,
                         cr.IsNull(i, 3) ? "" : cr.GetString(i, 3),
                         ""));
                 }
@@ -296,11 +335,22 @@ public class SchemaIntrospector {
                 for (int i = 0; i < ir.RowCount(); i = i + 1) {
                     string def = ir.GetString(i, 1);
                     bool uniq = def.ToUpper().IndexOf("UNIQUE", 0) >= 0;
-                    table.indexes.Add(new IndexMeta(ir.GetString(i, 0), uniq, "", def));
+                    string cols = SchemaIntrospector.ExtractIndexColsFromDef(def);
+                    table.indexes.Add(new IndexMeta(ir.GetString(i, 0), uniq, cols, def));
                 }
             }
         } catch (Exception e) { }
         return true;
+    }
+
+    static string ExtractIndexColsFromDef(string def) {
+        if (def == null || def.Length == 0) { return ""; }
+        int lp = def.LastIndexOf("(");
+        int rp = lp >= 0 ? def.IndexOf(")", lp) : -1;
+        if (lp >= 0 && rp > lp + 1) {
+            return def.Substring(lp + 1, rp - lp - 1).Replace("\"", "").Trim();
+        }
+        return "";
     }
 
     static async bool LoadSqlServerCatalogAsync(DbSession session, SchemaCatalog cat) {
@@ -326,7 +376,7 @@ public class SchemaIntrospector {
     }
 
     static async bool LoadSqlServerTableDetailAsync(DbSession session, TableMeta table) {
-        return await SchemaIntrospector.LoadGenericColumnsAsync(session, table);
+        return await SchemaIntrospector.LoadGenericColumnsAsync(session, table, true);
     }
 
     static async bool LoadFirebirdCatalogAsync(DbSession session, SchemaCatalog cat) {
@@ -378,18 +428,34 @@ public class SchemaIntrospector {
         return true;
     }
 
-    static async bool LoadGenericColumnsAsync(DbSession session, TableMeta table) {
+    static async bool LoadGenericColumnsAsync(DbSession session, TableMeta table, bool useSqlServerSchemaScope) {
+        HashSet<string> pkCols = new HashSet<string>();
         try {
-            DbResult cr = await session.sqlConn!.QueryAsync(
-                "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
-                new DbParams().Add(table.name));
+            string pkSql = useSqlServerSchemaScope
+                ? "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = SCHEMA_NAME() AND tc.table_name = ? ORDER BY kcu.ordinal_position"
+                : "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = ? ORDER BY kcu.ordinal_position";
+            DbResult pkr = await session.sqlConn!.QueryAsync(pkSql, new DbParams().Add(table.name));
+            if (pkr != null) {
+                for (int i = 0; i < pkr.RowCount(); i = i + 1) {
+                    pkCols.Add(pkr.GetString(i, 0).ToLower());
+                }
+            }
+        } catch (Exception pke) { }
+
+        try {
+            string colSql = useSqlServerSchemaScope
+                ? "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = SCHEMA_NAME() AND table_name = ? ORDER BY ordinal_position"
+                : "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position";
+            DbResult cr = await session.sqlConn!.QueryAsync(colSql, new DbParams().Add(table.name));
             if (cr != null) {
                 for (int i = 0; i < cr.RowCount(); i = i + 1) {
+                    string cName = cr.GetString(i, 0);
+                    bool isPk = pkCols.Contains(cName.ToLower());
                     table.columns.Add(new ColumnMeta(
-                        cr.GetString(i, 0),
+                        cName,
                         cr.GetString(i, 1),
-                        cr.GetString(i, 2).ToUpper() == "YES",
-                        false,
+                        !isPk && cr.GetString(i, 2).ToUpper() == "YES",
+                        isPk,
                         cr.IsNull(i, 3) ? "" : cr.GetString(i, 3),
                         ""));
                 }

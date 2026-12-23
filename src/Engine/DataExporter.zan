@@ -183,12 +183,24 @@ public class DataExporter {
         bool needQuote = s.IndexOf(",", 0) >= 0 || s.IndexOf("\"", 0) >= 0
             || s.IndexOf("\n", 0) >= 0 || s.IndexOf("\r", 0) >= 0;
         if (!needQuote) { return s; }
+        if (s.IndexOf("\"", 0) < 0) {
+            return "\"" + s + "\"";
+        }
         StringBuilder sb = new StringBuilder();
         sb.Append("\"");
-        for (int i = 0; i < s.Length; i = i + 1) {
-            string ch = s.Substring(i, 1);
-            if (ch == "\"") { sb.Append("\"\""); }
-            else { sb.Append(ch); }
+        int start = 0;
+        int n = s.Length;
+        while (start < n) {
+            int q = s.IndexOf("\"", start);
+            if (q < 0) {
+                sb.Append(s.Substring(start, n - start));
+                break;
+            }
+            if (q > start) {
+                sb.Append(s.Substring(start, q - start));
+            }
+            sb.Append("\"\"");
+            start = q + 1;
         }
         sb.Append("\"");
         return sb.ToString();
@@ -196,12 +208,24 @@ public class DataExporter {
 
     static string QuoteSqlLiteral(string s) {
         if (s == null) { return "NULL"; }
+        if (s.IndexOf("'", 0) < 0) {
+            return "'" + s + "'";
+        }
         StringBuilder sb = new StringBuilder();
         sb.Append("'");
-        for (int i = 0; i < s.Length; i = i + 1) {
-            string ch = s.Substring(i, 1);
-            if (ch == "'") { sb.Append("''"); }
-            else { sb.Append(ch); }
+        int start = 0;
+        int n = s.Length;
+        while (start < n) {
+            int q = s.IndexOf("'", start);
+            if (q < 0) {
+                sb.Append(s.Substring(start, n - start));
+                break;
+            }
+            if (q > start) {
+                sb.Append(s.Substring(start, q - start));
+            }
+            sb.Append("''");
+            start = q + 1;
         }
         sb.Append("'");
         return sb.ToString();

@@ -1,0 +1,594 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 连接配置生命周期、分组管理、活动会话头部状态与跨库切换分片：
+// - 支持分组新建、克隆、重命名分组、移动连接分组、整组连接与整组安全断开；
+// - 断开连接或切换数据库前自动检测未提交的表格草稿与未提交 SQL 事务（BEGIN），防止误丢弃用户变更。
+public partial class MainWindow {
+    static string NormalizeGroupName(string raw) {
+        if (raw == null) { return "默认分组"; }
+        string t = raw.Trim();
+        return t.Length > 0 ? t : "默认分组";
+    }
+
+    public static string CleanProfileDisplayName(ConnectionProfile p) {
+        if (p == null || p.name == null) { return ""; }
+        string s = p.name.Trim();
+        string badge = EngineKind.ShortBadge(p.engine);
+        string disp = EngineKind.DisplayName(p.engine);
+        string sfx1 = " (" + disp + ")";
+        string sfx2 = " (" + badge + ")";
+        if (s.EndsWith(sfx1) && s.Length > sfx1.Length) {
+            s = s.Substring(0, s.Length - sfx1.Length).Trim();
+        } else if (s.EndsWith(sfx2) && s.Length > sfx2.Length) {
+            s = s.Substring(0, s.Length - sfx2.Length).Trim();
+        }
+        return s;
+    }
+
+    static string ExtractConnIdFromPayload(string payload) {
+        if (payload == null || payload.Length == 0 || payload.StartsWith("grp:")) { return ""; }
+        if (payload.StartsWith("conn:")) {
+            return payload.Substring(5, payload.Length - 5);
+        }
+        if (payload.StartsWith("dir:")) {
+            string rest = payload.Substring(4, payload.Length - 4);
+            int c = rest.IndexOf(":", 0);
+            return c > 0 ? rest.Substring(0, c) : rest;
+        }
+        int colon = payload.IndexOf(":", 0);
+        if (colon > 0) {
+            string rest = payload.Substring(colon + 1, payload.Length - colon - 1);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) { return rest.Substring(0, bar); }
+        }
+        return "";
+    }
+
+    ConnectionProfile? FindProfileById(string id) {
+        if (id == null || id.Length == 0) { return null; }
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            if (this.profiles[i].id == id) { return this.profiles[i]; }
+        }
+        return null;
+    }
+
+    ConnectionProfile? ResolveTargetProfile() {
+        if (this.objectTree != null) {
+            int sel = this.objectTree!.SelectedIndex();
+            if (sel >= 0 && sel < this.treeNodes.Count) {
+                string cid = MainWindow.ExtractConnIdFromPayload(this.treeNodes[sel].payload);
+                ConnectionProfile? pTree = this.FindProfileById(cid);
+                if (pTree != null) {
+                    this.selectedProfileId = pTree.id;
+                    return pTree;
+                }
+            }
+        }
+        ConnectionProfile? pSel = this.FindProfileById(this.selectedProfileId);
+        if (pSel != null) { return pSel; }
+
+        DbSession? active = this.ActiveSession();
+        if (active != null && active.profile != null) { return active.profile; }
+
+        return this.profiles.Count > 0 ? this.profiles[0] : null;
+    }
+
+    void OpenNewConnectionDialog() {
+        string defaultGroup = "默认分组";
+        if (this.objectTree != null) {
+            int sel = this.objectTree!.SelectedIndex();
+            if (sel >= 0 && sel < this.treeNodes.Count) {
+                string pl = this.treeNodes[sel].payload;
+                if (pl != null && pl.StartsWith("grp:")) {
+                    defaultGroup = pl.Substring(4, pl.Length - 4);
+                }
+            }
+        }
+        if (defaultGroup == "默认分组") {
+            ConnectionProfile? tp = this.ResolveTargetProfile();
+            if (tp != null) { defaultGroup = MainWindow.NormalizeGroupName(tp.groupName); }
+        }
+        this.OpenNewConnectionInGroup(defaultGroup);
+    }
+
+    void OpenNewConnectionInGroup(string groupName) {
+        ConnectionDialog dlg = new ConnectionDialog(this.app!, this.workQueue, (ConnectionProfile saved) => {
+            this.selectedProfileId = saved.id;
+            this.treeExpandedState["grp:" + MainWindow.NormalizeGroupName(saved.groupName)] = true;
+            this.UpsertProfile(saved);
+            this.ConnectProfile(saved);
+        });
+        dlg.OpenNewInGroup(groupName);
+    }
+
+    void OpenCloneConnectionById(string connId) {
+        ConnectionProfile? src = this.FindProfileById(connId);
+        if (src == null) {
+            this.OpenNewConnectionDialog();
+            return;
+        }
+        ConnectionDialog dlg = new ConnectionDialog(this.app!, this.workQueue, (ConnectionProfile saved) => {
+            this.selectedProfileId = saved.id;
+            this.treeExpandedState["grp:" + MainWindow.NormalizeGroupName(saved.groupName)] = true;
+            this.UpsertProfile(saved);
+            this.ConnectProfile(saved);
+        });
+        dlg.OpenClone(src);
+    }
+
+    void OpenEditTargetConnectionDialog() {
+        ConnectionProfile? target = this.ResolveTargetProfile();
+        if (target == null) {
+            this.OpenNewConnectionDialog();
+            return;
+        }
+        this.OpenEditConnectionById(target.id);
+    }
+
+    void OpenEditConnectionById(string connId) {
+        ConnectionProfile? target = this.FindProfileById(connId);
+        if (target == null) {
+            this.OpenNewConnectionDialog();
+            return;
+        }
+        this.selectedProfileId = target.id;
+        this.SyncActiveSessionHeader();
+        ConnectionDialog dlg = new ConnectionDialog(this.app!, this.workQueue, (ConnectionProfile saved) => {
+            this.selectedProfileId = saved.id;
+            this.treeExpandedState["grp:" + MainWindow.NormalizeGroupName(saved.groupName)] = true;
+            if (this.sessionMgr.IsConnected(saved.id)) {
+                this.sessionMgr.CloseSession(saved.id);
+            }
+            this.UpsertProfile(saved);
+            this.ConnectProfile(saved);
+        });
+        dlg.OpenEdit(target);
+    }
+
+    void OpenRenameGroupDialog(string oldGroup) {
+        this.pendingModalTarget = oldGroup;
+        Modal m = new Modal("重命名连接分组");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Input inp = new Input("输入新分组名称（如：生产环境 / 测试环境）");
+        inp.SetText(oldGroup);
+        this.activeModalInput = inp;
+        body.Add(inp);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+        Button okBtn = new Button("保存分组名").Primary();
+        okBtn.Click.Add(() => {
+            string prevGroup = this.pendingModalTarget;
+            string rawTxt = this.activeModalInput != null ? this.activeModalInput!.GetText() : prevGroup;
+            string nextName = MainWindow.NormalizeGroupName(rawTxt);
+            for (int i = 0; i < this.profiles.Count; i = i + 1) {
+                if (MainWindow.NormalizeGroupName(this.profiles[i].groupName) == prevGroup) {
+                    this.profiles[i].groupName = nextName;
+                }
+            }
+            this.treeExpandedState["grp:" + nextName] = true;
+            this.store.SaveConnections(this.profiles);
+            this.CloseActiveModal();
+            this.RebuildObjectTree();
+            Toast.Show(this.app, "分组已更新为「" + nextName + "」");
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void OpenMoveProfileGroupDialog(string connId) {
+        ConnectionProfile? p = this.FindProfileById(connId);
+        if (p == null) { return; }
+        this.pendingModalTarget = connId;
+        Modal m = new Modal("调整所属分组 · " + p.name);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Input inp = new Input("输入目标分组名（如：生产环境 / 本地开发 / 测试库）");
+        inp.SetText(MainWindow.NormalizeGroupName(p.groupName));
+        this.activeModalInput = inp;
+        body.Add(inp);
+
+        Flex presets = Flex.Row().AlignCenter();
+        presets.AddClass("db-subbar");
+        List<string> tags = new List<string>();
+        tags.Add("本地开发");
+        tags.Add("测试环境");
+        tags.Add("生产环境");
+        tags.Add("迁移目标");
+        for (int i = 0; i < tags.Count; i = i + 1) {
+            string tg = tags[i];
+            Button b = new Button(tg).Ghost().Small();
+            b.Click.Add(() => {
+                if (this.activeModalInput != null) {
+                    this.activeModalInput!.SetText(tg);
+                }
+                this.app!.RequestRedraw();
+            });
+            presets.Add(b);
+        }
+        body.Add(presets);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+        Button okBtn = new Button("确认移动").Primary();
+        okBtn.Click.Add(() => {
+            ConnectionProfile? targetProf = this.FindProfileById(this.pendingModalTarget);
+            if (targetProf != null && this.activeModalInput != null) {
+                string nextGroup = MainWindow.NormalizeGroupName(this.activeModalInput!.GetText());
+                targetProf.groupName = nextGroup;
+                this.treeExpandedState["grp:" + nextGroup] = true;
+                this.store.SaveConnections(this.profiles);
+                this.CloseActiveModal();
+                this.RebuildObjectTree();
+                Toast.Show(this.app, "已将「" + targetProf.name + "」移至分组「" + nextGroup + "」");
+            } else {
+                this.CloseActiveModal();
+            }
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void ConnectAllInGroup(string groupName) {
+        int triggered = 0;
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            ConnectionProfile p = this.profiles[i];
+            if (MainWindow.NormalizeGroupName(p.groupName) == groupName && !this.sessionMgr.IsConnected(p.id)) {
+                this.ConnectProfile(p);
+                triggered = triggered + 1;
+            }
+        }
+        if (triggered == 0) {
+            Toast.Show(this.app, "该分组下连接均已处于打开状态");
+        }
+    }
+
+    List<BrowseTabModel> CollectBrowseTabsForConn(string connId) {
+        List<BrowseTabModel> matched = new List<BrowseTabModel>();
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            if (this.browseTabs[i].connId == connId) {
+                matched.Add(this.browseTabs[i]);
+            }
+        }
+        return matched;
+    }
+
+    void DisconnectAllInGroup(string groupName) {
+        List<BrowseTabModel> affectedTabs = new List<BrowseTabModel>();
+        int openTxTotal = 0;
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            ConnectionProfile p = this.profiles[i];
+            if (MainWindow.NormalizeGroupName(p.groupName) == groupName && this.sessionMgr.IsConnected(p.id)) {
+                List<BrowseTabModel> tList = this.CollectBrowseTabsForConn(p.id);
+                for (int k = 0; k < tList.Count; k = k + 1) { affectedTabs.Add(tList[k]); }
+                DbSession? s = this.sessionMgr.GetById(p.id);
+                if (s != null) { openTxTotal = openTxTotal + s.OpenTabTransactionCount(); }
+            }
+        }
+        string gSnap = groupName;
+        this.RunWithBrowseTabsAndTxGuard(affectedTabs, openTxTotal, "断开分组连接", null, () => {
+            int closed = 0;
+            for (int i = 0; i < this.profiles.Count; i = i + 1) {
+                ConnectionProfile p = this.profiles[i];
+                if (MainWindow.NormalizeGroupName(p.groupName) == gSnap && this.sessionMgr.IsConnected(p.id)) {
+                    this.sessionMgr.CloseSession(p.id);
+                    this.CloseBrowseTabsForConnection(p.id);
+                    closed = closed + 1;
+                }
+            }
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            this.RefreshMigrateSessionOptions();
+            this.RefreshQueryConnSelector();
+            this.SyncTransactionUi();
+            Toast.Show(this.app, "已断开分组「" + gSnap + "」内 " + Convert.ToString(closed) + " 个连接");
+        });
+    }
+
+    void RefreshOrConnectTarget() {
+        ConnectionProfile? target = this.ResolveTargetProfile();
+        if (target == null) {
+            this.OpenNewConnectionDialog();
+            return;
+        }
+        if (!this.sessionMgr.IsConnected(target.id)) {
+            this.ConnectProfile(target);
+            return;
+        }
+        if (this.sessionMgr.activeId != target.id) {
+            this.ActivateConnectionSilent(target.id);
+        }
+        if (this.currentWorkspaceTab == 0 && this.activeTableName.Length > 0) {
+            this.ReloadActiveTableRowsInteractive();
+        } else {
+            this.RefreshActiveSchema();
+        }
+    }
+
+    void DisconnectTargetOrActive() {
+        ConnectionProfile? target = this.ResolveTargetProfile();
+        if (target != null && this.sessionMgr.IsConnected(target.id)) {
+            this.DisconnectById(target.id);
+            return;
+        }
+        DbSession? active = this.ActiveSession();
+        if (active != null) {
+            this.DisconnectById(active.profile.id);
+        } else {
+            Toast.Show(this.app, "当前选中的连接尚未打开");
+        }
+    }
+
+    void PromptDeleteProfileById(string targetId) {
+        ConnectionProfile? target = this.FindProfileById(targetId);
+        if (target == null) { return; }
+        string capturedId = target.id;
+        this.ConfirmDanger(
+            "确认删除连接配置",
+            "即将移除保存的连接「" + target.name + "」（不会删除数据库文件或远程数据）。",
+            "确认删除",
+            () => { this.DeleteProfileById(capturedId); }
+        );
+    }
+
+    void DeleteProfileById(string id) {
+        this.sessionMgr.CloseSession(id);
+        this.CloseBrowseTabsForConnection(id);
+        this.store.DeleteProfileSecret(id);
+        for (int i = this.profiles.Count - 1; i >= 0; i = i - 1) {
+            if (this.profiles[i].id == id) {
+                this.profiles.RemoveAt(i);
+            }
+        }
+        this.store.SaveConnections(this.profiles);
+        if (this.selectedProfileId == id) {
+            DbSession? act = this.ActiveSession();
+            this.selectedProfileId = act != null ? act.profile.id : (this.profiles.Count > 0 ? this.profiles[0].id : "");
+        }
+        this.SyncBrowseEmptyState();
+        this.SyncActiveSessionHeader();
+        this.RebuildObjectTree();
+        this.RefreshMigrateSessionOptions();
+        this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
+        this.SetStatus("已删除连接配置");
+        this.app!.RequestRedraw();
+    }
+
+    void UpsertProfile(ConnectionProfile p) {
+        bool updated = false;
+        for (int i = 0; i < this.profiles.Count; i = i + 1) {
+            if (this.profiles[i].id == p.id) {
+                this.profiles[i] = p;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            this.profiles.Add(p);
+        }
+        this.store.SaveConnections(this.profiles);
+        this.RebuildObjectTree();
+    }
+
+    void SyncActiveSessionHeader() {
+        ConnectionProfile? target = this.ResolveTargetProfile();
+        this.RefreshQueryConnSelector();
+        this.SyncTransactionUi();
+        if (target == null) {
+            this.connBadge!.Text = "无连接配置";
+            this.ApplyEnvBadge(this.envBadge!, "");
+            this.ApplyEnvBadge(this.queryEnvBadge!, "");
+            this.roBadge!.SetShown(false);
+            this.serverInfoLabel!.Text = "点击顶部“新建连接”添加数据库配置";
+            this.btnSideConnect!.SetShown(false);
+            this.btnSideEditConn!.SetShown(false);
+            this.btnSideDisconnect!.SetShown(false);
+            this.dbSelect!.SetShown(false);
+            return;
+        }
+
+        DbSession? sess = this.sessionMgr.GetById(target.id);
+        bool isConn = sess != null && sess.IsConnected();
+
+        this.connBadge!.Text = EngineKind.ShortBadge(target.engine) + " · " + MainWindow.CleanProfileDisplayName(target);
+        this.ApplyEnvBadge(this.envBadge!, target.colorTag);
+        DbSession? actQuerySess = this.ActiveSession();
+        this.ApplyEnvBadge(this.queryEnvBadge!, actQuerySess != null && actQuerySess.profile != null ? actQuerySess.profile.colorTag : target.colorTag);
+        this.roBadge!.SetShown(target.readOnly);
+        this.btnSideEditConn!.SetShown(true);
+        this.btnSideConnect!.SetShown(!isConn);
+        this.btnSideDisconnect!.SetShown(isConn);
+
+        if (!isConn || sess == null) {
+            this.serverInfoLabel!.Text = "[" + MainWindow.NormalizeGroupName(target.groupName) + "] 未连接 · " + target.EndpointSummary();
+            this.dbSelect!.SetShown(false);
+        } else {
+            SchemaCatalog cat = sess.catalog;
+            string ver = (cat != null && cat.serverVersion.Length > 0)
+                ? cat.serverVersion
+                : EngineKind.DisplayName(target.engine);
+            int tblCnt = cat != null ? cat.tables.Count : 0;
+            int vwCnt = cat != null ? cat.views.Count : 0;
+            string objText = EngineKind.IsRedis(target.engine)
+                ? ("Keys: " + Convert.ToString(tblCnt))
+                : (Convert.ToString(tblCnt) + " 表 · " + Convert.ToString(vwCnt) + " 视图");
+            this.serverInfoLabel!.Text = "[" + MainWindow.NormalizeGroupName(target.groupName) + "] " + ver + " · " + objText;
+            this.RefreshDatabaseSelector(sess);
+        }
+    }
+
+    void RefreshDatabaseSelector(DbSession sess) {
+        this.suppressDbSwitch = true;
+        this.dbOptions.Clear();
+        this.dbSelect!.ClearOptions();
+        if (sess == null || sess.catalog == null || sess.catalog.databases.Count <= 1) {
+            this.dbSelect!.SetShown(false);
+            this.suppressDbSwitch = false;
+            return;
+        }
+        int curIdx = 0;
+        string curDb = EngineKind.IsRedis(sess.profile.engine)
+            ? ("db" + Convert.ToString(sess.profile.redisDb))
+            : sess.profile.database;
+        for (int i = 0; i < sess.catalog.databases.Count; i = i + 1) {
+            string d = sess.catalog.databases[i];
+            this.dbOptions.Add(d);
+            this.dbSelect!.AddOption(d);
+            if (d == curDb) { curIdx = i; }
+        }
+        this.dbSelect!.SetIndex(curIdx);
+        this.dbSelect!.SetShown(true);
+        this.suppressDbSwitch = false;
+    }
+
+    void OnDatabaseSelectChanged() {
+        if (this.suppressDbSwitch) { return; }
+        ConnectionProfile? target = this.ResolveTargetProfile();
+        DbSession? sess = target != null ? this.sessionMgr.GetById(target.id) : this.ActiveSession();
+        int idx = this.dbSelect!.SelectedIndex;
+        if (sess == null || idx < 0 || idx >= this.dbOptions.Count) { return; }
+        string targetDb = this.dbOptions[idx];
+        DbSession sessSnap = sess;
+        List<BrowseTabModel> affected = this.CollectBrowseTabsForConn(sessSnap.profile.id);
+        int openTx = sessSnap.OpenTabTransactionCount();
+
+        this.RunWithBrowseTabsAndTxGuard(affected, openTx, "切换数据库", () => {
+            this.RefreshDatabaseSelector(sessSnap);
+        }, () => {
+            this.SetStatus("正在切换到库 " + targetDb + " ...");
+            bool ok = false;
+            this.workQueue.Submit(this.app!, () => {
+                ok = this.sessionMgr.SwitchDatabaseSync(sessSnap, targetDb);
+            }, (Exception? ex) => {
+                if (ex != null || !ok) {
+                    this.SetStatus("切换库失败: " + (ex != null ? ex.Message : sessSnap.lastError));
+                    this.RefreshDatabaseSelector(sessSnap);
+                } else {
+                    this.CloseBrowseTabsForConnection(sessSnap.profile.id);
+                    this.SyncActiveSessionHeader();
+                    this.SetStatus("已切换到库 " + targetDb + " · 对象 " + Convert.ToString(sessSnap.catalog.tables.Count) + " 个");
+                    this.RebuildObjectTree();
+                    this.RefreshCompletions();
+                }
+                this.app!.RequestRedraw();
+            });
+        });
+    }
+
+    void DisconnectById(string connId) {
+        DbSession? target = this.sessionMgr.GetById(connId);
+        if (target == null) { return; }
+        List<BrowseTabModel> affected = this.CollectBrowseTabsForConn(connId);
+        int openTx = target.OpenTabTransactionCount();
+        string cid = connId;
+        string name = target.profile.name;
+
+        this.RunWithBrowseTabsAndTxGuard(affected, openTx, "断开连接", null, () => {
+            this.sessionMgr.CloseSession(cid);
+            this.treeExpandedState["conn:" + cid] = false;
+            this.CloseBrowseTabsForConnection(cid);
+            this.SyncActiveSessionHeader();
+            this.SetStatus("已断开 " + name + " · 剩余活跃连接 " + Convert.ToString(this.sessionMgr.ConnectedCount()) + " 个");
+            this.RebuildObjectTree();
+            this.RefreshMigrateSessionOptions();
+            this.app!.RequestRedraw();
+        });
+    }
+
+    void ConnectProfile(ConnectionProfile profile) {
+        if (profile == null) { return; }
+        this.selectedProfileId = profile.id;
+        this.connBadge!.Text = "连接中 · " + MainWindow.CleanProfileDisplayName(profile);
+        this.SetStatus("正在连接 " + profile.name + " (" + profile.EndpointSummary() + ") ...");
+        this.app!.RequestRedraw();
+
+        DbSession? opened = null;
+        this.workQueue.Submit(this.app!, () => {
+            opened = this.sessionMgr.OpenAndActivateSync(profile);
+        }, (Exception ex) => {
+            if (ex != null || opened == null || !opened.IsConnected()) {
+                string err = ex != null ? ex.Message : (opened != null ? opened.lastError : "连接失败");
+                this.selectedProfileId = profile.id;
+                this.SyncActiveSessionHeader();
+                this.RebuildObjectTree();
+                this.SetStatus("连接「" + profile.name + "」失败: " + err + "（可点击“连接属性”直接修正配置）");
+                Toast.Show(this.app, "连接失败: " + err);
+                this.app!.RequestRedraw();
+                return;
+            }
+            this.selectedProfileId = profile.id;
+            this.treeExpandedState["grp:" + MainWindow.NormalizeGroupName(profile.groupName)] = true;
+            this.treeExpandedState["conn:" + profile.id] = true;
+            this.BindCurrentQueryTabIfUnbound(profile);
+            this.SyncActiveSessionHeader();
+            this.RebuildQueryTabOptions();
+            this.SetStatus("已连接 " + MainWindow.CleanProfileDisplayName(profile) + " · 表 "
+                + Convert.ToString(opened.catalog.tables.Count) + " / 视图 "
+                + Convert.ToString(opened.catalog.views.Count));
+            this.RebuildObjectTree();
+            this.RefreshMigrateSessionOptions();
+            this.UpdateEditorDefaultHint();
+            this.RefreshCompletions();
+            if (this.currentWorkspaceTab == 1 && this.activeTableName.Length == 0) {
+                this.EnsureDefaultStructureTableLoaded();
+            }
+
+            if (!this.autoRanInitialSample && !EngineKind.IsRedis(profile.engine)) {
+                this.autoRanInitialSample = true;
+                this.ExecuteEditorQuery(false);
+            }
+            this.app!.RequestRedraw();
+        });
+    }
+
+    public void RefreshActiveSchema() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) {
+            this.SetStatus("请先连接一个数据库");
+            return;
+        }
+        this.SetStatus("正在刷新元数据...");
+        this.workQueue.Submit(this.app!, () => {
+            SchemaIntrospector.RefreshCatalogSync(sess);
+        }, (Exception ex) => {
+            if (ex != null) {
+                this.SetStatus("刷新失败: " + ex.Message);
+            } else {
+                this.SetStatus("元数据已刷新 · 对象 " + Convert.ToString(sess.catalog.tables.Count + sess.catalog.views.Count) + " 个");
+                this.SyncActiveSessionHeader();
+                this.RebuildObjectTree();
+                this.RefreshCompletions();
+                Toast.Show(this.app, "元数据已刷新");
+            }
+            this.app!.RequestRedraw();
+        });
+    }
+}

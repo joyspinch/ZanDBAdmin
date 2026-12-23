@@ -633,18 +633,20 @@ public class CompletionEngine {
 
     static string InitialsOf(string tableName) {
         if (tableName == null || tableName.Length == 0) { return ""; }
-        string res = "";
+        byte[] buf = new byte[tableName.Length];
+        int w = 0;
         bool takeNext = true;
         for (int i = 0; i < tableName.Length; i = i + 1) {
             int c = tableName[i] & 255;
             if (c == 95) {
                 takeNext = true;
             } else if (takeNext) {
-                res = res + tableName.Substring(i, 1);
+                buf[w] = (byte)c;
+                w = w + 1;
                 takeNext = false;
             }
         }
-        return res;
+        return w > 0 ? buf.ToStr(0, w) : "";
     }
 
     static int MatchScore(string candidate, string prefixLower) {

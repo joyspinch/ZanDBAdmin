@@ -283,11 +283,11 @@ public class SqlFormatter {
                 outList.Add(s.Substring(start, i - start));
                 continue;
             }
-            if (ch == (byte)'(' || ch == (byte)')' || ch == (byte)',' || ch == (byte)';' || ch == (byte)'.') {
-                outList.Add(s.Substring(i, 1));
-                i = i + 1;
-                continue;
-            }
+            if (ch == (byte)'(') { outList.Add("("); i = i + 1; continue; }
+            if (ch == (byte)')') { outList.Add(")"); i = i + 1; continue; }
+            if (ch == (byte)',') { outList.Add(","); i = i + 1; continue; }
+            if (ch == (byte)';') { outList.Add(";"); i = i + 1; continue; }
+            if (ch == (byte)'.') { outList.Add("."); i = i + 1; continue; }
             int startW = i;
             while (i < n && s[i] > 32
                 && s[i] != (byte)'(' && s[i] != (byte)')'

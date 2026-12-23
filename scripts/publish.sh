@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ZAN_LANG_DIR="${ZAN_LANG_DIR:-$ROOT/../zan-lang}"
 ZANC="${ZANC:-$ZAN_LANG_DIR/build/zanc}"
-PKG_DIR="${ZAN_PKG_DIR:-$ROOT/../zan-packages-split}"
+PKG_DIR="${PKG_DIR:-${ZAN_PKG_DIR:-$ROOT/../zan-packages-split}}"
 PIPELINE="$ZAN_LANG_DIR/scripts/zan_release_pipeline.py"
 VERSION="${VERSION:-0.2.0}"
 DIST="$ROOT/dist"

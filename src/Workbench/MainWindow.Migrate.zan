@@ -438,11 +438,16 @@ public partial class MainWindow {
         this.migStatusLabel!.Text = "正在扫描目标库检测表名、现有数据量与列结构冲突...";
         this.app!.RequestRedraw();
 
+        DbSession srcSnap = src!;
+        DbSession dstSnap = dst!;
+        MigrationPlan planSnap = plan;
+        MigrationPrecheckResult? preOut = null;
         this.workQueue.Submit(this.app!, () => {
-            this.lastPrecheckResult = DataMigrator.PrecheckConflictsSync(this.pendingMigSrc!, this.pendingMigDst!, this.pendingMigPlan!);
-        }, (Exception ex) => {
+            preOut = DataMigrator.PrecheckConflictsSync(srcSnap, dstSnap, planSnap);
+        }, (Exception? ex) => {
             this.btnPrecheckMigrate!.Disabled.Set(false);
-            MigrationPrecheckResult? pre = this.lastPrecheckResult;
+            this.lastPrecheckResult = preOut;
+            MigrationPrecheckResult? pre = preOut;
             if (ex != null) {
                 this.migStatusLabel!.Text = "预检异常: " + ex.Message;
             } else if (pre != null) {
@@ -475,11 +480,16 @@ public partial class MainWindow {
         this.migStatusLabel!.Text = "正在执行迁移前冲突预检...";
         this.app!.RequestRedraw();
 
+        DbSession srcSnap = src!;
+        DbSession dstSnap = dst!;
+        MigrationPlan planSnap = plan;
+        MigrationPrecheckResult? preOut = null;
         this.workQueue.Submit(this.app!, () => {
-            this.lastPrecheckResult = DataMigrator.PrecheckConflictsSync(this.pendingMigSrc!, this.pendingMigDst!, this.pendingMigPlan!);
-        }, (Exception ex) => {
+            preOut = DataMigrator.PrecheckConflictsSync(srcSnap, dstSnap, planSnap);
+        }, (Exception? ex) => {
             this.btnRunMigrate!.Disabled.Set(false);
-            MigrationPrecheckResult? pre = this.lastPrecheckResult;
+            this.lastPrecheckResult = preOut;
+            MigrationPrecheckResult? pre = preOut;
             if (ex != null || pre == null || !pre.ok) {
                 string err = ex != null ? ex.Message : (pre != null ? pre.summary : "预检失败");
                 this.migStatusLabel!.Text = "预检未通过: " + err;
@@ -616,12 +626,17 @@ public partial class MainWindow {
         this.lastMigReport = null;
         this.app!.RequestRedraw();
 
+        DbSession srcSnap = src;
+        DbSession dstSnap = dst;
+        MigrationPlan planSnap = plan;
+        MigrationReport? migOut = null;
         this.workQueue.Submit(this.app!, () => {
-            this.lastMigReport = DataMigrator.MigrateSync(this.pendingMigSrc!, this.pendingMigDst!, this.pendingMigPlan!, null);
-            SchemaIntrospector.RefreshCatalogSync(this.pendingMigDst!);
-        }, (Exception ex) => {
+            migOut = DataMigrator.MigrateSync(srcSnap, dstSnap, planSnap, null);
+            SchemaIntrospector.RefreshCatalogSync(dstSnap);
+        }, (Exception? ex) => {
             this.btnRunMigrate!.Disabled.Set(false);
-            MigrationReport? report = this.lastMigReport;
+            this.lastMigReport = migOut;
+            MigrationReport? report = migOut;
             if (ex != null) {
                 this.migStatusLabel!.Text = "迁移异常: " + ex.Message;
                 this.SetStatus("迁移异常: " + ex.Message);
@@ -710,57 +725,57 @@ public partial class MainWindow {
             return;
         }
 
-        this.pendingMigSrc = src;
+        string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        DbSession srcSnap = src;
+        int prov = src.ProviderId();
+        int tblCount = tables.Count;
+
+        if (this.CanUseNativeFileDialog()) {
+            FileDialogOptions opts = new FileDialogOptions();
+            opts.Title = "保存数据库 SQL Dump 转储文件";
+            opts.DefaultName = "dump_" + stamp + ".sql";
+            opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+            FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql)");
+            fSql.Add("sql");
+            opts.Filters.Add(fSql);
+            FileDialog.SaveFile(opts, (FileDialogResult r) => {
+                if (r == null || r.Canceled || !r.Ok || r.Path == null) {
+                    this.migStatusLabel!.Text = "已取消保存 SQL Dump 文件";
+                    this.app!.RequestRedraw();
+                    return;
+                }
+                this.ExecuteSqlDumpToPath(srcSnap, tables, prov, tblCount, r.Path);
+            });
+            return;
+        }
+        string exportDir = Path.Combine(this.store.baseDir, "exports");
+        this.ExecuteSqlDumpToPath(srcSnap, tables, prov, tblCount, Path.Combine(exportDir, "dump_" + stamp + ".sql"));
+    }
+
+    void ExecuteSqlDumpToPath(DbSession srcSnap, List<string> tables, int prov, int tblCount, string targetPath) {
+        this.pendingMigSrc = srcSnap;
         this.btnDumpSql!.Disabled.Set(true);
-        this.migStatusLabel!.Text = "正在导出选中表的 SQL Dump...";
+        this.migStatusLabel!.Text = "正在后台导出选中表的 SQL Dump...";
         this.app!.RequestRedraw();
 
-        string dumpText = "";
-        int prov = src.ProviderId();
         this.workQueue.Submit(this.app!, () => {
-            dumpText = DataMigrator.DumpDatabaseSqlSync(this.pendingMigSrc!, tables, prov);
-        }, (Exception ex) => {
+            string dumpText = DataMigrator.DumpDatabaseSqlSync(srcSnap, tables, prov);
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            ConnectionStore.AtomicWriteAllText(targetPath, dumpText);
+        }, (Exception? ex) => {
             this.btnDumpSql!.Disabled.Set(false);
             if (ex != null) {
                 this.migStatusLabel!.Text = "导出失败: " + ex.Message;
+                Toast.Show(this.app, "导出失败: " + ex.Message);
                 this.app!.RequestRedraw();
                 return;
             }
-            string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
-            int tblCount = tables.Count;
-            string content = dumpText;
-            if (this.CanUseNativeFileDialog()) {
-                FileDialogOptions opts = new FileDialogOptions();
-                opts.Title = "保存数据库 SQL Dump 转储文件";
-                opts.DefaultName = "dump_" + stamp + ".sql";
-                opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
-                FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql)");
-                fSql.Add("sql");
-                opts.Filters.Add(fSql);
-                FileDialog.SaveFile(opts, (FileDialogResult r) => {
-                    if (r == null || r.Canceled || !r.Ok || r.Path == null) {
-                        this.migStatusLabel!.Text = "已取消保存 SQL Dump 文件";
-                        this.app!.RequestRedraw();
-                        return;
-                    }
-                    File.WriteAllText(r.Path, content);
-                    string doneMsg = "SQL Dump 导出完成 (" + Convert.ToString(tblCount) + " 张表) -> " + r.Path;
-                    this.migStatusLabel!.Text = doneMsg;
-                    this.SetStatus(doneMsg);
-                    Toast.Show(this.app, "已导出 SQL Dump (" + Convert.ToString(tblCount) + " 张表)");
-                    this.app!.RequestRedraw();
-                });
-                return;
-            }
-            string exportDir = this.store.baseDir + "/exports";
-            if (!Directory.Exists(exportDir)) {
-                Directory.CreateDirectoryRecursive(exportDir);
-            }
-            string path = exportDir + "/dump_" + stamp + ".sql";
-            File.WriteAllText(path, content);
-            string fallbackMsg = "SQL Dump 导出完成 (" + Convert.ToString(tblCount) + " 张表) -> " + path;
-            this.migStatusLabel!.Text = fallbackMsg;
-            this.SetStatus(fallbackMsg);
+            string doneMsg = "SQL Dump 导出完成 (" + Convert.ToString(tblCount) + " 张表) -> " + targetPath;
+            this.migStatusLabel!.Text = doneMsg;
+            this.SetStatus(doneMsg);
             Toast.Show(this.app, "已导出 SQL Dump (" + Convert.ToString(tblCount) + " 张表)");
             this.app!.RequestRedraw();
         });

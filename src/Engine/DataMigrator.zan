@@ -372,16 +372,19 @@ public class DataMigrator {
         string qTbl = Dialect.QuoteIdentifier(dstProv, tblName);
         string baseBody = qTbl + " (" + colList.ToString() + ") VALUES (" + qmList.ToString() + ")";
 
+        bool isMy = dstProv == DbProvider.MySQL || dstProv == DbProvider.MariaDB;
+        bool isPg = dstProv == DbProvider.PostgreSQL || dstProv == DbProvider.OpenGauss || dstProv == DbProvider.Kingbase;
+
         if (conflictPolicy == MigrationPlan.ConflictSkip) {
             if (dstProv == DbProvider.SQLite) {
                 nativeHandled = true;
                 return "INSERT OR IGNORE INTO " + baseBody;
             }
-            if (dstProv == DbProvider.MySQL) {
+            if (isMy) {
                 nativeHandled = true;
                 return "INSERT IGNORE INTO " + baseBody;
             }
-            if (dstProv == DbProvider.PostgreSQL) {
+            if (isPg) {
                 nativeHandled = true;
                 return "INSERT INTO " + baseBody + " ON CONFLICT DO NOTHING";
             }
@@ -390,11 +393,17 @@ public class DataMigrator {
                 nativeHandled = true;
                 return "INSERT OR REPLACE INTO " + baseBody;
             }
-            if (dstProv == DbProvider.MySQL) {
+            if (isMy) {
+                StringBuilder myUpd = new StringBuilder();
+                for (int c = 0; c < cols.Count; c = c + 1) {
+                    if (c > 0) { myUpd.Append(", "); }
+                    string qc = Dialect.QuoteIdentifier(dstProv, cols[c].name);
+                    myUpd.Append(qc + " = VALUES(" + qc + ")");
+                }
                 nativeHandled = true;
-                return "REPLACE INTO " + baseBody;
+                return "INSERT INTO " + baseBody + " ON DUPLICATE KEY UPDATE " + myUpd.ToString();
             }
-            if (dstProv == DbProvider.PostgreSQL && pkIndices.Count > 0) {
+            if (isPg && pkIndices.Count > 0) {
                 StringBuilder pkCols = new StringBuilder();
                 for (int p = 0; p < pkIndices.Count; p = p + 1) {
                     if (p > 0) { pkCols.Append(", "); }
@@ -463,10 +472,30 @@ public class DataMigrator {
                     sb.Append(";\n\n");
                 }
             }
-            string qSrc = Dialect.QuoteIdentifier(source.ProviderId(), tbl);
-            DbResult rows = await source.sqlConn!.QueryAsync("SELECT * FROM " + qSrc, new DbParams());
-            if (rows != null && rows.RowCount() > 0) {
+            int srcProv = source.ProviderId();
+            string qSrc = Dialect.QuoteIdentifier(srcProv, tbl);
+            int dumpBatch = 1000;
+            int dumpOffset = 0;
+            bool wroteAnyRows = false;
+            while (true) {
+                string pageSql = "";
+                if (srcProv == DbProvider.SqlServer) {
+                    pageSql = "SELECT * FROM " + qSrc + " ORDER BY (SELECT NULL) OFFSET "
+                        + Convert.ToString(dumpOffset) + " ROWS FETCH NEXT " + Convert.ToString(dumpBatch) + " ROWS ONLY";
+                } else if (srcProv == DbProvider.Firebird) {
+                    pageSql = "SELECT FIRST " + Convert.ToString(dumpBatch) + " SKIP " + Convert.ToString(dumpOffset) + " * FROM " + qSrc;
+                } else {
+                    pageSql = "SELECT * FROM " + qSrc + " LIMIT " + Convert.ToString(dumpBatch) + " OFFSET " + Convert.ToString(dumpOffset);
+                }
+                DbResult rows = await source.sqlConn!.QueryAsync(pageSql, new DbParams());
+                if (rows == null || rows.RowCount() == 0) { break; }
                 sb.Append(DataExporter.ToSqlInserts(rows, tbl, targetProviderId));
+                wroteAnyRows = true;
+                int got = rows.RowCount();
+                dumpOffset = dumpOffset + got;
+                if (got < dumpBatch) { break; }
+            }
+            if (wroteAnyRows) {
                 sb.Append("\n");
             }
         }

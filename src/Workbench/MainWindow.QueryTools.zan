@@ -316,21 +316,37 @@ public partial class MainWindow {
                 Toast.Show(this.app, "打开脚本失败");
                 return;
             }
-            string content = File.ReadAllText(r.Path);
-            this.ShowWorkspaceTab(2);
-            this.AddNewQueryTab(content);
-            if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
-                QueryTabModel opened = this.queryTabs[this.activeQueryTabIdx];
-                opened.savedFilePath = r.Path;
-                opened.title = MainWindow.ExtractFileNameOnly(r.Path);
-                opened.isDirty = false;
-                this.RebuildQueryTabOptions();
+            long sz = 0L;
+            try { sz = File.GetSize64(r.Path); } catch (Exception) { sz = 0L; }
+            if (sz > 16777216L) {
+                Toast.Show(this.app, "SQL 脚本超过 16 MB 编辑器上限，请使用命令行客户端导入超大脚本");
+                return;
             }
-            string msg = "已打开 SQL 脚本：" + r.Path;
-            this.queryStatusLabel!.Text = msg;
-            this.SetStatus(msg);
-            Toast.Show(this.app, "已载入 " + MainWindow.ExtractFileNameOnly(r.Path));
-            this.app!.RequestRedraw();
+            string pickedPath = r.Path;
+            string content = "";
+            this.SetStatus("正在读取 SQL 脚本：" + pickedPath + " ...");
+            this.workQueue.Submit(this.app!, () => {
+                content = File.ReadAllText(pickedPath);
+            }, (Exception? ex) => {
+                if (ex != null) {
+                    Toast.Show(this.app, "读取脚本失败: " + ex.Message);
+                    return;
+                }
+                this.ShowWorkspaceTab(2);
+                this.AddNewQueryTab(content);
+                if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
+                    QueryTabModel opened = this.queryTabs[this.activeQueryTabIdx];
+                    opened.savedFilePath = pickedPath;
+                    opened.title = MainWindow.ExtractFileNameOnly(pickedPath);
+                    opened.isDirty = false;
+                    this.RebuildQueryTabOptions();
+                }
+                string msg = "已打开 SQL 脚本：" + pickedPath;
+                this.queryStatusLabel!.Text = msg;
+                this.SetStatus(msg);
+                Toast.Show(this.app, "已载入 " + MainWindow.ExtractFileNameOnly(pickedPath));
+                this.app!.RequestRedraw();
+            });
         });
     }
 
@@ -341,19 +357,30 @@ public partial class MainWindow {
             Toast.Show(this.app, "当前编辑器内容为空");
             return;
         }
-        QueryTabModel cur = (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count)
+        QueryTabModel? cur = (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count)
             ? this.queryTabs[this.activeQueryTabIdx]
             : null;
 
         if (!forceSaveAs && cur != null && cur.savedFilePath != null && cur.savedFilePath.Length > 0) {
-            File.WriteAllText(cur.savedFilePath, content);
-            cur.isDirty = false;
-            this.RebuildQueryTabOptions();
-            string savedMsg = "已保存 SQL 脚本 -> " + cur.savedFilePath;
-            this.queryStatusLabel!.Text = savedMsg;
-            this.SetStatus(savedMsg);
-            Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(cur.savedFilePath));
-            this.app!.RequestRedraw();
+            string savePath = cur.savedFilePath;
+            int tabIdxExisting = this.activeQueryTabIdx;
+            this.workQueue.Submit(this.app!, () => {
+                ConnectionStore.AtomicWriteAllText(savePath, content);
+            }, (Exception? ex) => {
+                if (ex != null) {
+                    Toast.Show(this.app, "保存脚本失败: " + ex.Message);
+                    return;
+                }
+                if (tabIdxExisting >= 0 && tabIdxExisting < this.queryTabs.Count) {
+                    this.queryTabs[tabIdxExisting].isDirty = false;
+                    this.RebuildQueryTabOptions();
+                }
+                string savedMsg = "已保存 SQL 脚本 -> " + savePath;
+                this.queryStatusLabel!.Text = savedMsg;
+                this.SetStatus(savedMsg);
+                Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(savePath));
+                this.app!.RequestRedraw();
+            });
             return;
         }
 
@@ -371,39 +398,55 @@ public partial class MainWindow {
             string textSnapshot = content;
             FileDialog.SaveFile(opts, (FileDialogResult r) => {
                 if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
-                File.WriteAllText(r.Path, textSnapshot);
-                if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
-                    QueryTabModel qt = this.queryTabs[tabIdx];
-                    qt.savedFilePath = r.Path;
-                    qt.title = MainWindow.ExtractFileNameOnly(r.Path);
-                    qt.isDirty = false;
-                    this.RebuildQueryTabOptions();
-                }
-                string msg = "已保存 SQL 脚本 -> " + r.Path;
-                this.queryStatusLabel!.Text = msg;
-                this.SetStatus(msg);
-                Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(r.Path));
-                this.app!.RequestRedraw();
+                string chosenPath = r.Path;
+                this.workQueue.Submit(this.app!, () => {
+                    ConnectionStore.AtomicWriteAllText(chosenPath, textSnapshot);
+                }, (Exception? ex) => {
+                    if (ex != null) {
+                        Toast.Show(this.app, "保存脚本失败: " + ex.Message);
+                        return;
+                    }
+                    if (tabIdx >= 0 && tabIdx < this.queryTabs.Count) {
+                        QueryTabModel qt = this.queryTabs[tabIdx];
+                        qt.savedFilePath = chosenPath;
+                        qt.title = MainWindow.ExtractFileNameOnly(chosenPath);
+                        qt.isDirty = false;
+                        this.RebuildQueryTabOptions();
+                    }
+                    string msg = "已保存 SQL 脚本 -> " + chosenPath;
+                    this.queryStatusLabel!.Text = msg;
+                    this.SetStatus(msg);
+                    Toast.Show(this.app, "已保存 " + MainWindow.ExtractFileNameOnly(chosenPath));
+                    this.app!.RequestRedraw();
+                });
             });
             return;
         }
 
-        string scriptDir = this.store.baseDir + "/scripts";
-        if (!Directory.Exists(scriptDir)) {
-            Directory.CreateDirectoryRecursive(scriptDir);
-        }
-        string fallbackPath = scriptDir + "/query_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
-        File.WriteAllText(fallbackPath, content);
-        if (cur != null) {
-            cur.savedFilePath = fallbackPath;
-            cur.isDirty = false;
-            this.RebuildQueryTabOptions();
-        }
-        string fbMsg = "已保存 SQL 脚本 -> " + fallbackPath;
-        this.queryStatusLabel!.Text = fbMsg;
-        this.SetStatus(fbMsg);
-        Toast.Show(this.app, "已保存 SQL 脚本");
-        this.app!.RequestRedraw();
+        string scriptDir = Path.Combine(this.store.baseDir, "scripts");
+        string fallbackPath = Path.Combine(scriptDir, "query_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql");
+        int fbTabIdx = this.activeQueryTabIdx;
+        this.workQueue.Submit(this.app!, () => {
+            if (!Directory.Exists(scriptDir)) {
+                Directory.CreateDirectoryRecursive(scriptDir);
+            }
+            ConnectionStore.AtomicWriteAllText(fallbackPath, content);
+        }, (Exception? ex) => {
+            if (ex != null) {
+                Toast.Show(this.app, "保存脚本失败: " + ex.Message);
+                return;
+            }
+            if (fbTabIdx >= 0 && fbTabIdx < this.queryTabs.Count) {
+                this.queryTabs[fbTabIdx].savedFilePath = fallbackPath;
+                this.queryTabs[fbTabIdx].isDirty = false;
+                this.RebuildQueryTabOptions();
+            }
+            string fbMsg = "已保存 SQL 脚本 -> " + fallbackPath;
+            this.queryStatusLabel!.Text = fbMsg;
+            this.SetStatus(fbMsg);
+            Toast.Show(this.app, "已保存 SQL 脚本");
+            this.app!.RequestRedraw();
+        });
     }
 
     void ExportResult(string fmt, DbResult? res, string baseName) {
@@ -413,16 +456,9 @@ public partial class MainWindow {
             return;
         }
         string safeName = baseName != null && baseName.Length > 0 ? baseName : "export";
-        string payload = "";
-        if (fmt == "csv") {
-            payload = DataExporter.ToCsv(res);
-        } else if (fmt == "json") {
-            payload = DataExporter.ToJson(res);
-        } else {
-            DbSession? sess = this.ActiveSession();
-            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-            payload = DataExporter.ToSqlInserts(res, safeName, prov);
-        }
+        DbSession? sess = this.ActiveSession();
+        int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
+        DbResult resSnap = res;
         int rowCount = res.RowCount();
         string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
 
@@ -434,32 +470,47 @@ public partial class MainWindow {
             FileDialogFilter fExt = new FileDialogFilter(fmt.ToUpper() + " 文件 (*." + fmt + ")");
             fExt.Add(fmt);
             opts.Filters.Add(fExt);
-            string content = payload;
-            string fmtUpper = fmt.ToUpper();
+            string fmtSnap = fmt;
             FileDialog.SaveFile(opts, (FileDialogResult r) => {
                 if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
-                File.WriteAllText(r.Path, content);
-                string doneMsg = "已导出 " + Convert.ToString(rowCount) + " 行 -> " + r.Path;
-                Toast.Show(this.app, "已导出 " + Convert.ToString(rowCount) + " 行 (" + fmtUpper + ")");
-                this.SetStatus(doneMsg);
-                if (this.queryStatusLabel != null) { this.queryStatusLabel!.Text = doneMsg; }
-                this.app!.RequestRedraw();
+                this.ExecuteExportResultToPath(fmtSnap, resSnap, safeName, prov, rowCount, r.Path);
             });
             return;
         }
 
-        string exportDir = this.store.baseDir + "/exports";
-        if (!Directory.Exists(exportDir)) {
-            Directory.CreateDirectoryRecursive(exportDir);
-        }
-        string path = exportDir + "/" + safeName + "_" + stamp + "." + fmt;
-        File.WriteAllText(path, payload);
-        string fbMsg = "已导出 " + Convert.ToString(rowCount) + " 行 -> " + path;
-        Toast.Show(this.app, "已导出 " + Convert.ToString(rowCount) + " 行 (" + fmt.ToUpper() + ")");
-        this.SetStatus(fbMsg);
-        if (this.queryStatusLabel != null) {
-            this.queryStatusLabel!.Text = fbMsg;
-        }
-        this.app!.RequestRedraw();
+        string exportDir = Path.Combine(this.store.baseDir, "exports");
+        string path = Path.Combine(exportDir, safeName + "_" + stamp + "." + fmt);
+        this.ExecuteExportResultToPath(fmt, resSnap, safeName, prov, rowCount, path);
+    }
+
+    void ExecuteExportResultToPath(string fmt, DbResult resSnap, string safeName, int prov, int rowCount, string targetPath) {
+        string fmtUpper = fmt.ToUpper();
+        this.SetStatus("正在后台导出 " + Convert.ToString(rowCount) + " 行 (" + fmtUpper + ") ...");
+        this.workQueue.Submit(this.app!, () => {
+            string payload = "";
+            if (fmt == "csv") {
+                payload = DataExporter.ToCsv(resSnap);
+            } else if (fmt == "json") {
+                payload = DataExporter.ToJson(resSnap);
+            } else {
+                payload = DataExporter.ToSqlInserts(resSnap, safeName, prov);
+            }
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            ConnectionStore.AtomicWriteAllText(targetPath, payload);
+        }, (Exception? ex) => {
+            if (ex != null) {
+                Toast.Show(this.app, "导出失败: " + ex.Message);
+                this.SetStatus("导出失败: " + ex.Message);
+                return;
+            }
+            string doneMsg = "已导出 " + Convert.ToString(rowCount) + " 行 -> " + targetPath;
+            Toast.Show(this.app, "已导出 " + Convert.ToString(rowCount) + " 行 (" + fmtUpper + ")");
+            this.SetStatus(doneMsg);
+            if (this.queryStatusLabel != null) { this.queryStatusLabel!.Text = doneMsg; }
+            this.app!.RequestRedraw();
+        });
     }
 }

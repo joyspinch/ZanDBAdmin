@@ -4,7 +4,7 @@ using System.Text;
 
 namespace ZanDBAdmin;
 
-// 高危 SQL 风险评估结果。
+// 高危 SQL / Redis 命令风险评估结果。
 [ThreadSafe]
 public class SqlRiskAssessment {
     public const int LevelSafe = 0;
@@ -23,10 +23,10 @@ public class SqlRiskAssessment {
     }
 }
 
-// 确定性环境护栏与高危 SQL 词法预拦截器（零 AI，纯状态机词法扫描）：
-// - 精确跳过单引号/双引号/反引号/方括号字面量以及 -- 行注释与 /* */ 块注释，绝不因字符串内含 WHERE 或 DROP 误判；
-// - 全局拦截无顶层 WHERE 的全表 UPDATE / DELETE 以及 DROP DATABASE / SCHEMA；
-// - 生产环境（colorTag == "prod"）额外拦截 DROP TABLE / TRUNCATE / ALTER TABLE ... DROP 等破坏性 DDL。
+// 确定性环境护栏与高危 SQL / Redis 词法预拦截器（零 AI，纯状态机词法扫描）：
+// - 精确跳过单引号/双引号/反引号/方括号、PostgreSQL $tag$...$tag$ dollar-quoted 字面量以及 -- / # 行注释与 /* */ 块注释；
+// - 全局拦截无顶层 WHERE 的全表 UPDATE / DELETE、DROP DATABASE / SCHEMA 以及 Redis FLUSHALL / FLUSHDB / SHUTDOWN；
+// - 生产环境（colorTag == "prod"）额外拦截 DROP TABLE/VIEW/INDEX、TRUNCATE、ALTER ... DROP、REPLACE/MERGE 以及 Redis CONFIG SET / DEBUG / SWAPDB / SCRIPT FLUSH。
 public class SqlSafetyGuard {
     public const string EnvNone = "";
     public const string EnvDev = "dev";
@@ -81,6 +81,53 @@ public class SqlSafetyGuard {
         if (idx == 2) { return SqlSafetyGuard.EnvStaging; }
         if (idx == 3) { return SqlSafetyGuard.EnvProd; }
         return SqlSafetyGuard.EnvNone;
+    }
+
+    public static SqlRiskAssessment AssessRedisCommand(string rawCmd, bool isProd) {
+        SqlRiskAssessment res = new SqlRiskAssessment();
+        if (rawCmd == null || rawCmd.Trim().Length == 0) { return res; }
+        List<string> args = DbSession.TokenizeRedisCommand(rawCmd.Trim());
+        if (args.Count == 0) { return res; }
+
+        string verb = args[0].ToUpper();
+        string sub = args.Count > 1 ? args[1].ToUpper() : "";
+        string reason = "";
+        int lvl = SqlRiskAssessment.LevelSafe;
+
+        if (verb == "FLUSHALL") {
+            lvl = SqlRiskAssessment.LevelCritical;
+            reason = "FLUSHALL 将立即清空整个 Redis 实例全部 DB (db0~db15) 的所有键值，不可恢复";
+        } else if (verb == "FLUSHDB") {
+            lvl = SqlRiskAssessment.LevelCritical;
+            reason = "FLUSHDB 将立即清空当前 Redis DB 内的全部键值，不可恢复";
+        } else if (verb == "SHUTDOWN") {
+            lvl = SqlRiskAssessment.LevelCritical;
+            reason = "SHUTDOWN 将远程关闭 Redis 服务端进程";
+        } else if (isProd) {
+            if (verb == "DEBUG" || verb == "SWAPDB") {
+                lvl = SqlRiskAssessment.LevelCritical;
+                reason = "生产环境执行 Redis " + verb + " 可能阻塞主事件循环或交换在线库数据";
+            } else if (verb == "CONFIG" && (sub == "SET" || sub == "REWRITE" || sub == "RESETSTAT")) {
+                lvl = SqlRiskAssessment.LevelHigh;
+                reason = "生产环境执行 Redis CONFIG " + sub + " 将在线变更服务端运行配置";
+            } else if (verb == "SCRIPT" && sub == "FLUSH") {
+                lvl = SqlRiskAssessment.LevelHigh;
+                reason = "生产环境执行 SCRIPT FLUSH 将清空所有已缓存 Lua 脚本 SHA";
+            } else if (verb == "KEYS" && (sub == "*" || sub.Length == 0)) {
+                lvl = SqlRiskAssessment.LevelHigh;
+                reason = "生产环境执行 KEYS * 全量扫描会阻塞 Redis 单线程主循环（建议改用 SCAN）";
+            }
+        }
+
+        if (lvl == SqlRiskAssessment.LevelSafe) { return res; }
+        res.level = lvl;
+        res.reasons.Add(reason);
+        res.flaggedSqls.Add(BrowseTabModel.TruncateUtf8(rawCmd.Trim().Replace("\r", " ").Replace("\n", " "), 140, "…"));
+        res.title = isProd ? "生产环境高危 Redis 命令拦截确认" : "高危 Redis 命令执行预拦截";
+        res.confirmVerb = isProd ? "我已核实生产影响，强制执行" : "确认无误，继续执行";
+        res.summary = (isProd ? "当前 Redis 连接标记为【生产环境】，" : "")
+            + "检测到高风险命令：\n\n• " + reason + "\n  命令: " + res.flaggedSqls[0];
+        return res;
     }
 
     public static SqlRiskAssessment AssessSql(string rawSql, bool isProd) {
@@ -141,11 +188,10 @@ public class SqlSafetyGuard {
 
         int verbIdx = 0;
         if (topWords[0] == "WITH") {
-            // 跳过顶层 CTE 头部：定位紧随括号块之后的顶层主动作词 (SELECT / UPDATE / DELETE / INSERT)
             verbIdx = -1;
             for (int i = 1; i < topWords.Count; i = i + 1) {
                 string w = topWords[i];
-                if (w == "DELETE" || w == "UPDATE" || w == "SELECT" || w == "INSERT") {
+                if (w == "DELETE" || w == "UPDATE" || w == "SELECT" || w == "INSERT" || w == "MERGE" || w == "REPLACE") {
                     verbIdx = i;
                     break;
                 }
@@ -195,10 +241,21 @@ public class SqlSafetyGuard {
         }
 
         if (verb == "ALTER" && isProd) {
-            if (SqlSafetyGuard.ContainsWordFrom(topWords, "DROP", verbIdx + 1)) {
-                reason = "生产环境执行 ALTER ... DROP 删除字段或约束";
+            if (SqlSafetyGuard.ContainsWordFrom(topWords, "DROP", verbIdx + 1)
+                || SqlSafetyGuard.ContainsWordFrom(topWords, "RENAME", verbIdx + 1)) {
+                reason = "生产环境执行 ALTER ... DROP / RENAME 变更表结构";
                 return SqlRiskAssessment.LevelHigh;
             }
+        }
+
+        if (verb == "REPLACE" && isProd) {
+            reason = "生产环境执行 REPLACE INTO 会在冲突时物理删除旧行再插入新行（可能级联触发外键删除）";
+            return SqlRiskAssessment.LevelHigh;
+        }
+
+        if (verb == "MERGE" && isProd) {
+            reason = "生产环境执行 MERGE INTO 批量合并写操作，请确认匹配条件";
+            return SqlRiskAssessment.LevelHigh;
         }
 
         return SqlRiskAssessment.LevelSafe;
@@ -211,7 +268,35 @@ public class SqlSafetyGuard {
         return false;
     }
 
-    // 扫描括号深度 == 0 的顶层 SQL 关键字（跳过单双引号、反引号、方括号、行注释与块注释）。
+    // 尝试匹配 PostgreSQL dollar-quoted 标签（$$ 或 $tag$）；匹配成功返回结束 `$` 之后的下标，否则返回 -1。
+    static int TryMatchPgDollarTag(string s, int pos, out string tag) {
+        tag = "";
+        int n = s.Length;
+        if (pos >= n || (s[pos] & 255) != 36) { return -1; }
+        int j = pos + 1;
+        if (j < n && (s[j] & 255) == 36) {
+            tag = "$$";
+            return j + 1;
+        }
+        if (j >= n) { return -1; }
+        int first = s[j] & 255;
+        bool okFirst = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95;
+        if (!okFirst) { return -1; }
+        j = j + 1;
+        while (j < n) {
+            int ch = s[j] & 255;
+            if (ch == 36) {
+                tag = s.Substring(pos, j - pos + 1);
+                return j + 1;
+            }
+            bool ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+            if (!ok) { return -1; }
+            j = j + 1;
+        }
+        return -1;
+    }
+
+    // 扫描括号深度 == 0 的顶层 SQL 关键字（跳过单双引号、反引号、方括号、PG $tag$ 字面量、行注释与块注释）。
     static void ScanTopLevelWords(string sql, List<string> outWords) {
         int n = sql.Length;
         int i = 0;
@@ -240,6 +325,16 @@ public class SqlSafetyGuard {
                 }
                 i = i + 2;
                 continue;
+            }
+            // PostgreSQL $$...$$ / $tag$...$tag$ 字面量
+            if (c == 36) {
+                string dTag = "";
+                int afterOpen = SqlSafetyGuard.TryMatchPgDollarTag(sql, i, out dTag);
+                if (afterOpen > i && dTag.Length >= 2) {
+                    int closePos = sql.IndexOf(dTag, afterOpen);
+                    i = closePos >= 0 ? (closePos + dTag.Length) : n;
+                    continue;
+                }
             }
             // '单引号' / "双引号" / `反引号`
             if (c == 39 || c == 34 || c == 96) {

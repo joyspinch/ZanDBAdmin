@@ -33,6 +33,13 @@ public class WorkbenchKeyRouter : IKeyRouter {
 
     public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
         if (this.win == null) { return false; }
+        if (this.win.HasActiveModal()) {
+            if (keyCode == 27 && mods == 0) {
+                this.win.DismissActiveModalByEscape();
+                return true;
+            }
+            return false;
+        }
         bool hasCtrl = (mods & 1) != 0;
         bool hasCmd = (mods & 8) != 0;
         bool hasPrimary = hasCtrl || hasCmd;
@@ -187,10 +194,10 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + R：刷新当前表数据或元数据
+        // Cmd/Ctrl + R：刷新当前表数据（带未提交草稿保护）或元数据
         if (keyCode == 82 || keyCode == 114) {
             if (this.win.ActiveWorkspaceTabIndex() == 0) {
-                this.win.LoadActiveTableRows();
+                this.win.ReloadActiveTableRowsInteractive();
             } else {
                 this.win.RefreshActiveSchema();
             }

@@ -4,7 +4,7 @@ using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关与每页行数）。
+// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关与 1~50000 自定义每页行数，采用原子替换落盘）。
 [ThreadSafe]
 public class UiPrefsStore {
     public string skinName = "obsidian";
@@ -16,20 +16,22 @@ public class UiPrefsStore {
     public static UiPrefsStore Load(string baseDir) {
         UiPrefsStore p = new UiPrefsStore();
         if (baseDir == null || baseDir.Length == 0) { return p; }
-        string path = baseDir + "/ui_prefs.json";
+        string path = Path.Combine(baseDir, "ui_prefs.json");
         if (!File.Exists(path)) { return p; }
         try {
-            JsonValue doc = JsonValue.Parse(File.ReadAllText(path));
+            JsonValue? doc = JsonValue.Parse(File.ReadAllText(path));
             if (doc != null && doc.IsObject()) {
                 string s = doc.Str("skinName", "obsidian");
                 if (s != null && s.Length > 0) { p.skinName = s; }
                 p.inspectorOpen = doc.Bool("inspectorOpen", true);
                 int ps = doc.Int("pageSize", 100);
-                if (ps == 50 || ps == 100 || ps == 200 || ps == 500) {
+                if (ps >= 1 && ps <= 50000) {
                     p.pageSize = ps;
                 }
             }
-        } catch (Exception e) { }
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("load_ui_prefs", ex, false);
+        }
         return p;
     }
 
@@ -39,11 +41,14 @@ public class UiPrefsStore {
             if (!Directory.Exists(baseDir)) {
                 Directory.CreateDirectoryRecursive(baseDir);
             }
+            int clampedPageSize = this.pageSize >= 1 ? (this.pageSize <= 50000 ? this.pageSize : 50000) : 100;
             JsonValue doc = JsonValue.NewObject();
             doc.PutStr("skinName", this.skinName != null && this.skinName.Length > 0 ? this.skinName : "obsidian");
             doc.PutBool("inspectorOpen", this.inspectorOpen);
-            doc.PutInt("pageSize", this.pageSize > 0 ? this.pageSize : 100);
-            File.WriteAllText(baseDir + "/ui_prefs.json", JsonSerializer.SerializePretty(doc));
-        } catch (Exception e) { }
+            doc.PutInt("pageSize", (long)clampedPageSize);
+            ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "ui_prefs.json"), JsonSerializer.SerializePretty(doc));
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("save_ui_prefs", ex, false);
+        }
     }
 }

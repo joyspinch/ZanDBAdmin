@@ -416,7 +416,7 @@ public partial class MainWindow {
         this.btnSideConnect!.AddClass("db-no-shrink");
         this.btnSideConnect!.SetShown(false);
         this.btnSideConnect!.Click.Add(() => {
-            ConnectionProfile tp = this.ResolveTargetProfile();
+            ConnectionProfile? tp = this.ResolveTargetProfile();
             if (tp != null) { this.ConnectProfile(tp); }
         });
         this.btnSideEditConn = new Button("连接配置").Ghost().Small();
@@ -846,6 +846,16 @@ public partial class MainWindow {
         int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
         string tname = tableName != null && tableName.Length > 0 ? tableName : "result_table";
         return DataExporter.ToSqlInserts(one, tname, prov).Trim();
+    }
+
+    public bool HasActiveModal() {
+        return this.activeModal != null;
+    }
+
+    public void DismissActiveModalByEscape() {
+        this.pendingConfirmAction = null;
+        this.CloseActiveModal();
+        if (this.app != null) { this.app!.RequestRedraw(); }
     }
 
     void CloseActiveModal() {

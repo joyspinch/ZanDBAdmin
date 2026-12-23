@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Zan.Data;
 using Zan.Gui;
 using Zan.Gui.DataTable;
@@ -226,10 +227,17 @@ public class ImportDataDialog {
             this.app.RequestRedraw();
             return;
         }
+        long byteSize = 0L;
         try {
-            this.rawContent = File.ReadAllText(path);
+            byteSize = File.GetSize64(path);
         } catch (Exception ex) {
-            this.statusLabel!.Text = "读取文件失败: " + ex.Message;
+            this.statusLabel!.Text = "读取文件信息失败: " + ex.Message;
+            this.app.RequestRedraw();
+            return;
+        }
+        // 保护桌面内存：单次可视化导入向导限制 64 MB 以内文件，避免超大原始文件一次性撑爆内存
+        if (byteSize > 67108864L) {
+            this.statusLabel!.Text = "文件体积过大（" + Convert.ToString(byteSize / 1048576L) + " MB > 64 MB 上限），请拆分文件或使用数据库原生批量导入工具。";
             this.app.RequestRedraw();
             return;
         }
@@ -242,7 +250,24 @@ public class ImportDataDialog {
                 if (stem.Length > 0) { this.targetTableInput!.SetText(stem); }
             }
         }
-        this.ReparsePreview();
+
+        this.importBtn!.Disabled.Set(true);
+        this.statusLabel!.Text = "正在后台读取并解析文件 (" + Convert.ToString(byteSize / 1024L) + " KB) ...";
+        this.app.RequestRedraw();
+
+        string targetPath = path;
+        string loadedText = "";
+        this.workQueue.Submit(this.app, () => {
+            loadedText = File.ReadAllText(targetPath);
+        }, (Exception? ex) => {
+            if (ex != null) {
+                this.statusLabel!.Text = "读取文件失败: " + ex.Message;
+                this.app.RequestRedraw();
+                return;
+            }
+            this.rawContent = loadedText;
+            this.ReparsePreview();
+        });
     }
 
     void LoadFromClipboard() {
@@ -264,12 +289,25 @@ public class ImportDataDialog {
         string name = cut >= 0 ? filePath.Substring(cut + 1, filePath.Length - cut - 1) : filePath;
         int dot = name.LastIndexOf(".");
         if (dot > 0) { name = name.Substring(0, dot); }
-        string outStr = "";
+        StringBuilder sb = new StringBuilder();
+        int chunkStart = -1;
         for (int i = 0; i < name.Length; i = i + 1) {
             int c = name[i] & 255;
             bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
-            outStr = outStr + (ok ? name.Substring(i, 1) : "_");
+            if (ok) {
+                if (chunkStart < 0) { chunkStart = i; }
+            } else {
+                if (chunkStart >= 0) {
+                    sb.Append(name.Substring(chunkStart, i - chunkStart));
+                    chunkStart = -1;
+                }
+                sb.Append("_");
+            }
         }
+        if (chunkStart >= 0) {
+            sb.Append(name.Substring(chunkStart, name.Length - chunkStart));
+        }
+        string outStr = sb.ToString();
         if (outStr.Length > 0 && (outStr[0] & 255) >= 48 && (outStr[0] & 255) <= 57) {
             outStr = "t_" + outStr;
         }
@@ -291,70 +329,82 @@ public class ImportDataDialog {
             return;
         }
         bool asJson = this.ShouldParseAsJson();
+        bool hasHdr = this.headerCheck!.IsChecked();
         this.headerCheck!.SetShown(!asJson);
+        string rawSnap = this.rawContent;
+
+        this.importBtn!.Disabled.Set(true);
+        this.statusLabel!.Text = "正在解析预览结构...";
+        this.app.RequestRedraw();
 
         string err = "";
-        DbResult res = asJson
-            ? DataImporter.ParseJsonToResult(this.rawContent, out err)
-            : DataImporter.ParseCsvToResult(this.rawContent, this.headerCheck!.IsChecked(), out err);
-
-        this.previewGridHost!.RemoveChildren(this.previewGridHost!.SnapshotChildren(), null);
-        if (err.Length > 0 || res == null || res.ColumnCount() == 0) {
-            this.parsedResult = null;
-            this.importBtn!.Disabled.Set(true);
-            this.previewMetaLabel!.Text = "解析失败";
-            string errDetail = "解析错误: " + (err.Length > 0 ? err : "未识别到有效列");
-            this.statusLabel!.Text = errDetail;
-            Empty failEmp = new Empty("数据解析未通过");
-            failEmp.Description(errDetail);
-            failEmp.WithIcon("x");
-            this.previewGridHost!.Add(failEmp);
-            this.app.RequestRedraw();
-            return;
-        }
-
-        this.parsedResult = res;
-        this.importBtn!.Disabled.Set(res.RowCount() == 0);
-        int totalRows = res.RowCount();
-        int totalCols = res.ColumnCount();
-        int showRows = totalRows < 20 ? totalRows : 20;
-
-        DbResult preview = new DbResult();
-        preview.SetColumnCount(totalCols);
-        for (int c = 0; c < totalCols; c = c + 1) {
-            preview.AddColumnName(res.GetColumnName(c));
-        }
-        for (int r = 0; r < showRows; r = r + 1) {
-            List<string> vals = new List<string>();
-            List<bool> nulls = new List<bool>();
-            for (int c = 0; c < totalCols; c = c + 1) {
-                bool isN = res.IsNull(r, c);
-                nulls.Add(isN);
-                vals.Add(isN ? "" : res.GetString(r, c));
+        DbResult? res = null;
+        this.workQueue.Submit(this.app, () => {
+            res = asJson
+                ? DataImporter.ParseJsonToResult(rawSnap, out err)
+                : DataImporter.ParseCsvToResult(rawSnap, hasHdr, out err);
+        }, (Exception? ex) => {
+            if (ex != null) {
+                err = ex.Message;
             }
-            preview.AddRowNulls(vals, nulls);
-        }
+            this.previewGridHost!.RemoveChildren(this.previewGridHost!.SnapshotChildren(), null);
+            if (err.Length > 0 || res == null || res.ColumnCount() == 0) {
+                this.parsedResult = null;
+                this.importBtn!.Disabled.Set(true);
+                this.previewMetaLabel!.Text = "解析失败";
+                string errDetail = "解析错误: " + (err.Length > 0 ? err : "未识别到有效列");
+                this.statusLabel!.Text = errDetail;
+                Empty failEmp = new Empty("数据解析未通过");
+                failEmp.Description(errDetail);
+                failEmp.WithIcon("x");
+                this.previewGridHost!.Add(failEmp);
+                this.app.RequestRedraw();
+                return;
+            }
 
-        List<DataColumn> cols = DbResultRowSource.BuildColumns(preview, false);
-        DbResultRowSource src = new DbResultRowSource(preview);
-        DataTableState st = new DataTableState();
-        st.TitleRowHeight = 28;
-        st.showRowNum = true;
-        st.showSelect = false;
-        st.striped = true;
-        st.showStatusBar = false;
-        st.ScaleDefaultWidths = true;
+            this.parsedResult = res;
+            this.importBtn!.Disabled.Set(res.RowCount() == 0);
+            int totalRows = res.RowCount();
+            int totalCols = res.ColumnCount();
+            int showRows = totalRows < 20 ? totalRows : 20;
 
-        DataTableControl grid = new DataTableControl(cols, src, st);
-        grid.RowHeightPx = 26;
-        grid.Grow();
-        this.previewGridHost!.Add(grid);
+            DbResult preview = new DbResult();
+            preview.SetColumnCount(totalCols);
+            for (int c = 0; c < totalCols; c = c + 1) {
+                preview.AddColumnName(res.GetColumnName(c));
+            }
+            for (int r = 0; r < showRows; r = r + 1) {
+                List<string> vals = new List<string>();
+                List<bool> nulls = new List<bool>();
+                for (int c = 0; c < totalCols; c = c + 1) {
+                    bool isN = res.IsNull(r, c);
+                    nulls.Add(isN);
+                    vals.Add(isN ? "" : res.GetString(r, c));
+                }
+                preview.AddRowNulls(vals, nulls);
+            }
 
-        this.previewMetaLabel!.Text = "解析成功 (" + (asJson ? "JSON" : "CSV/TSV") + ")：共 "
-            + Convert.ToString(totalRows) + " 行 × " + Convert.ToString(totalCols)
-            + " 列（下方展示前 " + Convert.ToString(showRows) + " 行）";
-        this.statusLabel!.Text = "核对预览无误后点击“开始导入”。";
-        this.app.RequestRedraw();
+            List<DataColumn> cols = DbResultRowSource.BuildColumns(preview, false);
+            DbResultRowSource src = new DbResultRowSource(preview);
+            DataTableState st = new DataTableState();
+            st.TitleRowHeight = 28;
+            st.showRowNum = true;
+            st.showSelect = false;
+            st.striped = true;
+            st.showStatusBar = false;
+            st.ScaleDefaultWidths = true;
+
+            DataTableControl grid = new DataTableControl(cols, src, st);
+            grid.RowHeightPx = 26;
+            grid.Grow();
+            this.previewGridHost!.Add(grid);
+
+            this.previewMetaLabel!.Text = "解析成功 (" + (asJson ? "JSON" : "CSV/TSV") + ")：共 "
+                + Convert.ToString(totalRows) + " 行 × " + Convert.ToString(totalCols)
+                + " 列（下方展示前 " + Convert.ToString(showRows) + " 行）";
+            this.statusLabel!.Text = "核对预览无误后点击“开始导入”。";
+            this.app.RequestRedraw();
+        });
     }
 
     void ExecuteImport() {

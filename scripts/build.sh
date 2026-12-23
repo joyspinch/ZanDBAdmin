@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ZAN_LANG_DIR="${ZAN_LANG_DIR:-$ROOT_DIR/../zan-lang}"
 ZANC="${ZANC:-$ZAN_LANG_DIR/build/zanc}"
-PKG_DIR="${PKG_DIR:-$ROOT_DIR/../zan-packages-split}"
+PKG_DIR="${PKG_DIR:-${ZAN_PKG_DIR:-$ROOT_DIR/../zan-packages-split}}"
 OUT_DIR="$ROOT_DIR/build"
 
 # 自动探测 LLVM lib & bin（兼容 ~/.homebrew / /opt/homebrew / CMakeCache）

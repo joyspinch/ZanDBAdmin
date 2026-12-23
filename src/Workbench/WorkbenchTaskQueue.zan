@@ -1,39 +1,45 @@
 using System;
 using Zan.Gui;
+using Zan.Gui.Tasks;
 
 namespace ZanDBAdmin;
 
-// 主线程帧间确定性调度队列：
-// 先让当前帧完成“执行中 / 连接中”状态绘制，再在下一事件循环节拍于主线程执行数据库 I/O 与界面更新，
-// 从根源上杜绝后台工作线程与 60FPS UI 渲染线程并发 retain/release 非原子引用计数对象（App、闭包捕获盒、string、DbResult）。
+// 后台异步工作线程调度队列（基于 Zan.Gui.Tasks.UiWorkQueue）：
+// - 所有数据库网络/磁盘 I/O、元数据扫描、导入导出与跨库迁移在独立后台工作线程串行执行（空闲自动释放线程），保持 UI 线程 60Hz 无阻塞响应；
+// - 主工作队列（workQueue）与中断控制队列（cancelQueue）物理分离，确保慢查询执行期间 UI 仍可即时响应「停止」（Cmd/Ctrl+.）并发出中断指令；
+// - 完成回调经 App.TryPost 封送回 UI 主线程执行，异常同步记入 DbAdminDiagnostics 诊断轨迹。
+[ThreadSafe]
 public class WorkbenchTaskQueue {
+    UiWorkQueue queue = new UiWorkQueue();
+
     public WorkbenchTaskQueue() { }
 
-    public void Submit(App owner, Action work, Action<Exception> completed) {
+    public void Submit(App? owner, Action work, Action<Exception?>? completed) {
         if (work == null) { return; }
         if (owner != null) {
-            bool posted = owner.TryPost(() => {
-                Exception? failure = null;
-                try {
-                    work();
-                } catch (Exception ex) {
-                    failure = ex;
+            this.queue.Submit(owner, () => {
+                work();
+            }, (Exception? failure) => {
+                if (failure != null) {
+                    DbAdminDiagnostics.RecordException("workbench_task", failure, false);
                 }
                 if (completed != null) {
                     try {
                         completed(failure);
                     } catch (Exception uiEx) {
-                        Console.WriteLine("[WorkbenchTaskQueue] completed threw: " + uiEx.Message);
+                        DbAdminDiagnostics.RecordException("workbench_ui_callback", uiEx, false);
                     }
                 }
             });
-            if (posted) { return; }
+            return;
         }
+
         Exception? err = null;
         try {
             work();
         } catch (Exception ex) {
             err = ex;
+            DbAdminDiagnostics.RecordException("workbench_sync_task", ex, false);
         }
         if (completed != null) {
             completed(err);

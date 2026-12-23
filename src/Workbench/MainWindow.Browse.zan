@@ -116,10 +116,12 @@ public partial class MainWindow {
         this.whereInput!.Grow();
         this.whereInput!.Change.Add(() => { this.SaveCurrentBrowseTabUiState(); });
         this.whereInput!.Submit.Add(() => {
-            this.SyncCustomPageSizeFromInput();
-            this.browsePage = 0;
-            this.SyncPagerPage(1);
-            this.LoadActiveTableRows();
+            this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "重新筛选", null, () => {
+                this.SyncCustomPageSizeFromInput();
+                this.browsePage = 0;
+                this.SyncPagerPage(1);
+                this.LoadActiveTableRows();
+            });
         });
 
         this.browseSortColNames.Clear();
@@ -137,21 +139,25 @@ public partial class MainWindow {
         this.btnBrowseSortDir!.SetShown(false);
         this.btnBrowseSortDir!.Tip = "点击切换服务端排序方向（ASC / DESC）";
         this.btnBrowseSortDir!.Click.Add(() => {
-            this.browseSortDesc = !this.browseSortDesc;
-            this.SyncBrowseSortDirUi();
-            this.browsePage = 0;
-            this.SyncPagerPage(1);
-            this.SaveCurrentBrowseTabUiState();
-            this.LoadActiveTableRows();
+            this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "切换排序", null, () => {
+                this.browseSortDesc = !this.browseSortDesc;
+                this.SyncBrowseSortDirUi();
+                this.browsePage = 0;
+                this.SyncPagerPage(1);
+                this.SaveCurrentBrowseTabUiState();
+                this.LoadActiveTableRows();
+            });
         });
 
         this.btnBrowseRun = new Button("筛选").Primary().Small();
         this.btnBrowseRun!.AddClass("db-no-shrink");
         this.btnBrowseRun!.Click.Add(() => {
-            this.SyncCustomPageSizeFromInput();
-            this.browsePage = 0;
-            this.SyncPagerPage(1);
-            this.LoadActiveTableRows();
+            this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "执行筛选", null, () => {
+                this.SyncCustomPageSizeFromInput();
+                this.browsePage = 0;
+                this.SyncPagerPage(1);
+                this.LoadActiveTableRows();
+            });
         });
 
         Button btnResetFilter = new Button("重置").Ghost().Small();
@@ -162,8 +168,7 @@ public partial class MainWindow {
         btnReloadRows.AddClass("db-no-shrink");
         btnReloadRows.Tip = "Cmd/Ctrl+R 重新加载当前表标签页数据";
         btnReloadRows.Click.Add(() => {
-            this.SyncCustomPageSizeFromInput();
-            this.LoadActiveTableRows();
+            this.ReloadActiveTableRowsInteractive();
         });
 
         this.btnColQuickFilter = new Button("列快筛").Ghost().Small();
@@ -407,9 +412,14 @@ public partial class MainWindow {
             int nextP = this.browsePager!.CurrentPage() - 1;
             if (nextP < 0) { nextP = 0; }
             if (nextP != this.browsePage) {
-                this.browsePage = nextP;
-                this.SaveCurrentBrowseTabUiState();
-                this.LoadActiveTableRows();
+                int prevPageOneBased = this.browsePage + 1;
+                this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "翻页", () => {
+                    this.SyncPagerPage(prevPageOneBased);
+                }, () => {
+                    this.browsePage = nextP;
+                    this.SaveCurrentBrowseTabUiState();
+                    this.LoadActiveTableRows();
+                });
             }
         });
 
@@ -444,13 +454,31 @@ public partial class MainWindow {
         return this.browseSortColNames[idx];
     }
 
+    public void ReloadActiveTableRowsInteractive() {
+        this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "刷新数据", null, () => {
+            this.SyncCustomPageSizeFromInput();
+            this.LoadActiveTableRows();
+        });
+    }
+
     void OnBrowseSortChanged() {
         if (this.suppressFilterUi) { return; }
-        this.SyncBrowseSortDirUi();
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.SaveCurrentBrowseTabUiState();
-        this.LoadActiveTableRows();
+        BrowseTabModel? cur = this.CurrentBrowseTab();
+        int prevSortIdx = cur != null ? cur.sortColIdx : 0;
+        this.RunWithBrowseTabDraftGuard(cur, "切换排序列", () => {
+            if (this.browseSortColSelect != null) {
+                this.suppressFilterUi = true;
+                this.browseSortColSelect!.SetIndex(prevSortIdx >= 0 && prevSortIdx < this.browseSortColNames.Count ? prevSortIdx : 0);
+                this.SyncBrowseSortDirUi();
+                this.suppressFilterUi = false;
+            }
+        }, () => {
+            this.SyncBrowseSortDirUi();
+            this.browsePage = 0;
+            this.SyncPagerPage(1);
+            this.SaveCurrentBrowseTabUiState();
+            this.LoadActiveTableRows();
+        });
     }
 
     void ApplyQuickServerSort(string colName, bool desc) {
@@ -460,15 +488,17 @@ public partial class MainWindow {
             if (this.browseSortColNames[i] == colName) { found = i; break; }
         }
         if (found <= 0) { return; }
-        this.suppressFilterUi = true;
-        this.browseSortColSelect!.SetIndex(found);
-        this.browseSortDesc = desc;
-        this.SyncBrowseSortDirUi();
-        this.suppressFilterUi = false;
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.SaveCurrentBrowseTabUiState();
-        this.LoadActiveTableRows();
+        this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "执行服务端排序", null, () => {
+            this.suppressFilterUi = true;
+            this.browseSortColSelect!.SetIndex(found);
+            this.browseSortDesc = desc;
+            this.SyncBrowseSortDirUi();
+            this.suppressFilterUi = false;
+            this.browsePage = 0;
+            this.SyncPagerPage(1);
+            this.SaveCurrentBrowseTabUiState();
+            this.LoadActiveTableRows();
+        });
     }
 
     bool SyncCustomPageSizeFromInput() {
@@ -500,15 +530,21 @@ public partial class MainWindow {
     }
 
     void ApplyCustomPageSize() {
-        if (this.SyncCustomPageSizeFromInput()) {
-            this.browsePage = 0;
-            this.SyncPagerTotals(this.browseTotalRows, 1);
-            this.SaveCurrentBrowseTabUiState();
-            Toast.Show(this.app, "已设置每页显示 " + Convert.ToString(this.browsePageSize) + " 行");
-            this.LoadActiveTableRows();
-        } else {
-            this.LoadActiveTableRows();
-        }
+        this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "修改每页行数", () => {
+            if (this.pageSizeInput != null) {
+                this.pageSizeInput!.SetText(Convert.ToString(this.browsePageSize));
+            }
+        }, () => {
+            if (this.SyncCustomPageSizeFromInput()) {
+                this.browsePage = 0;
+                this.SyncPagerTotals(this.browseTotalRows, 1);
+                this.SaveCurrentBrowseTabUiState();
+                Toast.Show(this.app, "已设置每页显示 " + Convert.ToString(this.browsePageSize) + " 行");
+                this.LoadActiveTableRows();
+            } else {
+                this.LoadActiveTableRows();
+            }
+        });
     }
 
     // ---- Navicat 风格多数据表独立标签页管理 ----
@@ -569,6 +605,22 @@ public partial class MainWindow {
 
     void CloseBrowseTabAt(int idx) {
         if (idx < 0 || idx >= this.browseTabs.Count) { return; }
+        BrowseTabModel target = this.browseTabs[idx];
+        this.RunWithBrowseTabDraftGuard(target, "关闭标签页", () => {
+            this.RebuildBrowseTabStrip();
+        }, () => {
+            int curIdx = -1;
+            for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+                if (this.browseTabs[i] == target) { curIdx = i; break; }
+            }
+            if (curIdx >= 0) {
+                this.ForceCloseBrowseTabAt(curIdx);
+            }
+        });
+    }
+
+    void ForceCloseBrowseTabAt(int idx) {
+        if (idx < 0 || idx >= this.browseTabs.Count) { return; }
         this.SaveCurrentBrowseTabUiState();
         this.browseTabs.RemoveAt(idx);
         if (this.browseTabs.Count == 0) {
@@ -597,27 +649,39 @@ public partial class MainWindow {
     void CloseOtherBrowseTabs() {
         BrowseTabModel? keep = this.CurrentBrowseTab();
         if (keep == null) { return; }
-        this.SaveCurrentBrowseTabUiState();
-        this.browseTabs.Clear();
-        this.browseTabs.Add(keep);
-        this.activeBrowseTabIdx = 0;
-        this.RebuildBrowseTabStrip();
-        this.app!.RequestRedraw();
+        List<BrowseTabModel> others = new List<BrowseTabModel>();
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            if (this.browseTabs[i] != keep) { others.Add(this.browseTabs[i]); }
+        }
+        this.RunWithBrowseTabsAndTxGuard(others, 0, "关闭其他标签页", null, () => {
+            this.SaveCurrentBrowseTabUiState();
+            this.browseTabs.Clear();
+            this.browseTabs.Add(keep);
+            this.activeBrowseTabIdx = 0;
+            this.RebuildBrowseTabStrip();
+            this.app!.RequestRedraw();
+        });
     }
 
     void CloseAllBrowseTabs() {
-        this.browseTabs.Clear();
-        this.activeBrowseTabIdx = -1;
-        this.activeTableName = "";
-        this.activeObjectIsView = false;
-        this.lastBrowseResult = null;
-        this.browseRowSource = null;
-        this.dataGridState = null;
-        this.ClearHost(this.dataGridHost!);
-        this.RebuildBrowseTabStrip();
-        this.SyncBrowseEmptyState();
-        this.RebuildObjectTree();
-        this.app!.RequestRedraw();
+        List<BrowseTabModel> allTabs = new List<BrowseTabModel>();
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            allTabs.Add(this.browseTabs[i]);
+        }
+        this.RunWithBrowseTabsAndTxGuard(allTabs, 0, "关闭全部表标签页", null, () => {
+            this.browseTabs.Clear();
+            this.activeBrowseTabIdx = -1;
+            this.activeTableName = "";
+            this.activeObjectIsView = false;
+            this.lastBrowseResult = null;
+            this.browseRowSource = null;
+            this.dataGridState = null;
+            this.ClearHost(this.dataGridHost!);
+            this.RebuildBrowseTabStrip();
+            this.SyncBrowseEmptyState();
+            this.RebuildObjectTree();
+            this.app!.RequestRedraw();
+        });
     }
 
     void CloseBrowseTabsForConnection(string connId) {
@@ -772,7 +836,7 @@ public partial class MainWindow {
     void SelectFirstAvailableTable() {
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || sess.catalog == null) {
-            ConnectionProfile tp = this.ResolveTargetProfile();
+            ConnectionProfile? tp = this.ResolveTargetProfile();
             if (tp != null) { this.ConnectProfile(tp); }
             else { this.OpenNewConnectionDialog(); }
             return;
@@ -911,55 +975,59 @@ public partial class MainWindow {
     }
 
     void ApplyQuickCellFilter(string colName, string opCode, string val) {
-        int foundCol = 0;
-        for (int i = 1; i < this.filterColNames.Count; i = i + 1) {
-            if (this.filterColNames[i] == colName) { foundCol = i; break; }
-        }
-        int foundOp = 0;
-        for (int j = 0; j < this.filterOpCodes.Count; j = j + 1) {
-            if (this.filterOpCodes[j] == opCode) { foundOp = j; break; }
-        }
-        this.suppressFilterUi = true;
-        if (foundCol > 0) {
-            this.filterColSelect!.SetIndex(foundCol);
-            this.filterOpSelect!.SetIndex(foundOp);
-            this.filterOpSelect!.SetShown(true);
-            bool unary = opCode == "IS NULL" || opCode == "IS NOT NULL";
-            this.whereInput!.SetText(unary ? "" : val);
-            this.whereInput!.Disabled.Set(unary);
-        } else {
-            DbSession? sess = this.ActiveSession();
-            int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-            this.filterColSelect!.SetIndex(0);
-            this.filterOpSelect!.SetShown(false);
-            this.whereInput!.Disabled.Set(false);
-            this.whereInput!.SetText(CrudEngine.BuildVisualFilterClause(prov, colName, opCode, val));
-        }
-        this.suppressFilterUi = false;
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.SaveCurrentBrowseTabUiState();
-        this.LoadActiveTableRows();
+        this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "按单元格筛选", null, () => {
+            int foundCol = 0;
+            for (int i = 1; i < this.filterColNames.Count; i = i + 1) {
+                if (this.filterColNames[i] == colName) { foundCol = i; break; }
+            }
+            int foundOp = 0;
+            for (int j = 0; j < this.filterOpCodes.Count; j = j + 1) {
+                if (this.filterOpCodes[j] == opCode) { foundOp = j; break; }
+            }
+            this.suppressFilterUi = true;
+            if (foundCol > 0) {
+                this.filterColSelect!.SetIndex(foundCol);
+                this.filterOpSelect!.SetIndex(foundOp);
+                this.filterOpSelect!.SetShown(true);
+                bool unary = opCode == "IS NULL" || opCode == "IS NOT NULL";
+                this.whereInput!.SetText(unary ? "" : val);
+                this.whereInput!.Disabled.Set(unary);
+            } else {
+                DbSession? sess = this.ActiveSession();
+                int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
+                this.filterColSelect!.SetIndex(0);
+                this.filterOpSelect!.SetShown(false);
+                this.whereInput!.Disabled.Set(false);
+                this.whereInput!.SetText(CrudEngine.BuildVisualFilterClause(prov, colName, opCode, val));
+            }
+            this.suppressFilterUi = false;
+            this.browsePage = 0;
+            this.SyncPagerPage(1);
+            this.SaveCurrentBrowseTabUiState();
+            this.LoadActiveTableRows();
+        });
     }
 
     void ResetBrowseFilter() {
-        this.suppressFilterUi = true;
-        this.filterColSelect!.SetIndex(0);
-        this.filterOpSelect!.SetIndex(0);
-        this.filterOpSelect!.SetShown(false);
-        if (this.browseSortColSelect != null) {
-            this.browseSortColSelect!.SetIndex(0);
-        }
-        this.browseSortDesc = false;
-        this.SyncBrowseSortDirUi();
-        this.whereInput!.Disabled.Set(false);
-        this.whereInput!.SetText("");
-        this.whereInput!.hint = "输入 WHERE 条件（如 status = 'paid'），回车立即筛选";
-        this.suppressFilterUi = false;
-        this.browsePage = 0;
-        this.SyncPagerPage(1);
-        this.SaveCurrentBrowseTabUiState();
-        this.LoadActiveTableRows();
+        this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "重置筛选", null, () => {
+            this.suppressFilterUi = true;
+            this.filterColSelect!.SetIndex(0);
+            this.filterOpSelect!.SetIndex(0);
+            this.filterOpSelect!.SetShown(false);
+            if (this.browseSortColSelect != null) {
+                this.browseSortColSelect!.SetIndex(0);
+            }
+            this.browseSortDesc = false;
+            this.SyncBrowseSortDirUi();
+            this.whereInput!.Disabled.Set(false);
+            this.whereInput!.SetText("");
+            this.whereInput!.hint = "输入 WHERE 条件（如 status = 'paid'），回车立即筛选";
+            this.suppressFilterUi = false;
+            this.browsePage = 0;
+            this.SyncPagerPage(1);
+            this.SaveCurrentBrowseTabUiState();
+            this.LoadActiveTableRows();
+        });
     }
 
     void ToggleInlineColumnFilterRow() {

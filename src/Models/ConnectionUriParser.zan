@@ -297,18 +297,21 @@ public class ConnectionUriParser {
 
     static string PercentEncodeAuth(string s) {
         if (s == null || s.Length == 0) { return ""; }
-        StringBuilder sb = new StringBuilder();
+        byte[] buf = new byte[s.Length * 3];
         string hex = "0123456789ABCDEF";
+        int w = 0;
         for (int i = 0; i < s.Length; i = i + 1) {
             int c = s[i] & 255;
             if (c == 64 || c == 58 || c == 47 || c == 63 || c == 37 || c == 32) {
-                sb.Append("%");
-                sb.Append(hex.Substring((c >> 4) & 15, 1));
-                sb.Append(hex.Substring(c & 15, 1));
+                buf[w] = (byte)37;
+                buf[w + 1] = hex[(c >> 4) & 15];
+                buf[w + 2] = hex[c & 15];
+                w = w + 3;
             } else {
-                sb.Append(s.Substring(i, 1));
+                buf[w] = (byte)c;
+                w = w + 1;
             }
         }
-        return sb.ToString();
+        return buf.ToStr(0, w);
     }
 }

@@ -2,10 +2,16 @@ name = "ZanDBAdmin"
 version = "0.2.0"
 
 [dependencies]
+Zan.Account = { version = "^1.0.0", source = "github:joyspinch/zan-account#main" }
+Zan.AppUpdate = { version = "^1.0.0", source = "github:joyspinch/zan-app-update#main" }
+Zan.Commercial = { version = "^1.0.0", source = "github:joyspinch/zan-commercial#main" }
 Zan.Data = { version = "^1.0.0", source = "github:joyspinch/zan-data#main" }
 Zan.Diagnostics = { version = "^1.1.0", source = "github:joyspinch/zan-diagnostics#main" }
 Zan.Gui = { version = "^1.0.0", source = "github:joyspinch/zan-gui#main" }
 Zan.Gui.DataTable = { version = "^1.0.0", source = "github:joyspinch/zan-gui-datatable#main" }
+Zan.Gui.Dialogs = { version = "^1.0.0", source = "github:joyspinch/zan-gui-dialogs#main" }
 Zan.Gui.Markup = { version = "^1.0.0", source = "github:joyspinch/zan-gui-markup#main" }
 Zan.Gui.Testing = { version = "^1.0.0", source = "github:joyspinch/zan-gui-testing#main" }
 Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Keychain = { version = "^1.0.0", source = "github:joyspinch/zan-keychain#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }

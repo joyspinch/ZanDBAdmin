@@ -679,7 +679,7 @@ public partial class MainWindow {
             } else if (outcome != null && outcome.ok) {
                 for (int i = this.browseTabs.Count - 1; i >= 0; i = i - 1) {
                     if (this.browseTabs[i].connId == droppedConnId && this.browseTabs[i].tableName == tbl) {
-                        this.CloseBrowseTabAt(i);
+                        this.ForceCloseBrowseTabAt(i);
                     }
                 }
                 Toast.Show(this.app, "已删除表 " + tbl);

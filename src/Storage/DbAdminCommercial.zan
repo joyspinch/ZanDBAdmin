@@ -10,7 +10,7 @@ namespace ZanDBAdmin;
 // ZanDBAdmin 商业授权（Zan.Commercial RS256 离线证书 + Zan.Account）与签名更新防篡改校验（Zan.AppUpdate）。
 public class DbAdminCommercial {
     public const string ProductId = "zan_dbadmin";
-    public const string AppVersion = "1.0.0";
+    public const string AppVersion = "0.2.0";
 
     public static LicenseClient CreateLicenseClient(string? stateDir = null, Keychain? customKc = null, string? publicKeyPem = null) {
         AccountReleaseConfig rel = AccountReleaseConfig.Current();

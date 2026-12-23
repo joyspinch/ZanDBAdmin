@@ -70,64 +70,90 @@ public class DataImporter {
 
         int delim = DataImporter.DetectCsvDelimiter(s);
         List<List<string>> records = new List<List<string>>();
+        List<List<bool>> recordQuoted = new List<List<bool>>();
         List<string> curRow = new List<string>();
+        List<bool> curQuoted = new List<bool>();
         StringBuilder cell = new StringBuilder();
         bool inQuotes = false;
         bool cellWasQuoted = false;
         int n = s.Length;
         int i = 0;
+        int chunkStart = -1;
 
         while (i < n) {
             int c = s[i] & 255;
             if (inQuotes) {
                 if (c == 34) {
+                    if (chunkStart >= 0 && i > chunkStart) {
+                        cell.Append(s.Substring(chunkStart, i - chunkStart));
+                    }
                     if (i + 1 < n && (s[i + 1] & 255) == 34) {
                         cell.Append("\"");
                         i = i + 2;
+                        chunkStart = i;
                         continue;
                     }
                     inQuotes = false;
+                    chunkStart = -1;
                     i = i + 1;
                     continue;
                 }
-                cell.Append(s.Substring(i, 1));
+                if (chunkStart < 0) { chunkStart = i; }
                 i = i + 1;
                 continue;
             }
 
-            if (c == 34 && cell.Length == 0) {
+            if (c == 34 && cell.Length == 0 && chunkStart < 0) {
                 inQuotes = true;
                 cellWasQuoted = true;
                 i = i + 1;
+                chunkStart = i;
                 continue;
             }
             if (c == delim) {
+                if (chunkStart >= 0 && i > chunkStart) {
+                    cell.Append(s.Substring(chunkStart, i - chunkStart));
+                }
+                chunkStart = -1;
                 curRow.Add(cell.ToString());
+                curQuoted.Add(cellWasQuoted);
                 cell.Clear();
                 cellWasQuoted = false;
                 i = i + 1;
                 continue;
             }
             if (c == 13 || c == 10) {
+                if (chunkStart >= 0 && i > chunkStart) {
+                    cell.Append(s.Substring(chunkStart, i - chunkStart));
+                }
+                chunkStart = -1;
                 if (c == 13 && i + 1 < n && (s[i + 1] & 255) == 10) { i = i + 1; }
                 curRow.Add(cell.ToString());
+                curQuoted.Add(cellWasQuoted);
                 cell.Clear();
-                cellWasQuoted = false;
-                if (curRow.Count > 1 || (curRow.Count == 1 && curRow[0].Length > 0)) {
+                if (curRow.Count > 1 || (curRow.Count == 1 && (curRow[0].Length > 0 || cellWasQuoted))) {
                     records.Add(curRow);
+                    recordQuoted.Add(curQuoted);
                 }
+                cellWasQuoted = false;
                 curRow = new List<string>();
+                curQuoted = new List<bool>();
                 i = i + 1;
                 continue;
             }
-            cell.Append(s.Substring(i, 1));
+            if (chunkStart < 0) { chunkStart = i; }
             i = i + 1;
         }
 
+        if (chunkStart >= 0 && n > chunkStart) {
+            cell.Append(s.Substring(chunkStart, n - chunkStart));
+        }
         if (cell.Length > 0 || cellWasQuoted || curRow.Count > 0) {
             curRow.Add(cell.ToString());
-            if (curRow.Count > 1 || (curRow.Count == 1 && curRow[0].Length > 0)) {
+            curQuoted.Add(cellWasQuoted);
+            if (curRow.Count > 1 || (curRow.Count == 1 && (curRow[0].Length > 0 || cellWasQuoted))) {
                 records.Add(curRow);
+                recordQuoted.Add(curQuoted);
             }
         }
 
@@ -170,11 +196,14 @@ public class DataImporter {
 
         for (int r = dataStart; r < records.Count; r = r + 1) {
             List<string> srcRow = records[r];
+            List<bool> qRow = recordQuoted[r];
             List<string> vals = new List<string>();
             List<bool> nulls = new List<bool>();
             for (int c = 0; c < maxCols; c = c + 1) {
                 string v = c < srcRow.Count ? srcRow[c] : "";
-                bool isNullToken = (v == "NULL" || v == "\\N");
+                bool wasQuoted = c < qRow.Count ? qRow[c] : false;
+                // 仅未加引号的 NULL 或 \N 识别为 SQL NULL；加了双引号的 "NULL" 保留为字符串字面量 "NULL"
+                bool isNullToken = !wasQuoted && (v == "NULL" || v == "\\N");
                 nulls.Add(isNullToken);
                 vals.Add(isNullToken ? "" : v);
             }

@@ -86,7 +86,7 @@ public class Program {
             Console.WriteLine("FAIL: connections.json leaked plaintext password or missing gcm1 cipher: " + diskConnJson);
             return 1;
         }
-        // 验证在全新进程（无内存 Keychain 缓存，仅凭磁盘 .vault.key + gcm1 密文）精确解密还原
+        // 验证在全新进程（无内存 Keychain 缓存，仅凭 Zan.Keychain 受保护主密钥 + gcm1 密文，零明文 .vault.key）精确解密还原
         ConnectionStore reloadDiskOnly = new ConnectionStore(vaultDir);
         List<ConnectionProfile> loadedConns = reloadDiskOnly.LoadConnections();
         if (loadedConns.Count != 1 || loadedConns[0].password != "UltraSecret#Prod!2026"
@@ -123,10 +123,19 @@ public class Program {
         SqlRiskAssessment rDevDropTbl = SqlSafetyGuard.AssessSql("DROP TABLE temp_scratch;", false);
         SqlRiskAssessment rProdDropTbl = SqlSafetyGuard.AssessSql("DROP TABLE orders;", true);
         SqlRiskAssessment rAnyDropDb = SqlSafetyGuard.AssessSql("DROP DATABASE commerce;", false);
+        SqlRiskAssessment rPgDollarFakeWhere = SqlSafetyGuard.AssessSql("UPDATE users SET bio = $tag$ WHERE id = 1 $tag$;", false);
+        SqlRiskAssessment rProdReplace = SqlSafetyGuard.AssessSql("REPLACE INTO users (id, username) VALUES (1, 'a');", true);
+        SqlRiskAssessment rRedisFlush = SqlSafetyGuard.AssessRedisCommand("FLUSHALL", false);
+        SqlRiskAssessment rRedisProdKeys = SqlSafetyGuard.AssessRedisCommand("KEYS *", true);
+        SqlRiskAssessment rRedisDevKeys = SqlSafetyGuard.AssessRedisCommand("KEYS *", false);
+        SqlRiskAssessment rRedisSafeScan = SqlSafetyGuard.AssessRedisCommand("SCAN 0 MATCH user:* COUNT 50", true);
         if (!rUnsafeDel.RequiresConfirmation() || !rFakeStrWhere.RequiresConfirmation()
             || rSafeUpd.RequiresConfirmation() || rDevDropTbl.RequiresConfirmation()
-            || !rProdDropTbl.RequiresConfirmation() || !rAnyDropDb.RequiresConfirmation()) {
-            Console.WriteLine("FAIL: SqlSafetyGuard lexical risk analyzer produced unexpected decision");
+            || !rProdDropTbl.RequiresConfirmation() || !rAnyDropDb.RequiresConfirmation()
+            || !rPgDollarFakeWhere.RequiresConfirmation() || !rProdReplace.RequiresConfirmation()
+            || !rRedisFlush.RequiresConfirmation() || !rRedisProdKeys.RequiresConfirmation()
+            || rRedisDevKeys.RequiresConfirmation() || rRedisSafeScan.RequiresConfirmation()) {
+            Console.WriteLine("FAIL: SqlSafetyGuard SQL/PG-dollar/Redis risk analyzer produced unexpected decision");
             return 1;
         }
 
@@ -502,30 +511,68 @@ public class Program {
             mgr.CloseAll();
             return 1;
         }
+        // 校验 64 位大整数耗时 (> 2^31) 与时间戳无损持久化 + 损坏 JSON 自动隔离备份 + UiPrefsStore 自定义 pageSize 持久化
+        entries[0].elapsedMs = 3000000000L;
+        entries[0].timestampMs = 1798012345678L;
+        st.SaveHistoryEntries(entries);
+        List<HistoryEntry> bigIntHist = st.LoadHistoryEntries();
+        if (bigIntHist.Count != 1 || bigIntHist[0].elapsedMs != 3000000000L || bigIntHist[0].timestampMs != 1798012345678L) {
+            Console.WriteLine("FAIL: ConnectionStore 64-bit elapsedMs/timestampMs precision truncated");
+            mgr.CloseAll();
+            return 1;
+        }
         st.ClearUnpinnedOrAllHistory(entries, false);
         if (st.LoadHistoryEntries().Count != 0) {
             Console.WriteLine("FAIL: ClearUnpinnedOrAllHistory(keepPinned=false) failed");
             mgr.CloseAll();
             return 1;
         }
+        UiPrefsStore prefs = new UiPrefsStore();
+        prefs.skinName = "nordic";
+        prefs.inspectorOpen = false;
+        prefs.pageSize = 1350;
+        prefs.Save(tmpDir);
+        UiPrefsStore loadedPrefs = UiPrefsStore.Load(tmpDir);
+        if (loadedPrefs.skinName != "nordic" || loadedPrefs.inspectorOpen || loadedPrefs.pageSize != 1350) {
+            Console.WriteLine("FAIL: UiPrefsStore custom pageSize (1350) round-trip failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        string corruptDir = tmpDir + "/corrupt_test";
+        Directory.CreateDirectoryRecursive(corruptDir);
+        File.WriteAllText(corruptDir + "/connections.json", "{ broken_json: [");
+        ConnectionStore corruptStore = new ConnectionStore(corruptDir);
+        List<ConnectionProfile> emptyFromCorrupt = corruptStore.LoadConnections();
+        List<string> corruptDirFiles = Directory.GetFileNames(corruptDir);
+        bool hasQuarantineBackup = false;
+        for (int cf = 0; cf < corruptDirFiles.Count; cf = cf + 1) {
+            if (corruptDirFiles[cf].IndexOf("connections.json.corrupt.", 0) >= 0) { hasQuarantineBackup = true; }
+        }
+        if (emptyFromCorrupt.Count != 0 || !hasQuarantineBackup) {
+            Console.WriteLine("FAIL: ConnectionStore corrupt JSON quarantine backup missing");
+            mgr.CloseAll();
+            return 1;
+        }
 
         // 9. RFC-4180 CSV / JSON 数据导入器（自动建表 + 冲突跳过 + 冲突覆盖 UPSERT）验证
-        string rawCsv = "\uFEFFid,code,note,amount\r\n1,\"SKU-A\",\"Line1\nLine2, quoted \"\"ok\"\"\",199\r\n2,\"SKU-B\",\"Normal\",299\r\n";
+        string rawCsv = "\uFEFFid,code,note,amount\r\n1,\"SKU-A\",\"Line1\nLine2, quoted \"\"ok\"\"\",199\r\n2,\"SKU-B\",\"NULL\",299\r\n3,\"SKU-Z\",NULL,399\r\n";
         string csvErr = "";
         DbResult parsedCsv = DataImporter.ParseCsvToResult(rawCsv, true, out csvErr);
-        if (csvErr.Length > 0 || parsedCsv.RowCount() != 2 || parsedCsv.ColumnCount() != 4
-            || parsedCsv.GetString(0, 2).IndexOf("Line2, quoted \"ok\"", 0) < 0) {
-            Console.WriteLine("FAIL: DataImporter.ParseCsvToResult RFC-4180 parse failed: " + csvErr);
+        if (csvErr.Length > 0 || parsedCsv.RowCount() != 3 || parsedCsv.ColumnCount() != 4
+            || parsedCsv.GetString(0, 2).IndexOf("Line2, quoted \"ok\"", 0) < 0
+            || parsedCsv.IsNull(1, 2) || parsedCsv.GetString(1, 2) != "NULL"
+            || !parsedCsv.IsNull(2, 2)) {
+            Console.WriteLine("FAIL: DataImporter.ParseCsvToResult RFC-4180 / quoted NULL distinction failed: " + csvErr);
             mgr.CloseAll();
             return 1;
         }
         ImportReport impCreate = await DataImporter.ImportIntoTableAsync(src, "imported_skus", true, MigrationPlan.ConflictSkip, parsedCsv);
-        if (!impCreate.ok || !impCreate.createdTable || impCreate.insertedRows != 2) {
+        if (!impCreate.ok || !impCreate.createdTable || impCreate.insertedRows != 3) {
             Console.WriteLine("FAIL: DataImporter auto-create & import failed: " + impCreate.summary);
             mgr.CloseAll();
             return 1;
         }
-        string rawJsonPatch = "[{\"id\": 2, \"code\": \"SKU-B-NEW\", \"note\": \"Updated\", \"amount\": 599}, {\"id\": 3, \"code\": \"SKU-C\", \"note\": null, \"amount\": 899}]";
+        string rawJsonPatch = "[{\"id\": 2, \"code\": \"SKU-B-NEW\", \"note\": \"Updated\", \"amount\": 599}, {\"id\": 4, \"code\": \"SKU-C\", \"note\": null, \"amount\": 899}]";
         string jsonErr = "";
         DbResult parsedJson = DataImporter.ParseJsonToResult(rawJsonPatch, out jsonErr);
         if (jsonErr.Length > 0 || parsedJson.RowCount() != 2 || !parsedJson.IsNull(1, 2)) {

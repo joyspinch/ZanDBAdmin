@@ -279,6 +279,10 @@ public partial class DbSession {
             if (orderPart.Length > 0) {
                 sql = "SELECT * FROM " + qTable + wherePart + orderPart
                     + " OFFSET " + Convert.ToString(offset) + " ROWS FETCH NEXT " + Convert.ToString(limit) + " ROWS ONLY";
+            } else if (offset > 0) {
+                sql = "SELECT * FROM " + qTable + wherePart
+                    + " ORDER BY (SELECT NULL) OFFSET " + Convert.ToString(offset)
+                    + " ROWS FETCH NEXT " + Convert.ToString(limit) + " ROWS ONLY";
             } else {
                 sql = "SELECT TOP " + Convert.ToString(limit) + " * FROM " + qTable + wherePart;
             }
@@ -467,17 +471,29 @@ public partial class DbSession {
                 int quote = c;
                 i = i + 1;
                 StringBuilder sb = new StringBuilder();
+                int chunkStart = i;
                 while (i < n) {
                     int ch = line[i] & 255;
                     if (ch == 92 && i + 1 < n) {
-                        i = i + 1;
-                        sb.Append(line.Substring(i, 1));
-                        i = i + 1;
+                        if (i > chunkStart) {
+                            sb.Append(line.Substring(chunkStart, i - chunkStart));
+                        }
+                        chunkStart = i + 1;
+                        i = i + 2;
                         continue;
                     }
-                    if (ch == quote) { i = i + 1; break; }
-                    sb.Append(line.Substring(i, 1));
+                    if (ch == quote) {
+                        if (i > chunkStart) {
+                            sb.Append(line.Substring(chunkStart, i - chunkStart));
+                        }
+                        i = i + 1;
+                        chunkStart = i;
+                        break;
+                    }
                     i = i + 1;
+                }
+                if (i > chunkStart && chunkStart < n) {
+                    sb.Append(line.Substring(chunkStart, i - chunkStart));
                 }
                 args.Add(sb.ToString());
             } else {

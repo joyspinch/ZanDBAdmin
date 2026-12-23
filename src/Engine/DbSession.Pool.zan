@@ -160,6 +160,18 @@ public partial class DbSession {
         return false;
     }
 
+    public int OpenTabTransactionCount() {
+        int count = 0;
+        lock (this.tabSlotsLock) {
+            foreach (QueryTabSlot s in this.tabSlots.Values) {
+                if (s != null && s.inTransaction) {
+                    count = count + 1;
+                }
+            }
+        }
+        return count + (this.inTransaction ? 1 : 0);
+    }
+
     public bool IsTabRunning(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
         lock (this.tabSlotsLock) {

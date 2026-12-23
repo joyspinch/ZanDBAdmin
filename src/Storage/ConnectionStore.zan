@@ -6,27 +6,55 @@ using Zan.Json;
 namespace ZanDBAdmin;
 
 // 持久化连接配置（密码经 CredentialVault AES-256-GCM 认证加密 + Keychain 隔离，磁盘零明文）
-// 与结构化 SQL/Redis 执行历史（含 ★ 收藏置顶、连接名、引擎标识、耗时与行数；自动无缝迁移旧版明文 password）。
+// 与结构化 SQL/Redis 执行历史（含 ★ 收藏置顶、连接名、引擎标识、64 位耗时与时间戳；全部采用临时文件 + 原子替换落盘防掉电损坏）。
+[ThreadSafe]
 public class ConnectionStore {
     public string baseDir;
     public string connectionsPath;
     public string historyPath;
     public CredentialVault vault;
+    object ioLock = new object();
 
     public ConnectionStore() {
-        string home = Environment.GetEnvironmentVariable("HOME");
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home.Length == 0) {
+            home = Environment.GetEnvironmentVariable("USERPROFILE");
+        }
         if (home == null || home.Length == 0) { home = "/tmp"; }
-        this.baseDir = home + "/.zandbadmin";
-        this.connectionsPath = this.baseDir + "/connections.json";
-        this.historyPath = this.baseDir + "/history.json";
+        this.baseDir = Path.Combine(home, ".zandbadmin");
+        this.connectionsPath = Path.Combine(this.baseDir, "connections.json");
+        this.historyPath = Path.Combine(this.baseDir, "history.json");
         this.vault = new CredentialVault(this.baseDir);
     }
 
     public ConnectionStore(string customDir) {
         this.baseDir = customDir != null && customDir.Length > 0 ? customDir : "/tmp/zandbadmin";
-        this.connectionsPath = this.baseDir + "/connections.json";
-        this.historyPath = this.baseDir + "/history.json";
+        this.connectionsPath = Path.Combine(this.baseDir, "connections.json");
+        this.historyPath = Path.Combine(this.baseDir, "history.json");
         this.vault = new CredentialVault(this.baseDir);
+    }
+
+    // 跨平台原子文本落盘：先完整写入同目录 .tmp，再通过系统级原子重命名替换目标文件，杜绝崩溃或掉电留下半截 JSON。
+    public static void AtomicWriteAllText(string targetPath, string content) {
+        if (targetPath == null || targetPath.Length == 0) { return; }
+        string tmpPath = targetPath + ".tmp." + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        try {
+            File.WriteAllText(tmpPath, content != null ? content : "");
+            File.Move(tmpPath, targetPath, true);
+        } finally {
+            if (File.Exists(tmpPath)) {
+                try { File.Delete(tmpPath); } catch (Exception) { }
+            }
+        }
+    }
+
+    static void QuarantineCorruptFile(string path, string tag) {
+        if (!File.Exists(path)) { return; }
+        string backup = path + ".corrupt." + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        try {
+            File.Copy(path, backup);
+            DbAdminDiagnostics.RecordBreadcrumb("storage_corrupt", tag + " backed up to " + backup);
+        } catch (Exception) { }
     }
 
     public ConnectionStore WithKeychain(Zan.Keychain.Keychain kc) {
@@ -50,23 +78,39 @@ public class ConnectionStore {
 
     public List<ConnectionProfile> LoadConnections() {
         List<ConnectionProfile> list = new List<ConnectionProfile>();
-        if (!File.Exists(this.connectionsPath)) { return list; }
-        string raw = File.ReadAllText(this.connectionsPath);
-        if (raw == null || raw.Length == 0) { return list; }
-        JsonValue root = JsonValue.Parse(raw);
-        if (root == null) { return list; }
-        JsonValue arr = root.Get("connections");
-        if (arr == null) { return list; }
-        int n = arr.Count();
         bool migratedLegacyPlaintext = false;
-        for (int i = 0; i < n; i = i + 1) {
-            JsonValue item = arr.At(i);
-            if (item == null) { continue; }
-            bool hadLegacyPlain = false;
-            ConnectionProfile p = this.FromJson(item, out hadLegacyPlain);
-            if (p != null) {
-                list.Add(p);
-                if (hadLegacyPlain) { migratedLegacyPlaintext = true; }
+        lock (this.ioLock) {
+            if (!File.Exists(this.connectionsPath)) { return list; }
+            string raw = "";
+            try {
+                raw = File.ReadAllText(this.connectionsPath);
+            } catch (Exception ex) {
+                DbAdminDiagnostics.RecordException("load_connections_io", ex, false);
+                return list;
+            }
+            if (raw == null || raw.Trim().Length == 0) { return list; }
+            JsonValue? root = null;
+            try {
+                root = JsonValue.Parse(raw);
+            } catch (Exception) {
+                root = null;
+            }
+            if (root == null) {
+                ConnectionStore.QuarantineCorruptFile(this.connectionsPath, "connections.json");
+                return list;
+            }
+            JsonValue? arr = root.Get("connections");
+            if (arr == null) { return list; }
+            int n = arr.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                JsonValue? item = arr.At(i);
+                if (item == null) { continue; }
+                bool hadLegacyPlain = false;
+                ConnectionProfile p = this.FromJson(item, out hadLegacyPlain);
+                if (p != null) {
+                    list.Add(p);
+                    if (hadLegacyPlain) { migratedLegacyPlaintext = true; }
+                }
             }
         }
         if (migratedLegacyPlaintext) {
@@ -76,67 +120,85 @@ public class ConnectionStore {
     }
 
     public void SaveConnections(List<ConnectionProfile> profiles) {
-        this.EnsureDir();
-        JsonValue root = JsonValue.NewObject();
-        JsonValue arr = JsonValue.NewArray();
-        if (profiles != null) {
-            for (int i = 0; i < profiles.Count; i = i + 1) {
-                arr.Append(this.ToJson(profiles[i]));
+        lock (this.ioLock) {
+            this.EnsureDir();
+            JsonValue root = JsonValue.NewObject();
+            JsonValue arr = JsonValue.NewArray();
+            if (profiles != null) {
+                for (int i = 0; i < profiles.Count; i = i + 1) {
+                    arr.Append(this.ToJson(profiles[i]));
+                }
             }
+            root.Put("connections", arr);
+            ConnectionStore.AtomicWriteAllText(this.connectionsPath, root.ToJson());
         }
-        root.Put("connections", arr);
-        File.WriteAllText(this.connectionsPath, root.ToJson());
     }
 
     // 结构化执行历史加载（自动兼容旧版 items 纯字符串数组与新版 entries 对象数组）。
     public List<HistoryEntry> LoadHistoryEntries() {
         List<HistoryEntry> list = new List<HistoryEntry>();
-        if (!File.Exists(this.historyPath)) { return list; }
-        string raw = File.ReadAllText(this.historyPath);
-        if (raw == null || raw.Length == 0) { return list; }
-        JsonValue root = JsonValue.Parse(raw);
-        if (root == null) { return list; }
-
-        JsonValue entriesArr = root.Get("entries");
-        if (entriesArr != null) {
-            int n = entriesArr.Count();
-            for (int i = 0; i < n; i = i + 1) {
-                JsonValue o = entriesArr.At(i);
-                if (o == null) { continue; }
-                HistoryEntry e = new HistoryEntry();
-                JsonValue vSql = o.Get("sql");
-                if (vSql != null) { e.sql = vSql.Str(); }
-                if (e.sql == null || e.sql.Trim().Length == 0) { continue; }
-                JsonValue vConn = o.Get("connName");
-                if (vConn != null) { e.connName = vConn.Str(); }
-                JsonValue vBadge = o.Get("engineBadge");
-                if (vBadge != null) { e.engineBadge = vBadge.Str(); }
-                JsonValue vMs = o.Get("elapsedMs");
-                if (vMs != null) { e.elapsedMs = vMs.Long(); }
-                JsonValue vRows = o.Get("rowCount");
-                if (vRows != null) { e.rowCount = vRows.Int(); }
-                JsonValue vTs = o.Get("timestampMs");
-                if (vTs != null) { e.timestampMs = vTs.Long(); }
-                JsonValue vPin = o.Get("pinned");
-                if (vPin != null) { e.pinned = vPin.Bool(); }
-                JsonValue vOk = o.Get("ok");
-                if (vOk != null) { e.ok = vOk.Bool(); }
-                list.Add(e);
+        lock (this.ioLock) {
+            if (!File.Exists(this.historyPath)) { return list; }
+            string raw = "";
+            try {
+                raw = File.ReadAllText(this.historyPath);
+            } catch (Exception ex) {
+                DbAdminDiagnostics.RecordException("load_history_io", ex, false);
+                return list;
             }
-            return list;
-        }
+            if (raw == null || raw.Trim().Length == 0) { return list; }
+            JsonValue? root = null;
+            try {
+                root = JsonValue.Parse(raw);
+            } catch (Exception) {
+                root = null;
+            }
+            if (root == null) {
+                ConnectionStore.QuarantineCorruptFile(this.historyPath, "history.json");
+                return list;
+            }
 
-        JsonValue arr = root.Get("items");
-        if (arr != null) {
-            int n = arr.Count();
-            for (int i = 0; i < n; i = i + 1) {
-                JsonValue item = arr.At(i);
-                if (item != null) {
-                    string s = item.Str();
-                    if (s != null && s.Trim().Length > 0) {
-                        HistoryEntry legacy = new HistoryEntry();
-                        legacy.sql = s.Trim();
-                        list.Add(legacy);
+            JsonValue? entriesArr = root.Get("entries");
+            if (entriesArr != null) {
+                int n = entriesArr.Count();
+                for (int i = 0; i < n; i = i + 1) {
+                    JsonValue? o = entriesArr.At(i);
+                    if (o == null) { continue; }
+                    HistoryEntry e = new HistoryEntry();
+                    JsonValue? vSql = o.Get("sql");
+                    if (vSql != null) { e.sql = vSql.Str(); }
+                    if (e.sql == null || e.sql.Trim().Length == 0) { continue; }
+                    JsonValue? vConn = o.Get("connName");
+                    if (vConn != null) { e.connName = vConn.Str(); }
+                    JsonValue? vBadge = o.Get("engineBadge");
+                    if (vBadge != null) { e.engineBadge = vBadge.Str(); }
+                    JsonValue? vMs = o.Get("elapsedMs");
+                    if (vMs != null) { e.elapsedMs = vMs.Long(); }
+                    JsonValue? vRows = o.Get("rowCount");
+                    if (vRows != null) { e.rowCount = vRows.Int(); }
+                    JsonValue? vTs = o.Get("timestampMs");
+                    if (vTs != null) { e.timestampMs = vTs.Long(); }
+                    JsonValue? vPin = o.Get("pinned");
+                    if (vPin != null) { e.pinned = vPin.Bool(); }
+                    JsonValue? vOk = o.Get("ok");
+                    if (vOk != null) { e.ok = vOk.Bool(); }
+                    list.Add(e);
+                }
+                return list;
+            }
+
+            JsonValue? arr = root.Get("items");
+            if (arr != null) {
+                int n = arr.Count();
+                for (int i = 0; i < n; i = i + 1) {
+                    JsonValue? item = arr.At(i);
+                    if (item != null) {
+                        string s = item.Str();
+                        if (s != null && s.Trim().Length > 0) {
+                            HistoryEntry legacy = new HistoryEntry();
+                            legacy.sql = s.Trim();
+                            list.Add(legacy);
+                        }
                     }
                 }
             }
@@ -145,30 +207,29 @@ public class ConnectionStore {
     }
 
     public void SaveHistoryEntries(List<HistoryEntry> entries) {
-        this.EnsureDir();
-        JsonValue root = JsonValue.NewObject();
-        JsonValue eArr = JsonValue.NewArray();
-        JsonValue iArr = JsonValue.NewArray();
-        if (entries != null) {
-            for (int i = 0; i < entries.Count; i = i + 1) {
-                HistoryEntry e = entries[i];
-                if (e == null || e.sql == null || e.sql.Trim().Length == 0) { continue; }
-                JsonValue o = JsonValue.NewObject();
-                o.PutStr("sql", e.sql);
-                o.PutStr("connName", e.connName != null ? e.connName : "");
-                o.PutStr("engineBadge", e.engineBadge != null ? e.engineBadge : "");
-                o.PutInt("elapsedMs", (int)e.elapsedMs);
-                o.PutInt("rowCount", e.rowCount);
-                o.PutDouble("timestampMs", (double)e.timestampMs);
-                o.PutBool("pinned", e.pinned);
-                o.PutBool("ok", e.ok);
-                eArr.Append(o);
-                iArr.Append(JsonValue.NewStr(e.sql));
+        lock (this.ioLock) {
+            this.EnsureDir();
+            JsonValue root = JsonValue.NewObject();
+            JsonValue eArr = JsonValue.NewArray();
+            if (entries != null) {
+                for (int i = 0; i < entries.Count; i = i + 1) {
+                    HistoryEntry e = entries[i];
+                    if (e == null || e.sql == null || e.sql.Trim().Length == 0) { continue; }
+                    JsonValue o = JsonValue.NewObject();
+                    o.PutStr("sql", e.sql);
+                    o.PutStr("connName", e.connName != null ? e.connName : "");
+                    o.PutStr("engineBadge", e.engineBadge != null ? e.engineBadge : "");
+                    o.PutInt("elapsedMs", e.elapsedMs);
+                    o.PutInt("rowCount", (long)e.rowCount);
+                    o.PutInt("timestampMs", e.timestampMs);
+                    o.PutBool("pinned", e.pinned);
+                    o.PutBool("ok", e.ok);
+                    eArr.Append(o);
+                }
             }
+            root.Put("entries", eArr);
+            ConnectionStore.AtomicWriteAllText(this.historyPath, root.ToJson());
         }
-        root.Put("entries", eArr);
-        root.Put("items", iArr);
-        File.WriteAllText(this.historyPath, root.ToJson());
     }
 
     public void AppendHistoryEntry(
@@ -215,7 +276,6 @@ public class ConnectionStore {
         this.SaveHistoryEntries(entries);
     }
 
-    // 保留轻量字符串历史接口兼容已有测试调用
     public List<string> LoadHistory() {
         List<HistoryEntry> entries = this.LoadHistoryEntries();
         List<string> list = new List<string>();
@@ -280,14 +340,14 @@ public class ConnectionStore {
         o.PutStr("groupName", p.groupName);
         o.PutStr("engine", EngineKind.KeyOf(p.engine));
         o.PutStr("host", p.host);
-        o.PutInt("port", p.port);
+        o.PutInt("port", (long)p.port);
         o.PutStr("database", p.database);
         o.PutStr("user", p.user);
         string sealedCipher = this.vault != null ? this.vault.SealSecret(p.id, p.password) : "";
         o.PutStr("passwordCipher", sealedCipher);
         o.PutStr("filePath", p.filePath);
         o.PutStr("odbcConnStr", p.odbcConnStr);
-        o.PutInt("redisDb", p.redisDb);
+        o.PutInt("redisDb", (long)p.redisDb);
         o.PutBool("useTls", p.useTls);
         o.PutBool("readOnly", p.readOnly);
         o.PutStr("colorTag", p.colorTag);
@@ -297,29 +357,29 @@ public class ConnectionStore {
     ConnectionProfile FromJson(JsonValue o, out bool hadLegacyPlain) {
         hadLegacyPlain = false;
         ConnectionProfile p = new ConnectionProfile();
-        JsonValue vId = o.Get("id");
+        JsonValue? vId = o.Get("id");
         if (vId != null) { p.id = vId.Str(); }
         if (p.id.Length == 0) {
             p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         }
-        JsonValue vName = o.Get("name");
+        JsonValue? vName = o.Get("name");
         if (vName != null) { p.name = vName.Str(); }
-        JsonValue vGroup = o.Get("groupName");
+        JsonValue? vGroup = o.Get("groupName");
         if (vGroup != null) { p.groupName = vGroup.Str(); }
-        JsonValue vEngine = o.Get("engine");
+        JsonValue? vEngine = o.Get("engine");
         if (vEngine != null) { p.engine = EngineKind.FromKey(vEngine.Str()); }
-        JsonValue vHost = o.Get("host");
+        JsonValue? vHost = o.Get("host");
         if (vHost != null) { p.host = vHost.Str(); }
-        JsonValue vPort = o.Get("port");
+        JsonValue? vPort = o.Get("port");
         if (vPort != null) { p.port = vPort.Int(); }
-        JsonValue vDb = o.Get("database");
+        JsonValue? vDb = o.Get("database");
         if (vDb != null) { p.database = vDb.Str(); }
-        JsonValue vUser = o.Get("user");
+        JsonValue? vUser = o.Get("user");
         if (vUser != null) { p.user = vUser.Str(); }
 
-        JsonValue vCipher = o.Get("passwordCipher");
+        JsonValue? vCipher = o.Get("passwordCipher");
         string cipherToken = vCipher != null ? vCipher.Str() : "";
-        JsonValue vLegacyPwd = o.Get("password");
+        JsonValue? vLegacyPwd = o.Get("password");
         string legacyPlain = vLegacyPwd != null ? vLegacyPwd.Str() : "";
         if (cipherToken != null && cipherToken.Length > 0 && this.vault != null) {
             bool authOk = false;
@@ -332,17 +392,17 @@ public class ConnectionStore {
             p.password = this.vault.UnsealSecret(p.id, "", out kcOk);
         }
 
-        JsonValue vFile = o.Get("filePath");
+        JsonValue? vFile = o.Get("filePath");
         if (vFile != null) { p.filePath = vFile.Str(); }
-        JsonValue vOdbc = o.Get("odbcConnStr");
+        JsonValue? vOdbc = o.Get("odbcConnStr");
         if (vOdbc != null) { p.odbcConnStr = vOdbc.Str(); }
-        JsonValue vRedisDb = o.Get("redisDb");
+        JsonValue? vRedisDb = o.Get("redisDb");
         if (vRedisDb != null) { p.redisDb = vRedisDb.Int(); }
-        JsonValue vTls = o.Get("useTls");
+        JsonValue? vTls = o.Get("useTls");
         if (vTls != null) { p.useTls = vTls.Bool(); }
-        JsonValue vRo = o.Get("readOnly");
+        JsonValue? vRo = o.Get("readOnly");
         if (vRo != null) { p.readOnly = vRo.Bool(); }
-        JsonValue vColor = o.Get("colorTag");
+        JsonValue? vColor = o.Get("colorTag");
         if (vColor != null) { p.colorTag = vColor.Str(); }
         return p;
     }

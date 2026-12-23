@@ -567,18 +567,65 @@ public partial class MainWindow {
     void CloseQueryTabAt(int idx) {
         this.HideCompletionPopup();
         if (idx < 0 || idx >= this.queryTabs.Count) { return; }
+        this.SaveCurrentQueryTabState();
+        QueryTabModel closing = this.queryTabs[idx];
+        DbSession? ownerSess = (closing != null && closing.connId != null && closing.connId.Length > 0)
+            ? this.sessionMgr.GetById(closing.connId)
+            : null;
+        bool hasOpenTx = ownerSess != null && closing != null && ownerSess.IsTabInTransaction(closing.tabId);
+        bool hasUnsavedFile = closing != null && closing.isDirty;
+
+        if (!hasOpenTx && !hasUnsavedFile) {
+            this.ForceCloseQueryTabAt(idx);
+            return;
+        }
+
+        StringBuilder warn = new StringBuilder();
+        warn.Append("查询页签「" + (closing != null ? closing.title : "") + "」存在未完成状态：\n");
+        if (hasUnsavedFile) {
+            warn.Append("• 外部 SQL 脚本文件存在未保存修改（●）；\n");
+        }
+        if (hasOpenTx) {
+            warn.Append("• 此页签存在尚未提交的显式事务（BEGIN），关闭将自动回滚（ROLLBACK）。");
+        }
+        QueryTabModel targetTab = closing!;
+        this.ConfirmDanger("确认关闭查询页签", warn.ToString().Trim(), "放弃并关闭页签", () => {
+            int foundIdx = -1;
+            for (int i = 0; i < this.queryTabs.Count; i = i + 1) {
+                if (this.queryTabs[i] == targetTab) { foundIdx = i; break; }
+            }
+            if (foundIdx >= 0) {
+                this.ForceCloseQueryTabAt(foundIdx);
+            }
+        });
+        this.RebuildQueryTabOptions();
+    }
+
+    void ForceCloseQueryTabAt(int idx) {
+        if (idx < 0 || idx >= this.queryTabs.Count) { return; }
+        QueryTabModel closing = this.queryTabs[idx];
         if (this.queryTabs.Count <= 1) {
+            if (closing != null && closing.connId != null && closing.connId.Length > 0) {
+                DbSession? lastSess = this.sessionMgr.GetById(closing.connId);
+                if (lastSess != null && lastSess.IsTabInTransaction(closing.tabId)) {
+                    lastSess.CloseTabSlot(closing.tabId);
+                }
+            }
+            if (closing != null) {
+                closing.isDirty = false;
+                closing.savedFilePath = "";
+            }
             this.suppressEditorChangeCompletion = true;
             this.sqlEditor!.SetText("");
             this.sqlEditor!.cursorPos = 0;
             this.sqlEditor!.ClampCursor();
             this.suppressEditorChangeCompletion = false;
             this.SaveCurrentQueryTabState();
+            this.RebuildQueryTabOptions();
+            this.SyncTransactionUi();
             this.UpdateQueryCaretAndSelectionUi();
             return;
         }
-        this.SaveCurrentQueryTabState();
-        QueryTabModel closing = this.queryTabs[idx];
         if (closing != null && closing.connId != null && closing.connId.Length > 0) {
             DbSession? ownerSess = this.sessionMgr.GetById(closing.connId);
             if (ownerSess != null) {
@@ -771,10 +818,12 @@ public partial class MainWindow {
         bool useBatch = !isRedis && batchStmts.Count > 1;
         string singleSql = (!isRedis && batchStmts.Count == 1) ? batchStmts[0] : targetSql;
 
-        // 确定性高危 SQL 词法预拦截（无 WHERE 的 UPDATE/DELETE、DROP DATABASE，以及生产环境的 DROP TABLE / TRUNCATE）
-        if (!isRedis && !bypassSafetyGuard && !sess.profile.readOnly) {
-            List<string> stmtsToCheck = batchStmts.Count > 0 ? batchStmts : new List<string>{ singleSql };
-            SqlRiskAssessment risk = SqlSafetyGuard.AssessStatements(stmtsToCheck, SqlSafetyGuard.IsProd(sess.profile));
+        // 确定性高危 SQL / Redis 词法预拦截（无 WHERE 的 UPDATE/DELETE、DROP DATABASE、FLUSHALL/FLUSHDB，以及生产环境破坏性 DDL / KEYS*）
+        if (!bypassSafetyGuard && !sess.profile.readOnly) {
+            bool isProdEnv = SqlSafetyGuard.IsProd(sess.profile);
+            SqlRiskAssessment risk = isRedis
+                ? SqlSafetyGuard.AssessRedisCommand(singleSql, isProdEnv)
+                : SqlSafetyGuard.AssessStatements(batchStmts.Count > 0 ? batchStmts : new List<string>{ singleSql }, isProdEnv);
             if (risk.RequiresConfirmation()) {
                 bool capRunAll = runAll;
                 this.ConfirmDanger(risk.title, risk.summary, risk.confirmVerb, () => {
