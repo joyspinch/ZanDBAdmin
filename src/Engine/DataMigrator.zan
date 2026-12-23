@@ -202,11 +202,11 @@ public class DataMigrator {
 
                 // 1) 目标结构准备
                 if (plan.mode == MigrationPlan.ModeDropRecreate) {
-                    await target.sqlConn!.ExecuteAsync(TableDdlBuilder.BuildDropTable(dstProv, tblName), new DbParams());
+                    await target.sqlConn!.ExecuteAsync(TableDdlBuilder.BuildDropTable(dstProv, tblName));
                 }
                 if (plan.mode == MigrationPlan.ModeCreateAndCopy || plan.mode == MigrationPlan.ModeDropRecreate) {
                     string createDdl = TableDdlBuilder.BuildCreateTable(dstProv, tblName, meta.columns, true);
-                    await target.sqlConn!.ExecuteAsync(createDdl, new DbParams());
+                    await target.sqlConn!.ExecuteAsync(createDdl);
                 } else if (plan.mode == MigrationPlan.ModeTruncateAndCopy) {
                     string qDst = Dialect.QuoteIdentifier(dstProv, tblName);
                     await target.sqlConn!.ExecuteAsync("DELETE FROM " + qDst, new DbParams());
@@ -313,7 +313,7 @@ public class DataMigrator {
                         }
                         try {
                             string idxDdl = TableDdlBuilder.BuildCreateIndex(dstProv, tblName, im.name, im.columns, im.unique);
-                            await target.sqlConn!.ExecuteAsync(idxDdl, new DbParams());
+                            await target.sqlConn!.ExecuteAsync(idxDdl);
                         } catch (Exception idxEx) { }
                     }
                 }

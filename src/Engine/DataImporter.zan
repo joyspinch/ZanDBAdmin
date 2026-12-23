@@ -435,7 +435,7 @@ public class DataImporter {
             List<ColumnMeta> inferredCols = DataImporter.InferColumnsFromResult(parsed);
             string createSql = TableDdlBuilder.BuildCreateTable(dstProv, rep.targetTable, inferredCols, true);
             try {
-                await sess.sqlConn!.ExecuteAsync(createSql, new DbParams());
+                await sess.sqlConn!.ExecuteAsync(createSql);
                 rep.createdTable = true;
                 await SchemaIntrospector.RefreshCatalogAsync(sess);
                 dstMeta = sess.catalog.FindObject(rep.targetTable);

@@ -234,11 +234,11 @@ public partial class DbSession {
 
         try {
             if (DbSession.ExpectsResultSet(cmd)) {
-                DbResult res = await this.sqlConn!.QueryAsync(cmd, new DbParams());
+                DbResult res = await this.sqlConn!.QueryAsync(cmd);
                 long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
                 return QueryOutcome.Rows(cmd, res, dt);
             }
-            int affected = await this.sqlConn!.ExecuteAsync(cmd, new DbParams());
+            int affected = await this.sqlConn!.ExecuteAsync(cmd);
             long dtExec = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Exec(cmd, affected, dtExec);
         } catch (Exception ex) {

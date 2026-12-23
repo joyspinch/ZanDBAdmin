@@ -1,10 +1,15 @@
 using System;
 using Zan.Gui;
 using Zan.Gui.Core.Input;
+using Zan.Gui.Keymap;
+using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
 // 商业级键盘快捷键与 IDE 补全候选导航路由器：
+// - 内置标准 TextActions 键位分发器（textDispatcher）：所有未被工作台全局快捷键接管的按键（包括所有弹窗 Modal 内的输入框），
+//   统一交由 KeyDispatcher 分发标准文本编辑动作（Cmd/Ctrl+C/V/X/A/Z/Shift+Z、方向键选区、按词移动/删除、Home/End）；
+//   解决 App.RouteKeyThroughKeymap 标记 KeymapConsultedKey 后 TextInputBase 不再二次回退解析键位的问题；
 // - SQL 编辑器候选浮层打开时：
 //     ↑ / ↓          在候选列表间移动高亮（不挪动编辑器当前行光标）
 //     Tab / Enter    采纳当前高亮的候选词原地补全（并精准抑制尾随制表符/换行）
@@ -16,75 +21,90 @@ namespace ZanDBAdmin;
 //     Cmd/Ctrl + Enter       运行光标所在 SQL 语句
 //     Cmd/Ctrl + Shift+Enter 运行编辑器全部 SQL
 //     Cmd/Ctrl + E           EXPLAIN 执行计划
-//     Cmd/Ctrl + Shift + F   格式化 SQL
-//     Cmd/Ctrl + T           新建独立查询标签页
-//     Cmd/Ctrl + W           关闭当前数据表标签页或查询标签页
-//     Cmd/Ctrl + I           展开/收起右侧行详情检视器面板
-//     Cmd/Ctrl + D           基于选中行快速预填克隆新增
-//     Cmd/Ctrl + N           快速新建空白行
+//     Cmd/Ctrl + F / Shift+F 查找替换 / 格式化 SQL
+//     Cmd/Ctrl + T / W       新建查询标签页 / 关闭当前标签页
+//     Cmd/Ctrl + I / D / N   行检视器开关 / 克隆行 / 新建行
 //     Cmd/Ctrl + R           刷新当前表数据或元数据
 [ThreadSafe]
 public class WorkbenchKeyRouter : IKeyRouter {
-    MainWindow win;
+    weak MainWindow win;
+    KeyDispatcher textDispatcher;
 
     public WorkbenchKeyRouter(MainWindow win) {
         this.win = win;
+        Keymap km = new Keymap();
+        TextActions.AddDefaults(km);
+        this.textDispatcher = new KeyDispatcher(km);
+    }
+
+    public string LastTextAction() {
+        return this.textDispatcher != null ? this.textDispatcher.LastAction : "";
+    }
+
+    bool DelegateToTextKeymap(App app, Control focused, Control inputRoot, int keyCode, int mods) {
+        if (this.textDispatcher == null || app == null) { return false; }
+        return this.textDispatcher.RouteKeyDown(app, focused, inputRoot, keyCode, mods);
     }
 
     public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
-        if (this.win == null) { return false; }
-        if (this.win.HasActiveModal()) {
-            if (keyCode == 27 && mods == 0) {
-                this.win.DismissActiveModalByEscape();
+        MainWindow hostWin = this.win;
+        if (hostWin == null) {
+            return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
+        }
+        if (hostWin.HasActiveModal() || hostWin.IsOverlayInputRoot(inputRoot)) {
+            if (hostWin.HasActiveModal() && keyCode == 27 && mods == 0) {
+                hostWin.DismissActiveModalByEscape();
                 return true;
             }
-            return false;
+            return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
         }
+
         bool hasCtrl = (mods & 1) != 0;
         bool hasCmd = (mods & 8) != 0;
         bool hasPrimary = hasCtrl || hasCmd;
         bool hasShift = (mods & 2) != 0;
         bool hasAlt = (mods & 4) != 0;
+        bool inTextControl = focused != null && (focused is TextInputBase);
 
-        if (this.win.IsSqlEditorFocused(focused)) {
+        if (hostWin.IsSqlEditorFocused(focused)) {
             // Ctrl+Space（或 Alt+Space）：主动在光标下方打开 IDE 候选补全弹窗
             if (keyCode == 32 && ((hasCtrl && !hasCmd) || (hasAlt && !hasPrimary)) && !hasShift) {
-                this.win.TriggerManualCompletion();
+                hostWin.TriggerManualCompletion();
                 return true;
             }
 
-            if (this.win.IsCompletionPopupOpen()) {
+            if (hostWin.IsCompletionPopupOpen()) {
                 // ↑ / ↓ 切换高亮候选词（消费事件使编辑器光标不跨行跳走）
                 if (keyCode == 38 && !hasPrimary && !hasShift && !hasAlt) {
-                    this.win.MoveCompletionSelection(-1);
+                    hostWin.MoveCompletionSelection(-1);
                     return true;
                 }
                 if (keyCode == 40 && !hasPrimary && !hasShift && !hasAlt) {
-                    this.win.MoveCompletionSelection(1);
+                    hostWin.MoveCompletionSelection(1);
                     return true;
                 }
                 // Tab 或无修饰键 Enter：立即采纳当前高亮的候选词
                 if (keyCode == 9 && !hasPrimary && !hasShift && !hasAlt) {
-                    this.win.AcceptSelectedCompletion(false);
+                    hostWin.AcceptSelectedCompletion(false);
                     return true;
                 }
                 if ((keyCode == 13 || keyCode == 10) && !hasPrimary && !hasShift && !hasAlt) {
-                    this.win.AcceptSelectedCompletion(true);
+                    hostWin.AcceptSelectedCompletion(true);
                     return true;
                 }
                 // Esc：关闭候选浮层但保留编辑器焦点
                 if (keyCode == 27) {
-                    this.win.HideCompletionPopup();
+                    hostWin.HideCompletionPopup();
                     return true;
                 }
             } else {
-                if (keyCode == 27 && this.win.IsSqlFindBarOpen()) {
-                    this.win.CloseSqlFindBar();
+                if (keyCode == 27 && hostWin.IsSqlFindBarOpen()) {
+                    hostWin.CloseSqlFindBar();
                     return true;
                 }
                 // 浮层未打开时按 Tab：若光标后有待补全标识或子句则触发补全，否则插入代码缩进且不跳失焦点
                 if (keyCode == 9 && !hasPrimary && !hasAlt) {
-                    if (this.win.HandleEditorTabKey(hasShift)) {
+                    if (hostWin.HandleEditorTabKey(hasShift)) {
                         return true;
                     }
                 }
@@ -92,118 +112,120 @@ public class WorkbenchKeyRouter : IKeyRouter {
 
             // Cmd/Ctrl + /：单行或选区多行 SQL 注释一键切换
             if (keyCode == 47 && hasPrimary && !hasShift && !hasAlt) {
-                this.win.ToggleEditorLineComment();
+                hostWin.ToggleEditorLineComment();
                 return true;
             }
 
             // 左右上下方向键 / Home / End / 全选移动光标或选区后同步刷新浮层与行号列号指示器
             if ((keyCode >= 35 && keyCode <= 40) || ((keyCode == 65 || keyCode == 97) && hasPrimary)) {
-                this.win.ScheduleCompletionRefresh(false);
+                hostWin.ScheduleCompletionRefresh(false);
             }
-        } else if (keyCode == 27 && this.win.IsSqlFindBarOpen() && this.win.IsSqlFindInputFocused(focused)) {
-            this.win.CloseSqlFindBar();
+        } else if (keyCode == 27 && hostWin.IsSqlFindBarOpen() && hostWin.IsSqlFindInputFocused(focused)) {
+            hostWin.CloseSqlFindBar();
             return true;
         }
 
-        if (!hasPrimary || hasAlt) { return false; }
+        if (!hasPrimary || hasAlt) {
+            return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
+        }
 
         if (keyCode == 13 || keyCode == 10) {
-            if (this.win.ActiveWorkspaceTabIndex() == 2) {
-                this.win.HideCompletionPopup();
-                this.win.ExecuteEditorQuery(hasShift);
+            if (hostWin.ActiveWorkspaceTabIndex() == 2) {
+                hostWin.HideCompletionPopup();
+                hostWin.ExecuteEditorQuery(hasShift);
                 return true;
             }
-            return false;
+            return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
         }
 
         // Cmd/Ctrl + I：一键展开/收起行详情检视器面板
         if ((keyCode == 73 || keyCode == 105) && !hasShift) {
-            if (this.win.ActiveWorkspaceTabIndex() != 0) {
-                this.win.ShowWorkspaceTab(0);
+            if (hostWin.ActiveWorkspaceTabIndex() != 0) {
+                hostWin.ShowWorkspaceTab(0);
             }
-            this.win.ToggleRecordInspector();
+            hostWin.ToggleRecordInspector();
             return true;
         }
 
         // Cmd/Ctrl + W：关闭当前活跃的数据表标签页或查询标签页
         if ((keyCode == 87 || keyCode == 119) && !hasShift) {
-            this.win.CloseActiveDocumentTab();
+            hostWin.CloseActiveDocumentTab();
             return true;
         }
 
-        // Cmd/Ctrl + D：数据浏览页快速克隆选中行新增
-        if ((keyCode == 68 || keyCode == 100) && !hasShift && this.win.ActiveWorkspaceTabIndex() == 0) {
-            this.win.DuplicateSelectedBrowseRow();
+        // Cmd/Ctrl + D：数据浏览页快速克隆选中行新增（不在文本输入框焦点内抢键）
+        if ((keyCode == 68 || keyCode == 100) && !hasShift && !inTextControl && hostWin.ActiveWorkspaceTabIndex() == 0) {
+            hostWin.DuplicateSelectedBrowseRow();
             return true;
         }
 
-        // Cmd/Ctrl + N：数据浏览页快速新增行
-        if ((keyCode == 78 || keyCode == 110) && !hasShift && this.win.ActiveWorkspaceTabIndex() == 0) {
-            this.win.StartQuickAddRow();
+        // Cmd/Ctrl + N：数据浏览页快速新增行（不在文本输入框焦点内抢键）
+        if ((keyCode == 78 || keyCode == 110) && !hasShift && !inTextControl && hostWin.ActiveWorkspaceTabIndex() == 0) {
+            hostWin.StartQuickAddRow();
             return true;
         }
 
         // Cmd/Ctrl + T：新建查询标签页
         if (keyCode == 84 || keyCode == 116) {
-            this.win.ShowWorkspaceTab(2);
-            this.win.AddNewQueryTab("");
+            hostWin.ShowWorkspaceTab(2);
+            hostWin.AddNewQueryTab("");
             return true;
         }
 
         // Cmd/Ctrl + E：EXPLAIN 执行计划
-        if ((keyCode == 69 || keyCode == 101) && this.win.ActiveWorkspaceTabIndex() == 2) {
-            this.win.HideCompletionPopup();
-            this.win.ExplainEditorQuery();
+        if ((keyCode == 69 || keyCode == 101) && hostWin.ActiveWorkspaceTabIndex() == 2) {
+            hostWin.HideCompletionPopup();
+            hostWin.ExplainEditorQuery();
             return true;
         }
 
         // Cmd/Ctrl + F：打开/聚焦 SQL 内联查找与替换栏；Cmd/Ctrl + Shift + F：格式化 SQL
-        if ((keyCode == 70 || keyCode == 102) && this.win.ActiveWorkspaceTabIndex() == 2) {
-            this.win.HideCompletionPopup();
+        if ((keyCode == 70 || keyCode == 102) && hostWin.ActiveWorkspaceTabIndex() == 2) {
+            hostWin.HideCompletionPopup();
             if (hasShift) {
-                this.win.FormatEditorSql();
+                hostWin.FormatEditorSql();
             } else {
-                this.win.ToggleSqlFindBar();
+                hostWin.ToggleSqlFindBar();
             }
             return true;
         }
 
         // Cmd/Ctrl + .：中断当前正在运行的 SQL 查询
-        if (keyCode == 46 && !hasShift && this.win.ActiveWorkspaceTabIndex() == 2) {
-            this.win.StopActiveQueryExecution();
+        if (keyCode == 46 && !hasShift && hostWin.ActiveWorkspaceTabIndex() == 2) {
+            hostWin.StopActiveQueryExecution();
             return true;
         }
 
         // Cmd/Ctrl + S：数据浏览页原子提交草稿变更；查询编辑器页保存 SQL 脚本（Shift 另存为）
         if (keyCode == 83 || keyCode == 115) {
-            if (this.win.ActiveWorkspaceTabIndex() == 0 && !hasShift) {
-                this.win.CommitStagedBrowseChanges();
+            if (hostWin.ActiveWorkspaceTabIndex() == 0 && !hasShift) {
+                hostWin.CommitStagedBrowseChanges();
                 return true;
             }
-            if (this.win.ActiveWorkspaceTabIndex() == 2) {
-                this.win.HideCompletionPopup();
-                this.win.SaveCurrentQueryScript(hasShift);
+            if (hostWin.ActiveWorkspaceTabIndex() == 2) {
+                hostWin.HideCompletionPopup();
+                hostWin.SaveCurrentQueryScript(hasShift);
                 return true;
             }
         }
 
         // Cmd/Ctrl + O：打开外部 SQL 脚本
         if ((keyCode == 79 || keyCode == 111) && !hasShift) {
-            this.win.ShowWorkspaceTab(2);
-            this.win.OpenSqlScriptFileNative();
+            hostWin.ShowWorkspaceTab(2);
+            hostWin.OpenSqlScriptFileNative();
             return true;
         }
 
         // Cmd/Ctrl + R：刷新当前表数据（带未提交草稿保护）或元数据
         if (keyCode == 82 || keyCode == 114) {
-            if (this.win.ActiveWorkspaceTabIndex() == 0) {
-                this.win.ReloadActiveTableRowsInteractive();
+            if (hostWin.ActiveWorkspaceTabIndex() == 0) {
+                hostWin.ReloadActiveTableRowsInteractive();
             } else {
-                this.win.RefreshActiveSchema();
+                hostWin.RefreshActiveSchema();
             }
             return true;
         }
 
-        return false;
+        return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
     }
 }

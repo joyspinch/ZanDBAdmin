@@ -852,6 +852,20 @@ public partial class MainWindow {
         return this.activeModal != null;
     }
 
+    // 判断当前键盘输入根是否为浮层/弹窗（如 ConnectionDialog、RowEditorDialog、下拉菜单等）：
+    // 弹窗打开时屏蔽主工作台背景快捷键（如 Cmd+W 关标签），但保留弹窗内 Input/TextArea 的复制粘贴与编辑键位分发。
+    public bool IsOverlayInputRoot(Control inputRoot) {
+        if (inputRoot == null || this.mainToolStrip == null) { return false; }
+        Control? cur = this.mainToolStrip;
+        int guard = 0;
+        while (cur != null && guard < 32) {
+            if (cur == inputRoot) { return false; }
+            cur = cur!.Parent();
+            guard = guard + 1;
+        }
+        return true;
+    }
+
     public void DismissActiveModalByEscape() {
         this.pendingConfirmAction = null;
         this.CloseActiveModal();

@@ -42,64 +42,7 @@ public partial class DbSession {
 
     // 打开一条与当前 profile 配置一致的独立物理 SQL 连接（用于查询页签隔离、后台探针或断线自动重连）。
     public async IDbConnection? OpenStandaloneSqlConnectionAsync() {
-        int kind = this.profile.engine;
-        string host = this.profile.host.Length > 0 ? this.profile.host : "127.0.0.1";
-        int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
-
-        if (kind == EngineKind.SQLite) {
-            string path = this.profile.filePath.Length > 0 ? this.profile.filePath : ":memory:";
-            SqliteConnection c = SqliteConnection.Open(path);
-            if (c != null && c.IsConnected()) {
-                try { await c.ExecuteAsync("PRAGMA busy_timeout = 3000;", new DbParams()); } catch (Exception e) { }
-                return c;
-            }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
-            MySqlConnection c = this.profile.useTls
-                ? await MySqlConnection.OpenSecureParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
-                : await MySqlConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password, false);
-            if (c != null && c.IsConnected()) { return c; }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (EngineKind.IsPgFamily(kind)) {
-            PgConnection c = await PgConnection.OpenParamsAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
-            if (c != null && c.IsConnected()) { return c; }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (kind == EngineKind.SqlServer) {
-            SqlServerConnection c = this.profile.useTls
-                ? await SqlServerConnection.OpenSecureAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
-                : await SqlServerConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
-            if (c != null && c.IsConnected()) { return c; }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (kind == EngineKind.Firebird) {
-            FirebirdConnection c = await FirebirdConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls);
-            if (c != null && c.IsConnected()) { return c; }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (kind == EngineKind.TDengine) {
-            TDengineConnection c = TDengineConnection.Open(host, port, this.profile.user, this.profile.password);
-            if (c != null && c.IsConnected()) { return c; }
-            if (c != null) { try { c.Close(); } catch (Exception) { } }
-            return null;
-        }
-        if (kind == EngineKind.ODBC) {
-#if ENABLE_ODBC
-            if (this.profile.odbcConnStr.Length > 0) {
-                DbConnection c = DbConnection.OpenODBC(this.profile.odbcConnStr);
-                if (c != null && c.IsConnected()) { return c; }
-                if (c != null) { try { c.Close(); } catch (Exception) { } }
-            }
-#endif
-        }
-        return null;
+        return await this.OpenCoreSqlConnectionAsync();
     }
 
     // 主浏览连接空闲断线自动透明重连（当连接未处于未提交事务时自动恢复底层会话）。
@@ -213,12 +156,12 @@ public partial class DbSession {
         int kind = this.profile.engine;
         if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
             try {
-                DbResult r = await opened.QueryAsync("SELECT CONNECTION_ID()", new DbParams());
+                DbResult r = await opened.QueryAsync("SELECT CONNECTION_ID()");
                 if (r != null && r.RowCount() > 0) { slot.backendId = r.GetLong(0, 0); }
             } catch (Exception e) { }
         } else if (EngineKind.IsPgFamily(kind)) {
             try {
-                DbResult r = await opened.QueryAsync("SELECT pg_backend_pid()", new DbParams());
+                DbResult r = await opened.QueryAsync("SELECT pg_backend_pid()");
                 if (r != null && r.RowCount() > 0) { slot.backendId = r.GetLong(0, 0); }
             } catch (Exception e) { }
         }
@@ -356,14 +299,14 @@ public partial class DbSession {
         slot.isRunning = true;
         try {
             if (DbSession.ExpectsResultSet(cmd)) {
-                DbResult res = await slot.sqlConn!.QueryAsync(cmd, new DbParams());
+                DbResult res = await slot.sqlConn!.QueryAsync(cmd);
                 slot.isRunning = false;
                 if (slot.cancelRequested) {
                     return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
                 return QueryOutcome.Rows(cmd, res, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
-            int affected = await slot.sqlConn!.ExecuteAsync(cmd, new DbParams());
+            int affected = await slot.sqlConn!.ExecuteAsync(cmd);
             slot.isRunning = false;
             return QueryOutcome.Exec(cmd, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {

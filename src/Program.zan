@@ -3,6 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
 using Zan.Keychain;
 
 namespace ZanDBAdmin;
@@ -613,12 +617,170 @@ public class Program {
             return 1;
         }
 
+        // 11. WorkbenchKeyRouter 文本框复制粘贴/全选/剪切/撤销（常规态 + 弹窗浮层态）与 MySQL 主机归一化及精确连接诊断回归
+        if (!Program.VerifyKeyRouterClipboardAndMySqlDiag()) {
+            mgr.CloseAll();
+            return 1;
+        }
+
         mgr.CloseAll();
         try { Directory.DeleteRecursive(tmpDir); } catch (Exception cleanEx) { }
         Console.WriteLine("SMOKE PASS: vault_aes256gcm=OK, sql_guard=OK, tab_pool_cancel_ms=" + Convert.ToString(cancelElapsed)
             + ", staged_tx_nopk=OK, fk_jump=OK, migrate_conflicts=" + Convert.ToString(pre.conflictTableCount)
-            + ", ac_chain=OK, history_favorites=OK");
+            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql_diag=OK");
         return 0;
+    }
+
+    static void PaintOffscreen(App app, Control root) {
+        app.BeginOffscreenFrame();
+        root.RenderInside(app, new Rect(0, 0, 360, 160));
+        app.EndOffscreenFrame();
+    }
+
+    static void SendOffscreenKey(App app, Control root, int code, int mods) {
+        app.ProcessOffscreenInput(4, 0, 0, 0, code, mods, 0);
+        app.ProcessOffscreenInput(5, 0, 0, 0, code, mods, 0);
+        Program.PaintOffscreen(app, root);
+    }
+
+    static void TypeOffscreenText(App app, Control root, string text) {
+        for (int i = 0; i < text.Length; i = i + 1) {
+            app.ProcessOffscreenInput(6, 0, 0, 0, text[i] & 255, 0, 0);
+        }
+        Program.PaintOffscreen(app, root);
+    }
+
+    static bool VerifyKeyRouterClipboardAndMySqlDiag() {
+        if (DbSession.NormalizeTcpHost("localhost") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost(" LOCALHOST ") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost("[::1]") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost("db.prod.internal") != "db.prod.internal") {
+            Console.WriteLine("FAIL: DbSession.NormalizeTcpHost regression");
+            return false;
+        }
+        string diagRefused = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "connect failed: 61");
+        string diagAuth = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1045: Access denied for user 'root'@'localhost'");
+        string diagNoDb = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1049: Unknown database 'missing_db'");
+        if (diagRefused.IndexOf("连接被拒绝", 0) < 0 || diagRefused.IndexOf("MAMP", 0) < 0
+            || diagAuth.IndexOf("认证失败", 0) < 0 || diagAuth.IndexOf("1045", 0) < 0
+            || diagNoDb.IndexOf("目标数据库不存在", 0) < 0 || diagNoDb.IndexOf("1049", 0) < 0) {
+            Console.WriteLine("FAIL: DbSession.FormatConnectError diagnostic regression");
+            return false;
+        }
+
+        // 验证本机未监听端口上的真实 MySQL 连接返回精确 ECONNREFUSED 诊断而非裸“连接失败”或“no handshake”
+        ConnectionProfile closedMy = new ConnectionProfile();
+        closedMy.engine = EngineKind.MySQL;
+        closedMy.host = "localhost";
+        closedMy.port = 65431;
+        closedMy.user = "root";
+        closedMy.useTls = false;
+        DbSession closedSess = new DbSession(closedMy);
+        bool closedOk = closedSess.ConnectSync();
+        if (closedOk || closedSess.lastError.IndexOf("连接被拒绝", 0) < 0 || closedSess.lastError.IndexOf("connect failed:", 0) < 0) {
+            Console.WriteLine("FAIL: MySQL closed-port ConnectSync did not report ECONNREFUSED diagnostic: " + closedSess.lastError);
+            closedSess.Close();
+            return false;
+        }
+        closedSess.Close();
+
+        // 验证安装 WorkbenchKeyRouter 后 Input 在常规工作台与弹窗浮层态下均可正常路由并执行 Cmd/Ctrl+A/C/V/X/Z 及方向选区
+        string scopeName = "zandbadmin.smoke." + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        bool isolated = NativeClipboard.BeginIsolatedScope(scopeName);
+        string savedClip = isolated ? "" : NativeClipboard.GetText();
+        App offApp = App.CreateOffscreen("KeyRouterSmoke", 360, 160);
+        MainWindow hostWin = new MainWindow();
+        WorkbenchKeyRouter router = new WorkbenchKeyRouter(hostWin);
+        offApp.UseKeyRouter(router);
+        Column root = new Column();
+        Input inp = new Input("SQL 筛选或连接框");
+        root.Add(inp);
+        offApp.SetRootControl(root);
+        Program.PaintOffscreen(offApp, root);
+        offApp.ProcessOffscreenInput(2, 60, 14, 0, 0, 0, 0);
+        Program.PaintOffscreen(offApp, root);
+        offApp.ProcessOffscreenInput(3, 60, 14, 0, 0, 0, 0);
+        Program.PaintOffscreen(offApp, root);
+
+        bool ok = true;
+        try {
+            if (!inp.IsFocused(offApp)) {
+                Console.WriteLine("FAIL: Offscreen Input did not acquire focus");
+                ok = false;
+            }
+            int mod = 1; // Zan.Gui KeyStroke.CanonicalMods 将 bit0=1 统一映射为当前宿主平台主修饰键（macOS Cmd / Windows Ctrl）
+            if (ok) {
+                Program.TypeOffscreenText(offApp, root, "hello world");
+                Program.SendOffscreenKey(offApp, root, 65, mod); // Cmd/Ctrl + A
+                if (router.LastTextAction() != "text.SelectAll" || inp.SelText() != "hello world") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed SelectAll: action=" + router.LastTextAction() + ", sel=" + inp.SelText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                Program.TypeOffscreenText(offApp, root, "SELECT 1");
+                if (inp.GetText() != "SELECT 1") {
+                    Console.WriteLine("FAIL: SelectAll replacement failed, got: " + inp.GetText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                Program.SendOffscreenKey(offApp, root, 90, mod); // Cmd/Ctrl + Z
+                if (router.LastTextAction() != "text.Undo") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed Undo dispatch: " + router.LastTextAction());
+                    ok = false;
+                }
+                Program.SendOffscreenKey(offApp, root, 67, mod); // Cmd/Ctrl + C
+                bool sawCopy = router.LastTextAction() == "text.Copy";
+                Program.SendOffscreenKey(offApp, root, 86, mod); // Cmd/Ctrl + V
+                bool sawPaste = router.LastTextAction() == "text.Paste";
+                Program.SendOffscreenKey(offApp, root, 88, mod); // Cmd/Ctrl + X
+                bool sawCut = router.LastTextAction() == "text.Cut";
+                if (!sawCopy || !sawPaste || !sawCut) {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed Copy/Paste/Cut action routing");
+                    ok = false;
+                }
+            }
+            // 若当前运行环境开放系统粘贴板服务（非沙盒隔离 CLI），同时校验完整 NSPasteboard/Win32 粘贴往返
+            string sample = "mysql://root:pass@127.0.0.1:3306/orders";
+            bool hasHostPasteboard = NativeClipboard.SetText(sample) && NativeClipboard.GetText() == sample;
+            if (ok && hasHostPasteboard) {
+                inp.SetText("");
+                Program.SendOffscreenKey(offApp, root, 86, mod); // Paste
+                if (inp.GetText() != sample) {
+                    Console.WriteLine("FAIL: Live clipboard Paste mismatch: " + inp.GetText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                Modal modal = new Modal("连接配置弹窗回归");
+                Input modalInp = new Input("127.0.0.1");
+                modalInp.SetText("127.0.0.1:3306");
+                modal.Add(modalInp);
+                modal.Show(offApp);
+                Program.PaintOffscreen(offApp, root);
+                modalInp.liveApp = offApp;
+                offApp.focus.SetFocused(modalInp.WidgetId(), modalInp);
+                bool modalSelAll = router.RouteKeyDown(offApp, modalInp, offApp.KeyboardInputRoot(), 65, mod);
+                string modalSel = modalInp.SelText();
+                bool modalPaste = router.RouteKeyDown(offApp, modalInp, offApp.KeyboardInputRoot(), 86, mod);
+                string modalPasteAct = router.LastTextAction();
+                modal.Hide();
+                if (!modalSelAll || modalSel != "127.0.0.1:3306" || !modalPaste || modalPasteAct != "text.Paste") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter blocked Modal Input SelectAll/Paste");
+                    ok = false;
+                }
+            }
+        } finally {
+            if (isolated) {
+                NativeClipboard.EndIsolatedScope();
+            } else if (savedClip != null && savedClip.Length > 0) {
+                NativeClipboard.SetText(savedClip);
+            }
+            offApp.SetRootControl(null);
+            offApp.canvas.Destroy();
+        }
+        return ok;
     }
 
     static List<string> rowColsOrNames(TableMeta meta) {
