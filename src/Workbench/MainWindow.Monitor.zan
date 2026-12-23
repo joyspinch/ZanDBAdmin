@@ -200,7 +200,7 @@ public partial class MainWindow {
         this.monHealthBadge = new Label("待采集");
         this.monHealthBadge!.AddClass("db-badge");
 
-        this.monSummaryLabel = new Label("选择已连接数据库并点击“采集指标”或开启自动轮询");
+        this.monSummaryLabel = new Label("选择连接后点击采集");
         this.monSummaryLabel!.AddClass("db-muted");
         this.monSummaryLabel!.AddClass("db-min-zero");
 
@@ -221,10 +221,10 @@ public partial class MainWindow {
         });
 
         List<string> autoOpts = new List<string>{
-            "手动采集", "自动 1 秒", "自动 2 秒", "自动 5 秒", "自动 10 秒"
+            "手动", "1 秒", "2 秒", "5 秒", "10 秒"
         };
         this.monAutoSelect = SelectBox.FromOptions(autoOpts, "自动刷新");
-        this.monAutoSelect!.InlineStyle("width: 102px; flex-shrink: 0;");
+        this.monAutoSelect!.InlineStyle("width: 76px; flex-shrink: 0;");
         this.monAutoSelect!.SetIndex(0);
         this.monAutoSelect!.Change.Add(() => {
             int idx = this.monAutoSelect!.SelectedIndex;
@@ -239,7 +239,7 @@ public partial class MainWindow {
             }
         });
 
-        Button btnResetBase = new Button("重置基线").Ghost().Small();
+        Button btnResetBase = new Button("重置").Ghost().Small();
         btnResetBase.AddClass("db-no-shrink");
         btnResetBase.Tip = "清空当前连接的速率差值基线与 60 点趋势曲线重新采样";
         btnResetBase.Click.Add(() => {
@@ -253,9 +253,10 @@ public partial class MainWindow {
         btnExportRep.Tip = "导出完整 Markdown 数据库性能巡检与健康诊断报告";
         btnExportRep.Click.Add(() => { this.ExportMonitorDiagnosticReport(); });
 
-        this.btnMonRefresh = new Button("采集指标").Primary().Small();
+        this.btnMonRefresh = new Button("采集").Primary().Small();
         this.btnMonRefresh!.AddClass("db-no-shrink");
         this.btnMonRefresh!.Icon = "refresh";
+        this.btnMonRefresh!.Tip = "Cmd/Ctrl+R 立即采集最新实时指标快照";
         this.btnMonRefresh!.Click.Add(() => { this.RefreshPerfMonitor(); });
 
         right.Add(this.monFilterInput);
@@ -815,12 +816,14 @@ public partial class MainWindow {
             : (snap.healthLevel == PerfSnapshot.HealthWarn ? "db-badge-ro" : "db-badge-ok");
 
         string engineTitle = (snap.serverVersion != null && snap.serverVersion.Length > 0)
-            ? snap.serverVersion
+            ? SchemaCatalog.ShortServerVersion(snap.serverVersion)
             : (snap.engineLabel != null ? snap.engineLabel : "");
         string sumText = snap.statusSummary != null ? snap.statusSummary : "";
-        this.monSummaryLabel!.Text = (engineTitle.Length > 0 && sumText.Length > 0)
+        string fullSum = (engineTitle.Length > 0 && sumText.Length > 0)
             ? (engineTitle + " · " + sumText)
             : (engineTitle + sumText);
+        this.monSummaryLabel!.Tip = fullSum;
+        this.monSummaryLabel!.Text = BrowseTabModel.TruncateUtf8(fullSum, 18, "…");
 
         // 2. 确定性健康审计告警横幅
         if (snap.advisories != null && snap.advisories.Count > 0) {
@@ -894,7 +897,7 @@ public partial class MainWindow {
         DbSession? sess = this.ResolveMonitorTargetSession();
         this.monRefreshing = true;
         if (this.btnMonRefresh != null) { this.btnMonRefresh!.Disabled.Set(true); }
-        if (this.monSummaryLabel != null) { this.monSummaryLabel!.Text = "正在采集实时性能与诊断快照..."; }
+        if (this.monSummaryLabel != null) { this.monSummaryLabel!.Text = "采集中..."; }
         if (this.app != null) { this.app!.RequestRedraw(); }
 
         PerfSnapshot? snap = null;

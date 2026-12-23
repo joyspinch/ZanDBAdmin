@@ -9,22 +9,17 @@ namespace ZanDBAdmin;
 // 商业级键盘快捷键与 IDE 补全候选导航路由器：
 // - 内置标准 TextActions 键位分发器（textDispatcher）：所有未被工作台全局快捷键接管的按键（包括所有弹窗 Modal 内的输入框），
 //   统一交由 KeyDispatcher 分发标准文本编辑动作（Cmd/Ctrl+C/V/X/A/Z/Shift+Z、方向键选区、按词移动/删除、Home/End）；
-//   解决 App.RouteKeyThroughKeymap 标记 KeymapConsultedKey 后 TextInputBase 不再二次回退解析键位的问题；
-// - SQL 编辑器候选浮层打开时：
-//     ↑ / ↓          在候选列表间移动高亮（不挪动编辑器当前行光标）
-//     Tab / Enter    采纳当前高亮的候选词原地补全（并精准抑制尾随制表符/换行）
-//     Esc            收起候选浮层并保持编辑器焦点
-// - SQL 编辑器常规态：
-//     Ctrl + Space   在当前光标处主动唤起 Schema / SQL 候选浮层
-//     Tab            光标紧邻词前缀 / . / 子句时直接触发补全，否则插入 2 空格缩进（不丢失焦点）
-// - 全局工作台快捷键：
-//     Cmd/Ctrl + Enter       运行光标所在 SQL 语句
-//     Cmd/Ctrl + Shift+Enter 运行编辑器全部 SQL
-//     Cmd/Ctrl + E           EXPLAIN 执行计划
-//     Cmd/Ctrl + F / Shift+F 查找替换 / 格式化 SQL
+// - 快速跳转面板（Cmd/Ctrl+K 或 Cmd/Ctrl+P）：支持 ↑/↓ 选目标、Enter 立即跳转、Esc 关闭；
+// - 全场景效率键位：
+//     Cmd/Ctrl + K / P       打开全局快速跳转面板（表 / 数据库 / 连接 / 常用动作）
+//     Cmd/Ctrl + B           一键折叠 / 展开左侧对象浏览器侧栏
+//     Cmd/Ctrl + 1..6        一键切换 6 大主工作区页签
+//     Cmd/Ctrl + F           按当前工作区上下文聚焦筛选框或打开 SQL 查找替换栏
+//     Cmd/Ctrl + Enter       运行光标所在或选中 SQL 语句（Shift 运行全部）
+//     Cmd/Ctrl + E / Shift+F EXPLAIN 执行计划 / 格式化 SQL
 //     Cmd/Ctrl + T / W       新建查询标签页 / 关闭当前标签页
 //     Cmd/Ctrl + I / D / N   行检视器开关 / 克隆行 / 新建行
-//     Cmd/Ctrl + R           刷新当前表数据或元数据
+//     Cmd/Ctrl + R           刷新当前表数据、性能监测快照或元数据
 [ThreadSafe]
 public class WorkbenchKeyRouter : IKeyRouter {
     weak MainWindow win;
@@ -51,6 +46,28 @@ public class WorkbenchKeyRouter : IKeyRouter {
         if (hostWin == null) {
             return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
         }
+
+        // 快速跳转命令面板（Cmd/Ctrl+K）处于打开态时：优先接管 ↑/↓ 移动与 Enter 跳转，其余按键正常输入到搜索框
+        if (hostWin.IsQuickJumpOpen()) {
+            if (keyCode == 27 && mods == 0) {
+                hostWin.CloseQuickJumpModal();
+                return true;
+            }
+            if (keyCode == 38 && mods == 0) {
+                hostWin.MoveQuickJumpSelection(-1);
+                return true;
+            }
+            if (keyCode == 40 && mods == 0) {
+                hostWin.MoveQuickJumpSelection(1);
+                return true;
+            }
+            if ((keyCode == 13 || keyCode == 10) && mods == 0) {
+                hostWin.ExecuteSelectedQuickJump();
+                return true;
+            }
+            return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
+        }
+
         if (hostWin.HasActiveModal() || hostWin.IsOverlayInputRoot(inputRoot)) {
             if (hostWin.HasActiveModal() && keyCode == 27 && mods == 0) {
                 hostWin.DismissActiveModalByEscape();
@@ -67,14 +84,12 @@ public class WorkbenchKeyRouter : IKeyRouter {
         bool inTextControl = focused != null && (focused is TextInputBase);
 
         if (hostWin.IsSqlEditorFocused(focused)) {
-            // Ctrl+Space（或 Alt+Space）：主动在光标下方打开 IDE 候选补全弹窗
             if (keyCode == 32 && ((hasCtrl && !hasCmd) || (hasAlt && !hasPrimary)) && !hasShift) {
                 hostWin.TriggerManualCompletion();
                 return true;
             }
 
             if (hostWin.IsCompletionPopupOpen()) {
-                // ↑ / ↓ 切换高亮候选词（消费事件使编辑器光标不跨行跳走）
                 if (keyCode == 38 && !hasPrimary && !hasShift && !hasAlt) {
                     hostWin.MoveCompletionSelection(-1);
                     return true;
@@ -83,7 +98,6 @@ public class WorkbenchKeyRouter : IKeyRouter {
                     hostWin.MoveCompletionSelection(1);
                     return true;
                 }
-                // Tab 或无修饰键 Enter：立即采纳当前高亮的候选词
                 if (keyCode == 9 && !hasPrimary && !hasShift && !hasAlt) {
                     hostWin.AcceptSelectedCompletion(false);
                     return true;
@@ -92,7 +106,6 @@ public class WorkbenchKeyRouter : IKeyRouter {
                     hostWin.AcceptSelectedCompletion(true);
                     return true;
                 }
-                // Esc：关闭候选浮层但保留编辑器焦点
                 if (keyCode == 27) {
                     hostWin.HideCompletionPopup();
                     return true;
@@ -102,7 +115,6 @@ public class WorkbenchKeyRouter : IKeyRouter {
                     hostWin.CloseSqlFindBar();
                     return true;
                 }
-                // 浮层未打开时按 Tab：若光标后有待补全标识或子句则触发补全，否则插入代码缩进且不跳失焦点
                 if (keyCode == 9 && !hasPrimary && !hasAlt) {
                     if (hostWin.HandleEditorTabKey(hasShift)) {
                         return true;
@@ -110,13 +122,11 @@ public class WorkbenchKeyRouter : IKeyRouter {
                 }
             }
 
-            // Cmd/Ctrl + /：单行或选区多行 SQL 注释一键切换
             if (keyCode == 47 && hasPrimary && !hasShift && !hasAlt) {
                 hostWin.ToggleEditorLineComment();
                 return true;
             }
 
-            // 左右上下方向键 / Home / End / 全选移动光标或选区后同步刷新浮层与行号列号指示器
             if ((keyCode >= 35 && keyCode <= 40) || ((keyCode == 65 || keyCode == 97) && hasPrimary)) {
                 hostWin.ScheduleCompletionRefresh(false);
             }
@@ -127,6 +137,25 @@ public class WorkbenchKeyRouter : IKeyRouter {
 
         if (!hasPrimary || hasAlt) {
             return this.DelegateToTextKeymap(app, focused, inputRoot, keyCode, mods);
+        }
+
+        // Cmd/Ctrl + K 或 Cmd/Ctrl + P：随处唤起全局快速跳转命令面板
+        if (!hasShift && (keyCode == 75 || keyCode == 107 || keyCode == 80 || keyCode == 112)) {
+            hostWin.HideCompletionPopup();
+            hostWin.OpenQuickJumpModal();
+            return true;
+        }
+
+        // Cmd/Ctrl + B：一键折叠/展开左侧对象浏览器侧栏
+        if (!hasShift && (keyCode == 66 || keyCode == 98)) {
+            hostWin.ToggleLeftSidebar();
+            return true;
+        }
+
+        // Cmd/Ctrl + 1..6：一键直达 6 大主工作区页签
+        if (!hasShift && keyCode >= 49 && keyCode <= 54) {
+            hostWin.ShowWorkspaceTab(keyCode - 49);
+            return true;
         }
 
         if (keyCode == 13 || keyCode == 10) {
@@ -153,13 +182,13 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + D：数据浏览页快速克隆选中行新增（不在文本输入框焦点内抢键）
+        // Cmd/Ctrl + D：数据浏览页快速克隆选中行新增
         if ((keyCode == 68 || keyCode == 100) && !hasShift && !inTextControl && hostWin.ActiveWorkspaceTabIndex() == 0) {
             hostWin.DuplicateSelectedBrowseRow();
             return true;
         }
 
-        // Cmd/Ctrl + N：数据浏览页快速新增行（不在文本输入框焦点内抢键）
+        // Cmd/Ctrl + N：数据浏览页快速新增行
         if ((keyCode == 78 || keyCode == 110) && !hasShift && !inTextControl && hostWin.ActiveWorkspaceTabIndex() == 0) {
             hostWin.StartQuickAddRow();
             return true;
@@ -179,15 +208,17 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + F：打开/聚焦 SQL 内联查找与替换栏；Cmd/Ctrl + Shift + F：格式化 SQL
-        if ((keyCode == 70 || keyCode == 102) && hostWin.ActiveWorkspaceTabIndex() == 2) {
-            hostWin.HideCompletionPopup();
-            if (hasShift) {
+        // Cmd/Ctrl + F：全页面上下文搜索/筛选；Cmd/Ctrl + Shift + F：查询页格式化 SQL
+        if (keyCode == 70 || keyCode == 102) {
+            if (hasShift && hostWin.ActiveWorkspaceTabIndex() == 2) {
+                hostWin.HideCompletionPopup();
                 hostWin.FormatEditorSql();
-            } else {
-                hostWin.ToggleSqlFindBar();
+                return true;
             }
-            return true;
+            if (!hasShift) {
+                hostWin.FocusContextSearchOrFind();
+                return true;
+            }
         }
 
         // Cmd/Ctrl + .：中断当前正在运行的 SQL 查询
@@ -196,7 +227,7 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + S：数据浏览页原子提交草稿变更；查询编辑器页保存 SQL 脚本（Shift 另存为）
+        // Cmd/Ctrl + S：数据浏览页原子提交草稿变更；查询编辑器页保存 SQL 脚本
         if (keyCode == 83 || keyCode == 115) {
             if (hostWin.ActiveWorkspaceTabIndex() == 0 && !hasShift) {
                 hostWin.CommitStagedBrowseChanges();
@@ -216,9 +247,9 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + R：刷新当前表数据（带未提交草稿保护）、性能监测快照或元数据
+        // Cmd/Ctrl + R：刷新当前表数据、性能监测快照或元数据
         if (keyCode == 82 || keyCode == 114) {
-            if (hostWin.ActiveWorkspaceTabIndex() == 0) {
+            if (hostWin.ActiveWorkspaceTabIndex() == 0 && hostWin.HasOpenBrowseTabs()) {
                 hostWin.ReloadActiveTableRowsInteractive();
             } else if (hostWin.ActiveWorkspaceTabIndex() == 3) {
                 hostWin.RefreshPerfMonitor();

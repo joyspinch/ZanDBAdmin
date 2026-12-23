@@ -4,12 +4,16 @@ using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关与 1~50000 自定义每页行数，采用原子替换落盘）。
+// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关、侧栏展开与宽度、上次活跃连接/工作区页签及 1~50000 自定义每页行数，采用原子替换落盘）。
 [ThreadSafe]
 public class UiPrefsStore {
     public string skinName = "obsidian";
-    public bool inspectorOpen = true;
+    public bool inspectorOpen = false;
     public int pageSize = 100;
+    public bool sidebarOpen = true;
+    public int sidebarWidth = 276;
+    public string lastConnId = "";
+    public int lastWorkspaceTab = 0;
 
     public UiPrefsStore() { }
 
@@ -23,10 +27,21 @@ public class UiPrefsStore {
             if (doc != null && doc.IsObject()) {
                 string s = doc.Str("skinName", "obsidian");
                 if (s != null && s.Length > 0) { p.skinName = s; }
-                p.inspectorOpen = doc.Bool("inspectorOpen", true);
+                p.inspectorOpen = doc.Bool("inspectorOpen", false);
                 int ps = doc.Int("pageSize", 100);
                 if (ps >= 1 && ps <= 50000) {
                     p.pageSize = ps;
+                }
+                p.sidebarOpen = doc.Bool("sidebarOpen", true);
+                int sw = doc.Int("sidebarWidth", 276);
+                if (sw >= 180 && sw <= 520) {
+                    p.sidebarWidth = sw;
+                }
+                string cid = doc.Str("lastConnId", "");
+                if (cid != null) { p.lastConnId = cid; }
+                int wt = doc.Int("lastWorkspaceTab", 0);
+                if (wt >= 0 && wt <= 5) {
+                    p.lastWorkspaceTab = wt;
                 }
             }
         } catch (Exception ex) {
@@ -42,10 +57,16 @@ public class UiPrefsStore {
                 Directory.CreateDirectoryRecursive(baseDir);
             }
             int clampedPageSize = this.pageSize >= 1 ? (this.pageSize <= 50000 ? this.pageSize : 50000) : 100;
+            int clampedSideW = this.sidebarWidth >= 180 ? (this.sidebarWidth <= 520 ? this.sidebarWidth : 520) : 276;
+            int clampedTab = this.lastWorkspaceTab >= 0 ? (this.lastWorkspaceTab <= 5 ? this.lastWorkspaceTab : 0) : 0;
             JsonValue doc = JsonValue.NewObject();
             doc.PutStr("skinName", this.skinName != null && this.skinName.Length > 0 ? this.skinName : "obsidian");
             doc.PutBool("inspectorOpen", this.inspectorOpen);
             doc.PutInt("pageSize", (long)clampedPageSize);
+            doc.PutBool("sidebarOpen", this.sidebarOpen);
+            doc.PutInt("sidebarWidth", (long)clampedSideW);
+            doc.PutStr("lastConnId", this.lastConnId != null ? this.lastConnId : "");
+            doc.PutInt("lastWorkspaceTab", (long)clampedTab);
             ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "ui_prefs.json"), JsonSerializer.SerializePretty(doc));
         } catch (Exception ex) {
             DbAdminDiagnostics.RecordException("save_ui_prefs", ex, false);

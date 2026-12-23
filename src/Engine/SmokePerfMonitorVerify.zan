@@ -273,6 +273,33 @@ public class SmokePerfMonitorVerify {
             return false;
         }
 
+        // 验证 Quick Jump 确定性首字母缩写/前缀评分与工作台偏好持久化
+        if (MainWindow.ScoreQuickJumpMatch("oi", "order_items", "") != 700
+            || MainWindow.ScoreQuickJumpMatch("vos", "v_order_summary", "") != 700
+            || MainWindow.ScoreQuickJumpMatch("users", "users", "") != 1000) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: ScoreQuickJumpMatch deterministic acronym/exact scoring regression");
+            return false;
+        }
+        string uxPrefDir = tmpDir + "/ux_prefs_check";
+        UiPrefsStore defUx = UiPrefsStore.Load(uxPrefDir);
+        if (defUx.inspectorOpen || !defUx.sidebarOpen) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: UiPrefsStore default inspectorOpen=false / sidebarOpen=true mismatch");
+            return false;
+        }
+        defUx.sidebarOpen = false;
+        defUx.sidebarWidth = 312;
+        defUx.lastConnId = "conn-prod-1";
+        defUx.lastWorkspaceTab = 3;
+        defUx.Save(uxPrefDir);
+        UiPrefsStore reUx = UiPrefsStore.Load(uxPrefDir);
+        if (reUx.sidebarOpen || reUx.sidebarWidth != 312 || reUx.lastConnId != "conn-prod-1" || reUx.lastWorkspaceTab != 3) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: UiPrefsStore sidebar/lastConnId/lastWorkspaceTab persistence failed");
+            return false;
+        }
+
         mgr.CloseAll();
         return true;
     }

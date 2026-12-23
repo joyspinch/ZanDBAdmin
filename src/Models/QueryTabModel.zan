@@ -6,7 +6,8 @@ namespace ZanDBAdmin;
 
 // 单个独立 SQL / Redis 查询页签的状态快照：
 // - 独立绑定所属连接（connId / connName）与外部 .sql 脚本路径（savedFilePath + isDirty 未保存星标）；
-// - 独立保存多语句批量执行产生的全部结果集（resultSets / resultTitles），支持多结果集标签页切换。
+// - 支持标记初始自动生成的示例模板（isAutoTemplate），在用户切换到真实业务库且未手改编辑器时自动切换为该库真实首表查询；
+// - 独立保存多语句批量执行产生的全部结果集（resultSets / resultTitles）及错误/DML 反馈摘要。
 [ThreadSafe]
 public class QueryTabModel {
     static int s_nextUid = 1;
@@ -25,6 +26,11 @@ public class QueryTabModel {
     public string savedFilePath = "";
     public bool isDirty = false;
     public bool isRunning = false;
+    public bool isAutoTemplate = false;
+    public bool lastRunFailed = false;
+    public string lastErrorSql = "";
+    public string lastErrorDetail = "";
+    public string lastExecFeedback = "";
 
     public QueryTabModel() {
         this.tabId = QueryTabModel.AllocTabId();

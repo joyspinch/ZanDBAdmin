@@ -608,14 +608,17 @@ public partial class MainWindow {
             this.RefreshMigrateSessionOptions();
             this.UpdateEditorDefaultHint();
             this.RefreshCompletions();
+            this.RefreshBrowseEmptyOverview();
             if (this.currentWorkspaceTab == 1 && this.activeTableName.Length == 0) {
                 this.EnsureDefaultStructureTableLoaded();
             }
 
-            if (!this.autoRanInitialSample && !EngineKind.IsRedis(profile.engine) && opened.catalog.tables.Count > 0) {
+            bool isSampleGroup = MainWindow.NormalizeGroupName(profile.groupName) == "本地示例";
+            if (!this.autoRanInitialSample && isSampleGroup && !EngineKind.IsRedis(profile.engine) && opened.catalog.tables.Count > 0) {
                 this.autoRanInitialSample = true;
                 this.ExecuteEditorQuery(false);
             }
+            this.PersistUiPrefs();
             this.app!.RequestRedraw();
         });
     }

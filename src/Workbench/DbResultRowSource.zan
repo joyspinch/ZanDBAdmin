@@ -75,11 +75,19 @@ public class DbResultRowSource : DataSource {
         return true;
     }
 
+    static string FormatSingleLinePreview(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        bool hasNewline = s.IndexOf("\n", 0) >= 0 || s.IndexOf("\r", 0) >= 0;
+        if (!hasNewline && s.Length <= 240) { return s; }
+        string flat = hasNewline ? s.Replace("\r\n", " \\n ").Replace("\n", " \\n ").Replace("\r", " \\n ") : s;
+        return flat.Length > 240 ? BrowseTabModel.TruncateUtf8(flat, 240, "…") : flat;
+    }
+
     public override string CellText(int row, int col) {
         if (this.data == null || row < 0 || row >= this.data.RowCount() || col < 0 || col >= this.data.ColumnCount()) {
             return "";
         }
-        string rawDisp = this.IsCellNull(row, col) ? "NULL" : this.RawValue(row, col);
+        string rawDisp = this.IsCellNull(row, col) ? "NULL" : DbResultRowSource.FormatSingleLinePreview(this.RawValue(row, col));
         if (this.stagedRef != null) {
             if (col == 0 && this.stagedRef!.IsRowDeleted(row)) {
                 return "[待删] " + rawDisp;

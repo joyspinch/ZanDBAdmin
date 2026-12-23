@@ -50,17 +50,23 @@ public partial class MainWindow {
         Flex topBar = Flex.Row().Between().AlignCenter();
         topBar.AddClass("db-toolbar-strip");
 
-        Label titleLbl = new Label("跨库数据迁移、冲突预检与整库 SQL Dump");
+        Label titleLbl = new Label("跨库迁移与 SQL 转储");
         titleLbl.AddClass("db-section-title");
 
         Flex topActs = Flex.Row().AlignCenter();
         topActs.AddClass("db-subbar");
 
-        Button btnQuickTarget = new Button("+ 新建本地目标库").Ghost().Small();
+        Button btnSwapEndpoints = new Button("互换").Ghost().Small();
+        btnSwapEndpoints.AddClass("db-no-shrink");
+        btnSwapEndpoints.Tip = "一键互换源数据库与目标数据库下拉选择";
+        btnSwapEndpoints.Click.Add(() => { this.SwapMigrationEndpoints(); });
+
+        Button btnQuickTarget = new Button("+ 目标库").Ghost().Small();
         btnQuickTarget.AddClass("db-no-shrink");
+        btnQuickTarget.Tip = "快速创建一个本地 SQLite 目标库用于跨库迁移演练或备份";
         btnQuickTarget.Click.Add(() => { this.CreateQuickLocalTargetDb(); });
 
-        Button btnReloadSess = new Button("刷新连接").Ghost().Small();
+        Button btnReloadSess = new Button("刷新").Ghost().Small();
         btnReloadSess.AddClass("db-no-shrink");
         btnReloadSess.Click.Add(() => { this.RefreshMigrateSessionOptions(); });
 
@@ -69,15 +75,16 @@ public partial class MainWindow {
         this.btnPrecheckMigrate!.Tip = "在正式写入前检测目标库同名表、已有行数与字段兼容性";
         this.btnPrecheckMigrate!.Click.Add(() => { this.RunMigrationPrecheckOnly(); });
 
-        this.btnRunMigrate = new Button("开始跨库迁移").Primary().Small();
+        this.btnRunMigrate = new Button("开始迁移").Primary().Small();
         this.btnRunMigrate!.AddClass("db-no-shrink");
         this.btnRunMigrate!.Icon = "play";
         this.btnRunMigrate!.Click.Add(() => { this.StartMigrationWithPrecheck(); });
 
-        this.btnDumpSql = new Button("导出 SQL Dump").Ghost().Small();
+        this.btnDumpSql = new Button("导出 Dump").Ghost().Small();
         this.btnDumpSql!.AddClass("db-no-shrink");
         this.btnDumpSql!.Click.Add(() => { this.RunDatabaseSqlDump(); });
 
+        topActs.Add(btnSwapEndpoints);
         topActs.Add(btnQuickTarget);
         topActs.Add(btnReloadSess);
         topActs.Add(this.btnPrecheckMigrate);
@@ -90,6 +97,7 @@ public partial class MainWindow {
 
         // 2) Grid.Of(2) + 双列等宽水平左标签 FormGroup 配置卡（ResponsiveBreakpoint = 280 确保在双列网格内保持紧凑水平对齐）
         Card cfgCard = new Card();
+        cfgCard.AddClass("db-mig-card");
         cfgCard.AddClass("db-no-shrink");
 
         Grid formGrid = Grid.Of(2);
@@ -192,6 +200,22 @@ public partial class MainWindow {
         pane.Add(this.migReportHost);
 
         return pane;
+    }
+
+    void SwapMigrationEndpoints() {
+        if (this.migSourceSelect == null || this.migTargetSelect == null || this.migSessionIds.Count < 2) {
+            Toast.Show(this.app, "至少连接 2 个 SQL 数据库后可互换源与目标");
+            return;
+        }
+        int sIdx = this.migSourceSelect!.SelectedIndex;
+        int tIdx = this.migTargetSelect!.SelectedIndex;
+        this.suppressMigEndpointEvent = true;
+        this.migSourceSelect!.SetIndex(tIdx >= 0 ? tIdx : 0);
+        this.migTargetSelect!.SetIndex(sIdx >= 0 ? sIdx : 0);
+        this.suppressMigEndpointEvent = false;
+        this.RenderMigrationTableSelector();
+        Toast.Show(this.app, "已互换源数据库与目标数据库");
+        if (this.app != null) { this.app!.RequestRedraw(); }
     }
 
     void CreateQuickLocalTargetDb() {

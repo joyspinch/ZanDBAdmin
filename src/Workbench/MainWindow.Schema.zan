@@ -390,6 +390,7 @@ public partial class MainWindow {
         if (!forceReload && existing != null && existing!.loaded) {
             sess.catalog.SetActiveDatabaseView(dbName);
             this.SyncActiveSessionHeader();
+            this.RefreshBrowseEmptyOverview();
             this.UpdateEditorDefaultHint();
             this.RefreshCompletions();
             this.SetStatus("当前数据库：" + dbName + " · " + Convert.ToString(existing!.tables.Count)
@@ -422,6 +423,7 @@ public partial class MainWindow {
                 int vCnt = loadedEntry != null ? loadedEntry!.views.Count : 0;
                 this.SetStatus("已展开数据库「" + dbName + "」· " + Convert.ToString(tCnt) + " 表 · " + Convert.ToString(vCnt) + " 视图");
                 this.SyncActiveSessionHeader();
+                this.RefreshBrowseEmptyOverview();
                 this.UpdateEditorDefaultHint();
                 this.RefreshCompletions();
             }
@@ -823,6 +825,7 @@ public partial class MainWindow {
                     this.RefreshCompletions();
                 }
                 this.SyncActiveSessionHeader();
+                this.RefreshBrowseEmptyOverview();
                 DbSession act = this.ActiveSession()!;
                 string ver = (act.catalog != null && act.catalog.serverVersion.Length > 0)
                     ? act.catalog.serverVersion

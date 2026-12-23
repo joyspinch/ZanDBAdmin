@@ -281,6 +281,7 @@ public partial class MainWindow {
         if (this.suppressEditorChangeCompletion) { return; }
         if (this.activeQueryTabIdx < 0 || this.activeQueryTabIdx >= this.queryTabs.Count) { return; }
         QueryTabModel cur = this.queryTabs[this.activeQueryTabIdx];
+        cur.isAutoTemplate = false;
         if (cur.savedFilePath != null && cur.savedFilePath.Length > 0 && !cur.isDirty) {
             cur.isDirty = true;
             this.RebuildQueryTabOptions();

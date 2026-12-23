@@ -162,14 +162,8 @@ public partial class MainWindow {
 
         Button btnResetFilter = new Button("重置").Ghost().Small();
         btnResetFilter.AddClass("db-no-shrink");
+        btnResetFilter.Tip = "清空筛选与排序条件并重新加载";
         btnResetFilter.Click.Add(() => { this.ResetBrowseFilter(); });
-
-        Button btnReloadRows = new Button("刷新").Ghost().Small();
-        btnReloadRows.AddClass("db-no-shrink");
-        btnReloadRows.Tip = "Cmd/Ctrl+R 重新加载当前表标签页数据";
-        btnReloadRows.Click.Add(() => {
-            this.ReloadActiveTableRowsInteractive();
-        });
 
         this.btnColQuickFilter = new Button("列快筛").Ghost().Small();
         this.btnColQuickFilter!.AddClass("db-no-shrink");
@@ -193,7 +187,6 @@ public partial class MainWindow {
         filterStrip.Add(this.btnBrowseSortDir);
         filterStrip.Add(this.btnBrowseRun);
         filterStrip.Add(btnResetFilter);
-        filterStrip.Add(btnReloadRows);
         filterStrip.Add(this.btnColQuickFilter);
         filterStrip.Add(btnToSql);
         filterStrip.Add(this.btnToggleInspector);
@@ -335,7 +328,7 @@ public partial class MainWindow {
         this.btnCloneRow!.Tip = "Cmd/Ctrl+D 基于当前选中行预填新增（自增主键自动置空）";
         this.btnCloneRow!.Click.Add(() => { this.DuplicateSelectedBrowseRow(); });
 
-        this.btnDirectCloneRow = new Button("一键克隆").Ghost().Small();
+        this.btnDirectCloneRow = new Button("克隆").Ghost().Small();
         this.btnDirectCloneRow!.AddClass("db-no-shrink");
         this.btnDirectCloneRow!.Tip = "直接将表格中勾选/选中的 1 行或多行克隆写入数据库";
         this.btnDirectCloneRow!.Click.Add(() => { this.DirectCloneSelectedRows(); });
@@ -393,13 +386,9 @@ public partial class MainWindow {
 
         this.pageSizeInput = new Input("100");
         this.pageSizeInput!.SetText(Convert.ToString(this.browsePageSize));
-        this.pageSizeInput!.InlineStyle("width: 50px; flex-shrink: 0;");
+        this.pageSizeInput!.InlineStyle("width: 44px; flex-shrink: 0;");
         this.pageSizeInput!.Tip = "支持输入任意自定义每页行数（1 ~ 50000），按回车立即生效";
         this.pageSizeInput!.Submit.Add(() => { this.ApplyCustomPageSize(); });
-
-        Label psSuffix = new Label("行");
-        psSuffix.AddClass("db-subtle");
-        psSuffix.AddClass("db-no-shrink");
 
         this.browsePager = new Pagination(0, this.browsePageSize, 1);
         this.browsePager!.Responsive = true;
@@ -426,7 +415,6 @@ public partial class MainWindow {
         pageGroup.Add(this.totalRowsLabel);
         pageGroup.Add(psPrefix);
         pageGroup.Add(this.pageSizeInput);
-        pageGroup.Add(psSuffix);
         pageGroup.Add(this.browsePager);
 
         footer.Add(crudGroup);
@@ -820,6 +808,9 @@ public partial class MainWindow {
         bool hasTabs = this.browseTabs.Count > 0 && this.activeBrowseTabIdx >= 0;
         if (this.browseEmptyHost != null) { this.browseEmptyHost!.SetShown(!hasTabs); }
         if (this.browseContentHost != null) { this.browseContentHost!.SetShown(hasTabs); }
+        if (!hasTabs) {
+            this.RefreshBrowseEmptyOverview();
+        }
     }
 
     void SyncInspectorToggleUi() {
@@ -845,7 +836,7 @@ public partial class MainWindow {
         List<int> sel = this.ResolveSelectedBrowseRows();
         int n = sel.Count;
         if (this.btnDirectCloneRow != null) {
-            this.btnDirectCloneRow!.SetText(n > 1 ? ("一键克隆 (" + Convert.ToString(n) + ")") : "一键克隆");
+            this.btnDirectCloneRow!.SetText(n > 1 ? ("克隆 (" + Convert.ToString(n) + ")") : "克隆");
         }
         if (this.btnDeleteRow != null) {
             this.btnDeleteRow!.SetText(n > 1 ? ("删除 (" + Convert.ToString(n) + ")") : "删除");

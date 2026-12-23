@@ -1,0 +1,672 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 快速跳转候选项（100% 确定性前缀 / 子串 / 下划线首字母缩写匹配，零 AI）。
+[ThreadSafe]
+public class QuickJumpEntry {
+    public int kind = 0; // 0=表/视图, 1=数据库, 2=Redis库, 3=连接, 4=工作台动作
+    public string badge = "";
+    public string title = "";
+    public string subtitle = "";
+    public string connId = "";
+    public string dbName = "";
+    public string tableName = "";
+    public bool isView = false;
+    public int intArg = 0;
+    public int score = 0;
+
+    public QuickJumpEntry(int kind, string badge, string title, string subtitle) {
+        this.kind = kind;
+        this.badge = badge != null ? badge : "";
+        this.title = title != null ? title : "";
+        this.subtitle = subtitle != null ? subtitle : "";
+    }
+}
+
+// MainWindow 全局快速跳转面板（Cmd/Ctrl+K / Cmd/Ctrl+P）、侧栏一键折叠（Cmd/Ctrl+B）、全页面上下文搜索与数据浏览当前库对象总览：
+// - 支持输入表名、库名、连接名或下划线首字母缩写（如 oi -> order_items）毫秒级直达任意表/库/连接/动作；
+// - 数据浏览页在尚未打开单表页签时，直接呈现当前激活数据库的全部数据表/视图或 Redis 逻辑库交互总览表（双击即打开）。
+public partial class MainWindow {
+    Modal? quickJumpModal = null;
+    Input? quickJumpInput = null;
+    ScrollColumn? quickJumpScroll = null;
+    Label? quickJumpCountLabel = null;
+    List<QuickJumpEntry> quickJumpAll = new List<QuickJumpEntry>();
+    List<QuickJumpEntry> quickJumpFiltered = new List<QuickJumpEntry>();
+    int quickJumpSelectedIdx = 0;
+
+    public bool IsQuickJumpOpen() {
+        return this.quickJumpModal != null;
+    }
+
+    public bool HasOpenBrowseTabs() {
+        return this.browseTabs != null && this.browseTabs.Count > 0 && this.activeBrowseTabIdx >= 0;
+    }
+
+    // ---- 左侧对象树侧栏一键折叠 / 展开（Cmd/Ctrl + B） ----
+
+    public void ToggleLeftSidebar() {
+        if (this.mainSplit == null || this.sidebarHostPanel == null) { return; }
+        if (this.sidebarOpen) {
+            int curW = this.mainSplit!.Size();
+            if (curW >= 180 && curW <= 520) {
+                this.savedSidebarWidth = curW;
+            }
+            this.sidebarOpen = false;
+            this.ApplySidebarOpenState();
+            this.SetStatus("已收起左侧对象栏（按 Cmd/Ctrl+B 或点左上“侧栏”随时展开）");
+        } else {
+            this.sidebarOpen = true;
+            this.ApplySidebarOpenState();
+            this.SetStatus("已展开左侧对象浏览器");
+        }
+        this.PersistUiPrefs();
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void ApplySidebarOpenState() {
+        if (this.mainSplit == null || this.sidebarHostPanel == null) { return; }
+        if (this.sidebarOpen) {
+            int w = (this.savedSidebarWidth >= 180 && this.savedSidebarWidth <= 520) ? this.savedSidebarWidth : 276;
+            this.sidebarHostPanel!.SetShown(true);
+            this.mainSplit!.First().SetShown(true);
+            this.mainSplit!.MinSizes(180, 360);
+            this.mainSplit!.SetSize(w);
+        } else {
+            this.sidebarHostPanel!.SetShown(false);
+            this.mainSplit!.First().SetShown(false);
+            this.mainSplit!.MinSizes(0, 360);
+            this.mainSplit!.SetSize(0);
+        }
+    }
+
+    void CollapseAllExpandedTreeNodes() {
+        List<string> keys = new List<string>();
+        foreach (string k in this.treeExpandedState.Keys) {
+            keys.Add(k);
+        }
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string k = keys[i];
+            if (k != null && (k.StartsWith("db:") || k.StartsWith("sysdbs:"))) {
+                this.treeExpandedState[k] = false;
+            }
+        }
+        this.RebuildObjectTree();
+        this.SetStatus("已折叠展开的数据库分支");
+    }
+
+    // ---- 全工作区上下文搜索路由（Cmd/Ctrl + F 在所有页面均有直观响应） ----
+
+    public void FocusContextSearchOrFind() {
+        if (this.currentWorkspaceTab == 0) {
+            if (this.HasOpenBrowseTabs() && this.whereInput != null) {
+                this.whereInput!.Focus();
+                this.SetStatus("已聚焦表筛选输入框（输入条件回车立即筛选）");
+            } else if (this.treeSearch != null) {
+                if (!this.sidebarOpen) { this.ToggleLeftSidebar(); }
+                this.treeSearch!.Focus();
+            }
+        } else if (this.currentWorkspaceTab == 2) {
+            this.HideCompletionPopup();
+            this.ToggleSqlFindBar();
+        } else if (this.currentWorkspaceTab == 3 && this.monFilterInput != null) {
+            this.monFilterInput!.Focus();
+        } else if (this.currentWorkspaceTab == 5 && this.historySearchInput != null) {
+            this.historySearchInput!.Focus();
+        } else if (this.treeSearch != null) {
+            if (!this.sidebarOpen) { this.ToggleLeftSidebar(); }
+            this.treeSearch!.Focus();
+        }
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    // ---- 全局快速跳转面板（Cmd/Ctrl + K / Cmd/Ctrl + P） ----
+
+    public void OpenQuickJumpModal() {
+        if (this.quickJumpModal != null) {
+            this.CloseQuickJumpModal();
+            return;
+        }
+        if (this.activeModal != null) {
+            this.CloseActiveModal();
+        }
+
+        this.BuildQuickJumpCandidates();
+        this.quickJumpSelectedIdx = 0;
+
+        Modal m = new Modal("快速跳转与命令面板 (Cmd/Ctrl+K)");
+        m.Actions(new List<Control>());
+        this.quickJumpModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-qj-body");
+
+        Input inp = new Input("输入表名、首字母缩写(如 oi -> order_items)、数据库名、连接名或功能...");
+        inp.Clearable = true;
+        this.quickJumpInput = inp;
+        inp.Change.Add(() => {
+            this.quickJumpSelectedIdx = 0;
+            this.FilterAndRenderQuickJumpList();
+        });
+        body.Add(inp);
+
+        this.quickJumpScroll = new ScrollColumn();
+        this.quickJumpScroll!.AddClass("db-qj-scroll");
+        body.Add(this.quickJumpScroll);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        this.quickJumpCountLabel = new Label("↑↓ 选择 · Enter 立即打开 · Esc 关闭");
+        this.quickJumpCountLabel!.AddClass("db-subtle");
+        Button btnClose = new Button("关闭 (Esc)").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseQuickJumpModal(); });
+        footer.Add(this.quickJumpCountLabel);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.FilterAndRenderQuickJumpList();
+        m.Show(this.app);
+        inp.Focus();
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    public void CloseQuickJumpModal() {
+        if (this.quickJumpModal != null) {
+            this.quickJumpModal!.Hide();
+            this.quickJumpModal = null;
+        }
+        this.quickJumpInput = null;
+        this.quickJumpScroll = null;
+        this.quickJumpCountLabel = null;
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    public void MoveQuickJumpSelection(int delta) {
+        int cnt = this.quickJumpFiltered.Count;
+        if (cnt <= 0) { return; }
+        int next = this.quickJumpSelectedIdx + delta;
+        if (next < 0) { next = cnt - 1; }
+        if (next >= cnt) { next = 0; }
+        this.quickJumpSelectedIdx = next;
+        this.RenderQuickJumpRows();
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    public void ExecuteSelectedQuickJump() {
+        if (this.quickJumpSelectedIdx < 0 || this.quickJumpSelectedIdx >= this.quickJumpFiltered.Count) {
+            return;
+        }
+        QuickJumpEntry picked = this.quickJumpFiltered[this.quickJumpSelectedIdx];
+        this.CloseQuickJumpModal();
+        this.DispatchQuickJumpEntry(picked);
+    }
+
+    void BuildQuickJumpCandidates() {
+        this.quickJumpAll.Clear();
+        List<DbSession> openList = this.sessionMgr.ConnectedSessions();
+
+        // 1. 当前活动连接与所有已连接会话的表 / 视图 / 数据库 / Redis 逻辑库
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int si = 0; si < openList.Count; si = si + 1) {
+                DbSession s = openList[si];
+                bool isAct = (s.profile.id == this.sessionMgr.activeId);
+                if ((pass == 0 && !isAct) || (pass == 1 && isAct)) { continue; }
+                string cDisp = MainWindow.CleanProfileDisplayName(s.profile);
+                SchemaCatalog cat = s.catalog;
+                if (cat == null) { continue; }
+
+                if (EngineKind.IsRedis(s.profile.engine)) {
+                    for (int t = 0; t < cat.tables.Count; t = t + 1) {
+                        TableMeta rtm = cat.tables[t];
+                        int dbIdx = DbSession.ParseRedisDbIndex(rtm.name);
+                        long est = rtm.rowCountEstimate >= 0L ? rtm.rowCountEstimate : 0L;
+                        if (est == 0L && dbIdx != s.profile.redisDb && dbIdx > 3) { continue; }
+                        QuickJumpEntry re = new QuickJumpEntry(2, "Redis 库", rtm.name,
+                            cDisp + " · " + MainWindow.FormatCompactKeyCount(est) + " Keys");
+                        re.connId = s.profile.id;
+                        re.intArg = dbIdx;
+                        this.quickJumpAll.Add(re);
+                    }
+                } else if (cat.multiDbTree) {
+                    for (int di = 0; di < cat.databases.Count; di = di + 1) {
+                        string dn = cat.databases[di];
+                        SchemaDbEntry? de = cat.GetDbEntry(dn);
+                        if (de != null && de!.loaded) {
+                            for (int t = 0; t < de!.tables.Count; t = t + 1) {
+                                TableMeta tm = de!.tables[t];
+                                string rowsTxt = tm.rowCountEstimate >= 0L ? (" · " + Convert.ToString(tm.rowCountEstimate) + " 行") : "";
+                                QuickJumpEntry te = new QuickJumpEntry(0, "数据表", tm.name, dn + " @" + cDisp + rowsTxt);
+                                te.connId = s.profile.id;
+                                te.dbName = dn;
+                                te.tableName = tm.name;
+                                te.isView = false;
+                                this.quickJumpAll.Add(te);
+                            }
+                            for (int v = 0; v < de!.views.Count; v = v + 1) {
+                                TableMeta vm = de!.views[v];
+                                QuickJumpEntry ve = new QuickJumpEntry(0, "视图", vm.name, dn + " @" + cDisp);
+                                ve.connId = s.profile.id;
+                                ve.dbName = dn;
+                                ve.tableName = vm.name;
+                                ve.isView = true;
+                                this.quickJumpAll.Add(ve);
+                            }
+                        }
+                        if (de == null || !de!.isSystem) {
+                            string dbSub = (de != null && de!.loaded)
+                                ? (cDisp + " · " + Convert.ToString(de!.tables.Count) + " 表")
+                                : (cDisp + " · 回车展开该库数据表");
+                            QuickJumpEntry dbe = new QuickJumpEntry(1, "数据库", dn, dbSub);
+                            dbe.connId = s.profile.id;
+                            dbe.dbName = dn;
+                            this.quickJumpAll.Add(dbe);
+                        }
+                    }
+                } else {
+                    for (int t = 0; t < cat.tables.Count; t = t + 1) {
+                        TableMeta tm = cat.tables[t];
+                        string rowsTxt = tm.rowCountEstimate >= 0L ? (" · " + Convert.ToString(tm.rowCountEstimate) + " 行") : "";
+                        QuickJumpEntry te = new QuickJumpEntry(0, "数据表", tm.name, cDisp + rowsTxt);
+                        te.connId = s.profile.id;
+                        te.tableName = tm.name;
+                        this.quickJumpAll.Add(te);
+                    }
+                    for (int v = 0; v < cat.views.Count; v = v + 1) {
+                        TableMeta vm = cat.views[v];
+                        QuickJumpEntry ve = new QuickJumpEntry(0, "视图", vm.name, cDisp);
+                        ve.connId = s.profile.id;
+                        ve.tableName = vm.name;
+                        ve.isView = true;
+                        this.quickJumpAll.Add(ve);
+                    }
+                }
+            }
+        }
+
+        // 2. 所有保存的数据库连接配置（快速打开或切换连接）
+        for (int pi = 0; pi < this.profiles.Count; pi = pi + 1) {
+            ConnectionProfile p = this.profiles[pi];
+            bool open = this.sessionMgr.IsConnected(p.id);
+            string cTitle = "[" + EngineKind.ShortBadge(p.engine) + "] " + MainWindow.CleanProfileDisplayName(p);
+            QuickJumpEntry ce = new QuickJumpEntry(3, open ? "已连接" : "打开连接", cTitle, p.EndpointSummary());
+            ce.connId = p.id;
+            this.quickJumpAll.Add(ce);
+        }
+
+        // 3. 高频工作台动作
+        this.AddQuickActionCandidate(1, "新建 SQL / 命令查询页签", "Cmd/Ctrl+T · 在查询编辑器新建独立页签");
+        this.AddQuickActionCandidate(2, "新建连接配置...", "支持 11 种数据库引擎与 URL 一键导入");
+        this.AddQuickActionCandidate(3, "新建数据表...", "可视化设计字段类型与主键");
+        this.AddQuickActionCandidate(4, "导入 CSV / TSV / JSON 数据...", "自动建表或冲突跳过/覆盖导入");
+        this.AddQuickActionCandidate(5, "打开实时性能监测与健康巡检", "Cmd/Ctrl+4 · 查看 OPS/QPS、活跃会话与慢查询");
+        this.AddQuickActionCandidate(6, "打开跨库数据迁移与 SQL Dump", "Cmd/Ctrl+5 · 跨引擎表结构与批量数据迁移");
+        this.AddQuickActionCandidate(7, "查看执行历史与 ★ SQL 收藏夹", "Cmd/Ctrl+6 · 检索历史语句与一键复跑");
+        this.AddQuickActionCandidate(8, "折叠 / 展开左侧对象树侧栏", "Cmd/Ctrl+B · 释放全宽数据表格视野");
+    }
+
+    void AddQuickActionCandidate(int actionCode, string title, string sub) {
+        QuickJumpEntry ae = new QuickJumpEntry(4, "动作", title, sub);
+        ae.intArg = actionCode;
+        this.quickJumpAll.Add(ae);
+    }
+
+    public static int ScoreQuickJumpMatch(string queryLow, string title, string subtitle) {
+        if (queryLow == null || queryLow.Length == 0) { return 10; }
+        string tLow = title != null ? title.ToLower() : "";
+        string sLow = subtitle != null ? subtitle.ToLower() : "";
+        if (tLow == queryLow) { return 1000; }
+        if (tLow.StartsWith(queryLow)) { return 800 - (tLow.Length > 80 ? 80 : tLow.Length); }
+
+        // 下划线/连字符/点号/空格首字母缩写匹配（如 "oi" 精准命中 "order_items"，"vos" 命中 "v_order_summary"）
+        int acroWords = 0;
+        int qi = 0;
+        bool acroMatches = true;
+        bool takeNext = true;
+        for (int i = 0; i < tLow.Length; i = i + 1) {
+            int c = tLow[i] & 255;
+            if (c == 95 || c == 45 || c == 46 || c == 32) {
+                takeNext = true;
+            } else if (takeNext) {
+                if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+                    acroWords = acroWords + 1;
+                    if (qi < queryLow.Length) {
+                        if ((queryLow[qi] & 255) == c) {
+                            qi = qi + 1;
+                        } else {
+                            acroMatches = false;
+                        }
+                    }
+                }
+                takeNext = false;
+            }
+        }
+        if (acroWords >= 2 && acroMatches && qi == queryLow.Length) {
+            return 700;
+        }
+
+        int posT = tLow.IndexOf(queryLow, 0);
+        if (posT >= 0) { return 550 - (posT > 60 ? 60 : posT); }
+        int posS = sLow.IndexOf(queryLow, 0);
+        if (posS >= 0) { return 300 - (posS > 60 ? 60 : posS); }
+        return 0;
+    }
+
+    void FilterAndRenderQuickJumpList() {
+        this.quickJumpFiltered.Clear();
+        string q = (this.quickJumpInput != null) ? this.quickJumpInput!.GetText().Trim().ToLower() : "";
+        for (int i = 0; i < this.quickJumpAll.Count; i = i + 1) {
+            QuickJumpEntry item = this.quickJumpAll[i];
+            int sc = MainWindow.ScoreQuickJumpMatch(q, item.title, item.subtitle);
+            if (sc > 0) {
+                item.score = sc + (item.kind == 0 ? 30 : (item.kind == 1 ? 20 : 0));
+                this.quickJumpFiltered.Add(item);
+            }
+        }
+        if (q.Length > 0) {
+            for (int i = 0; i < this.quickJumpFiltered.Count; i = i + 1) {
+                for (int j = i + 1; j < this.quickJumpFiltered.Count; j = j + 1) {
+                    if (this.quickJumpFiltered[j].score > this.quickJumpFiltered[i].score) {
+                        QuickJumpEntry tmp = this.quickJumpFiltered[i];
+                        this.quickJumpFiltered[i] = this.quickJumpFiltered[j];
+                        this.quickJumpFiltered[j] = tmp;
+                    }
+                }
+            }
+        }
+        if (this.quickJumpSelectedIdx >= this.quickJumpFiltered.Count) {
+            this.quickJumpSelectedIdx = 0;
+        }
+        this.RenderQuickJumpRows();
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void RenderQuickJumpRows() {
+        if (this.quickJumpScroll == null) { return; }
+        this.ClearHost(this.quickJumpScroll!);
+
+        int total = this.quickJumpFiltered.Count;
+        int showLimit = total > 36 ? 36 : total;
+        if (this.quickJumpCountLabel != null) {
+            this.quickJumpCountLabel!.Text = total > 0
+                ? ("匹配 " + Convert.ToString(total) + " 项 · ↑↓ 选择 · Enter 立即跳转 · Esc 关闭")
+                : "无匹配对象，请尝试其他关键字";
+        }
+        if (showLimit == 0) {
+            Empty emp = new Empty("未找到匹配的表、数据库或动作");
+            emp.WithIcon("search");
+            this.quickJumpScroll!.Add(emp);
+            return;
+        }
+
+        for (int i = 0; i < showLimit; i = i + 1) {
+            QuickJumpEntry it = this.quickJumpFiltered[i];
+            bool active = (i == this.quickJumpSelectedIdx);
+            Flex row = Flex.Row().Between().AlignCenter();
+            row.AddClass("db-qj-item");
+            if (active) { row.AddClass("db-qj-item-active"); }
+
+            Flex left = Flex.Row().AlignCenter();
+            left.AddClass("db-bar");
+            left.AddClass("db-min-zero");
+            Label bLbl = new Label(it.badge);
+            bLbl.AddClass(active ? "db-badge" : "db-pin-badge");
+            Label tLbl = new Label(it.title);
+            tLbl.AddClass("db-section-title");
+            left.Add(bLbl);
+            left.Add(tLbl);
+
+            Flex right = Flex.Row().AlignCenter();
+            right.AddClass("db-subbar");
+            Label sLbl = new Label(BrowseTabModel.TruncateUtf8(it.subtitle, 42, "…"));
+            sLbl.AddClass("db-subtle");
+            QuickJumpEntry capIt = it;
+            Button openBtn = new Button(active ? "回车打开" : "跳转").Ghost().Small();
+            openBtn.AddClass("db-no-shrink");
+            openBtn.Click.Add(() => {
+                this.CloseQuickJumpModal();
+                this.DispatchQuickJumpEntry(capIt);
+            });
+            right.Add(sLbl);
+            right.Add(openBtn);
+
+            row.Add(left);
+            row.Add(right);
+            row.Click.Add(() => {
+                this.CloseQuickJumpModal();
+                this.DispatchQuickJumpEntry(capIt);
+            });
+            this.quickJumpScroll!.Add(row);
+        }
+    }
+
+    void DispatchQuickJumpEntry(QuickJumpEntry it) {
+        if (it == null) { return; }
+        if (it.kind == 0) {
+            this.OpenOrActivateTableTabInDb(it.connId, it.dbName, it.tableName, it.isView, 0);
+            return;
+        }
+        if (it.kind == 1) {
+            if (!this.sidebarOpen) { this.ToggleLeftSidebar(); }
+            this.ActivateAndLoadDatabaseInTree(it.connId, it.dbName, false);
+            this.ShowWorkspaceTab(0);
+            this.RefreshBrowseEmptyOverview();
+            return;
+        }
+        if (it.kind == 2) {
+            this.OpenOrActivateRedisDbTab(it.connId, it.intArg);
+            return;
+        }
+        if (it.kind == 3) {
+            this.ConnectOrActivateById(it.connId);
+            this.ShowWorkspaceTab(0);
+            this.RefreshBrowseEmptyOverview();
+            return;
+        }
+        if (it.kind == 4) {
+            if (it.intArg == 1) { this.ShowWorkspaceTab(2); this.AddNewQueryTab(""); }
+            else if (it.intArg == 2) { this.OpenNewConnectionDialog(); }
+            else if (it.intArg == 3) { this.OpenCreateTableDialog(); }
+            else if (it.intArg == 4) { this.OpenImportDataDialog(this.activeTableName); }
+            else if (it.intArg == 5) { this.ShowWorkspaceTab(3); }
+            else if (it.intArg == 6) { this.ShowWorkspaceTab(4); }
+            else if (it.intArg == 7) { this.ShowWorkspaceTab(5); }
+            else if (it.intArg == 8) { this.ToggleLeftSidebar(); }
+        }
+    }
+
+    // ---- 数据浏览页「当前数据库对象总览」（未打开具体表标签页时直观展示库内所有表/视图，双击即打开） ----
+
+    public void RefreshBrowseEmptyOverview() {
+        if (this.browseEmptyHost == null || this.HasOpenBrowseTabs()) { return; }
+        this.ClearHost(this.browseEmptyHost!);
+
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || sess.catalog == null) {
+            Empty empOff = new Empty("尚未打开数据库连接");
+            empOff.WithIcon("database");
+            empOff.Description("在左侧点击任意连接即可自动打开并展开数据表，或新建数据库连接配置。");
+            Button btnConn = new Button("+ 新建数据库连接").Primary().Small();
+            btnConn.Click.Add(() => { this.OpenNewConnectionDialog(); });
+            empOff.Extra(btnConn);
+            this.browseEmptyHost!.Add(empOff);
+            return;
+        }
+
+        SchemaCatalog cat = sess.catalog;
+        string cName = MainWindow.CleanProfileDisplayName(sess.profile);
+        string connId = sess.profile.id;
+
+        if (EngineKind.IsRedis(sess.profile.engine)) {
+            Flex headBar = Flex.Row().Between().AlignCenter();
+            headBar.AddClass("db-overview-head");
+            Label title = new Label("Redis 逻辑库总览 · " + cName + "（" + Convert.ToString(cat.redisDatabaseCount)
+                + " 库 · Keys " + MainWindow.FormatCompactKeyCount(cat.redisTotalKeys) + " · 双击即浏览）");
+            title.AddClass("db-section-title");
+            title.AddClass("db-min-zero");
+            Flex acts = Flex.Row().AlignCenter();
+            acts.AddClass("db-subbar");
+            Button btnNewKey = new Button("+ 新建 Key").Primary().Small();
+            btnNewKey.Click.Add(() => { this.OpenCreateRedisKeyDialog(connId); });
+            acts.Add(btnNewKey);
+            headBar.Add(title);
+            headBar.Add(acts);
+            this.browseEmptyHost!.Add(headBar);
+
+            DbResult rRes = new DbResult();
+            rRes.SetColumnCount(3);
+            rRes.AddColumnName("逻辑库");
+            rRes.AddColumnName("预估 Key 数");
+            rRes.AddColumnName("状态与操作提示");
+            for (int i = 0; i < cat.tables.Count; i = i + 1) {
+                TableMeta rtm = cat.tables[i];
+                int dbIdx = DbSession.ParseRedisDbIndex(rtm.name);
+                long est = rtm.rowCountEstimate >= 0L ? rtm.rowCountEstimate : 0L;
+                List<string> row = new List<string>();
+                row.Add(rtm.name);
+                row.Add(Convert.ToString(est));
+                row.Add(dbIdx == sess.profile.redisDb ? "当前默认库 · 双击浏览键空间" : (est > 0L ? "含数据 · 双击浏览键空间" : "空库 · 双击打开"));
+                rRes.AddRow(row);
+            }
+            this.MountOverviewInteractiveGrid(rRes, true, connId, "");
+            return;
+        }
+
+        string curDb = (cat.multiDbTree && cat.currentDatabase.Length > 0) ? cat.currentDatabase : "";
+        int objTotal = cat.tables.Count + cat.views.Count;
+        if (objTotal == 0) {
+            bool needPickDb = cat.multiDbTree && curDb.Length == 0 && cat.databases.Count > 0;
+            Empty empNoTbl = new Empty(needPickDb ? "请在左侧点击要展开的数据库" : ("当前库" + (curDb.Length > 0 ? ("「" + curDb + "」") : "") + "暂无数据表"));
+            empNoTbl.WithIcon("table");
+            empNoTbl.Description(needPickDb
+                ? ("已发现该实例下共 " + Convert.ToString(cat.databases.Count) + " 个数据库，点击左侧任意数据库即可展开其数据表。")
+                : "可点击下方按钮可视化创建新数据表，或导入本地 CSV / JSON 文件自动建表。");
+            if (!needPickDb && !sess.profile.readOnly) {
+                Button btnCreate = new Button("+ 新建数据表").Primary().Small();
+                btnCreate.Click.Add(() => { this.OpenCreateTableDialog(); });
+                empNoTbl.Extra(btnCreate);
+            }
+            this.browseEmptyHost!.Add(empNoTbl);
+            return;
+        }
+
+        Flex ovBar = Flex.Row().Between().AlignCenter();
+        ovBar.AddClass("db-overview-head");
+        string scopeTitle = curDb.Length > 0 ? (curDb + " @" + cName) : cName;
+        Label ovLbl = new Label("库对象总览 · " + scopeTitle + "（" + Convert.ToString(cat.tables.Count) + " 表 · "
+            + Convert.ToString(cat.views.Count) + " 视图 · 双击即打开）");
+        ovLbl.AddClass("db-section-title");
+        ovLbl.AddClass("db-min-zero");
+
+        Flex ovActs = Flex.Row().AlignCenter();
+        ovActs.AddClass("db-subbar");
+        Button btnJump = new Button("快速找表").Ghost().Small();
+        btnJump.AddClass("db-no-shrink");
+        btnJump.Tip = "Cmd/Ctrl+K 快速检索并直达任意表、数据库或动作";
+        btnJump.Click.Add(() => { this.OpenQuickJumpModal(); });
+        Button btnCreateTbl = new Button("+ 新建表").Primary().Small();
+        btnCreateTbl.AddClass("db-no-shrink");
+        btnCreateTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
+        ovActs.Add(btnJump);
+        ovActs.Add(btnCreateTbl);
+        ovBar.Add(ovLbl);
+        ovBar.Add(ovActs);
+        this.browseEmptyHost!.Add(ovBar);
+
+        DbResult ovRes = new DbResult();
+        ovRes.SetColumnCount(5);
+        ovRes.AddColumnName("对象名称");
+        ovRes.AddColumnName("类型");
+        ovRes.AddColumnName("预估行数");
+        ovRes.AddColumnName("字段数");
+        ovRes.AddColumnName("主键列");
+
+        List<TableMeta> allObjs = cat.AllObjects();
+        for (int i = 0; i < allObjs.Count; i = i + 1) {
+            TableMeta tm = allObjs[i];
+            List<string> pks = tm.PrimaryKeyColumns();
+            StringBuilder pkSb = new StringBuilder();
+            for (int k = 0; k < pks.Count; k = k + 1) {
+                if (k > 0) { pkSb.Append(", "); }
+                pkSb.Append(pks[k]);
+            }
+            List<string> row = new List<string>();
+            row.Add(tm.name);
+            row.Add(tm.IsView() ? "VIEW" : "TABLE");
+            row.Add(tm.rowCountEstimate >= 0L ? Convert.ToString(tm.rowCountEstimate) : "-");
+            row.Add(tm.columns.Count > 0 ? Convert.ToString(tm.columns.Count) : "-");
+            row.Add(pks.Count > 0 ? pkSb.ToString() : (tm.IsView() ? "-" : "(待探测)"));
+            ovRes.AddRow(row);
+        }
+        this.MountOverviewInteractiveGrid(ovRes, false, connId, curDb);
+    }
+
+    void MountOverviewInteractiveGrid(DbResult res, bool isRedisOverview, string connId, string dbName) {
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 30;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        string cidSnap = connId;
+        string dbSnap = dbName;
+        DbResult resSnap = res;
+        st.CellDoubleClick.Add(() => {
+            int r = st.HitRow();
+            if (r < 0 || r >= resSnap.RowCount()) { return; }
+            string objName = resSnap.GetString(r, 0);
+            if (isRedisOverview) {
+                this.OpenOrActivateRedisDbTab(cidSnap, DbSession.ParseRedisDbIndex(objName));
+            } else {
+                bool isView = resSnap.ColumnCount() > 1 && resSnap.GetString(r, 1) == "VIEW";
+                this.OpenOrActivateTableTabInDb(cidSnap, dbSnap, objName, isView, 0);
+            }
+        });
+
+        DataTable.SetContextMenuFunc(st, (DataTableState s, List<DataColumn> cList, DataSource ds, int row, int col) => {
+            List<TableContextMenuItem> items = new List<TableContextMenuItem>();
+            if (row < 0 || row >= resSnap.RowCount()) { return items; }
+            string objName = resSnap.GetString(row, 0);
+            if (isRedisOverview) {
+                int rdb = DbSession.ParseRedisDbIndex(objName);
+                items.Add(TableContextMenuItem.Item("打开 " + objName + " 键空间浏览", "table", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateRedisDbTab(cidSnap, rdb);
+                }));
+                items.Add(TableContextMenuItem.Item("+ 在 " + objName + " 新建 Key...", "plus", (s1, d1, r1, c1) => {
+                    this.OpenCreateRedisKeyInDbDialog(cidSnap, rdb);
+                }));
+            } else {
+                bool isView = resSnap.ColumnCount() > 1 && resSnap.GetString(row, 1) == "VIEW";
+                items.Add(TableContextMenuItem.Item("打开「" + objName + "」浏览数据", "table", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateTableTabInDb(cidSnap, dbSnap, objName, isView, 0);
+                }));
+                items.Add(TableContextMenuItem.Item("查看「" + objName + "」字段结构与 DDL", "sidebar", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateTableTabInDb(cidSnap, dbSnap, objName, isView, 1);
+                }));
+                items.Add(TableContextMenuItem.Item("生成 SQL 模板...", "terminal", (s1, d1, r1, c1) => {
+                    this.SwitchContextToConnAndDb(cidSnap, dbSnap);
+                    this.activeTableName = objName;
+                    this.OpenGenerateSqlModal(objName);
+                }));
+            }
+            return items;
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 28;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.browseEmptyHost!.Add(grid);
+    }
+}
