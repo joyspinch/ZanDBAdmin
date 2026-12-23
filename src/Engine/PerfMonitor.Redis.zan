@@ -1,0 +1,750 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+class RedisCmdStatItem {
+    public string cmd = "";
+    public long calls = 0L;
+    public long usec = 0L;
+    public double usecPerCall = 0.0;
+    public long rejected = 0L;
+    public long failed = 0L;
+}
+
+// PerfMonitor Redis / Valkey 深度性能监测、多库容量分布、commandstats 热点分析、CLIENT LIST 与 SLOWLOG 采集分片。
+public partial class PerfMonitor {
+    public static Dictionary<string, string> ParseRedisInfoDict(string raw) {
+        Dictionary<string, string> info = new Dictionary<string, string>();
+        if (raw == null || raw.Length == 0) { return info; }
+        List<string> lines = raw.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || (line[0] & 255) == 35) { continue; } // '#'
+            int colon = line.IndexOf(":", 0);
+            if (colon > 0) {
+                string k = line.Substring(0, colon).Trim();
+                string v = line.Substring(colon + 1, line.Length - colon - 1).Trim();
+                info[k] = v;
+            }
+        }
+        return info;
+    }
+
+    static string ParseKvToken(string csvStats, string keyEq) {
+        if (csvStats == null || csvStats.Length == 0) { return ""; }
+        List<string> parts = csvStats.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i].Trim();
+            if (p.StartsWith(keyEq)) {
+                return p.Substring(keyEq.Length, p.Length - keyEq.Length).Trim();
+            }
+        }
+        return "";
+    }
+
+    static string RedisCmdComplexityHint(string cmdUpper) {
+        if (cmdUpper == "KEYS") { return "O(N) 全库遍历高危阻塞"; }
+        if (cmdUpper == "FLUSHALL" || cmdUpper == "FLUSHDB") { return "O(N) 清空阻塞风险"; }
+        if (cmdUpper == "HGETALL" || cmdUpper == "SMEMBERS" || cmdUpper == "LREM") { return "O(N) 大集合慎用，推荐 *SCAN"; }
+        if (cmdUpper == "DEL") { return "大 Key 为 O(M)，推荐 UNLINK"; }
+        if (cmdUpper == "SORT" || cmdUpper == "SUNION" || cmdUpper == "SINTER" || cmdUpper == "SDIFF") { return "O(N) 多集合聚合"; }
+        if (cmdUpper == "ZRANGE" || cmdUpper == "LRANGE" || cmdUpper == "XRANGE") { return "O(logN+M) 注意控制返回区间 M"; }
+        if (cmdUpper == "GET" || cmdUpper == "SET" || cmdUpper == "HGET" || cmdUpper == "HSET"
+            || cmdUpper == "EXISTS" || cmdUpper == "TTL" || cmdUpper == "INCR" || cmdUpper == "LPUSH" || cmdUpper == "RPOP") {
+            return "O(1) 高速操作";
+        }
+        if (cmdUpper == "SCAN" || cmdUpper == "HSCAN" || cmdUpper == "SSCAN" || cmdUpper == "ZSCAN") {
+            return "增量游标迭代，单批 O(COUNT)";
+        }
+        return "常规命令";
+    }
+
+    public static DbResult BuildRedisClientListTable(string rawClientList, out int outBlockedClients, out long outMaxOmemBytes) {
+        outBlockedClients = 0;
+        outMaxOmemBytes = 0L;
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(10);
+        tbl.AddColumnName("ID");
+        tbl.AddColumnName("客户端地址");
+        tbl.AddColumnName("连接名称");
+        tbl.AddColumnName("用户");
+        tbl.AddColumnName("DB");
+        tbl.AddColumnName("在线时长");
+        tbl.AddColumnName("空闲(s)");
+        tbl.AddColumnName("标志");
+        tbl.AddColumnName("输出缓冲");
+        tbl.AddColumnName("最近命令");
+
+        if (rawClientList == null || rawClientList.Length == 0) {
+            return tbl;
+        }
+        List<string> lines = rawClientList.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (ln.Length == 0) { continue; }
+            Dictionary<string, string> fields = new Dictionary<string, string>();
+            List<string> tokens = ln.Split(" ");
+            for (int t = 0; t < tokens.Count; t = t + 1) {
+                string tk = tokens[t];
+                int eq = tk.IndexOf("=", 0);
+                if (eq > 0) {
+                    fields[tk.Substring(0, eq)] = tk.Substring(eq + 1, tk.Length - eq - 1);
+                }
+            }
+            string id = PerfMonitor.DictGet(fields, "id", "-");
+            string addr = PerfMonitor.DictGet(fields, "addr", "-");
+            string name = PerfMonitor.DictGet(fields, "name", "-");
+            string user = PerfMonitor.DictGet(fields, "user", "default");
+            string db = "db" + PerfMonitor.DictGet(fields, "db", "0");
+            long ageSec = PerfMonitor.SafeLong(PerfMonitor.DictGet(fields, "age", "0"));
+            string idle = PerfMonitor.DictGet(fields, "idle", "0");
+            string flags = PerfMonitor.DictGet(fields, "flags", "N");
+            long omem = PerfMonitor.SafeLong(PerfMonitor.DictGet(fields, "omem", "0"));
+            string cmd = PerfMonitor.DictGet(fields, "cmd", "-");
+
+            if (flags.IndexOf("b", 0) >= 0) {
+                outBlockedClients = outBlockedClients + 1;
+            }
+            if (omem > outMaxOmemBytes) {
+                outMaxOmemBytes = omem;
+            }
+
+            List<string> row = new List<string>();
+            row.Add(id);
+            row.Add(addr);
+            row.Add(name);
+            row.Add(user);
+            row.Add(db);
+            row.Add(PerfMonitor.FormatUptimeHuman(ageSec));
+            row.Add(idle);
+            row.Add(flags);
+            row.Add(PerfMonitor.FormatBytes(omem));
+            row.Add(cmd);
+            tbl.AddRow(row);
+        }
+        return tbl;
+    }
+
+    public static DbResult BuildRedisKeyspaceStorageTable(
+            Dictionary<string, string> info, int configuredDbs,
+            out long outTotalKeys, out long outTotalExpires, out int outPopulatedDbs) {
+        outTotalKeys = 0L;
+        outTotalExpires = 0L;
+        outPopulatedDbs = 0;
+
+        int maxDb = configuredDbs >= 1 ? configuredDbs : 16;
+        if (maxDb > 256) { maxDb = 256; }
+
+        Dictionary<int, long> kMap = new Dictionary<int, long>();
+        Dictionary<int, long> eMap = new Dictionary<int, long>();
+        Dictionary<int, long> ttlMap = new Dictionary<int, long>();
+
+        foreach (string k in info.Keys) {
+            if (k != null && k.StartsWith("db") && k.Length > 2) {
+                bool allDigits = true;
+                for (int c = 2; c < k.Length; c = c + 1) {
+                    int ch = k[c] & 255;
+                    if (ch < 48 || ch > 57) { allDigits = false; break; }
+                }
+                if (!allDigits) { continue; }
+                int idx = PerfMonitor.SafeInt(k.Substring(2, k.Length - 2));
+                string v = info[k];
+                long keysN = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "keys="));
+                long expN = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "expires="));
+                long avgTtlMs = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "avg_ttl="));
+                kMap[idx] = keysN;
+                eMap[idx] = expN;
+                ttlMap[idx] = avgTtlMs;
+                if (keysN > 0L) {
+                    outPopulatedDbs = outPopulatedDbs + 1;
+                    outTotalKeys = outTotalKeys + keysN;
+                    outTotalExpires = outTotalExpires + expN;
+                }
+                if (idx + 1 > maxDb && idx < 256) {
+                    maxDb = idx + 1;
+                }
+            }
+        }
+
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(7);
+        tbl.AddColumnName("逻辑库");
+        tbl.AddColumnName("Key 总数");
+        tbl.AddColumnName("带过期时间 Key");
+        tbl.AddColumnName("永不过期 Key");
+        tbl.AddColumnName("过期覆盖率");
+        tbl.AddColumnName("平均 TTL");
+        tbl.AddColumnName("全实例占比");
+
+        int emptyDbCount = 0;
+        for (int i = 0; i < maxDb; i = i + 1) {
+            long kCnt = 0L;
+            long eCnt = 0L;
+            long avgMs = 0L;
+            kMap.TryGetValue(i, out kCnt);
+            eMap.TryGetValue(i, out eCnt);
+            ttlMap.TryGetValue(i, out avgMs);
+            if (kCnt <= 0L && maxDb > 16 && i > 0) {
+                emptyDbCount = emptyDbCount + 1;
+                continue;
+            }
+            long persistCnt = kCnt >= eCnt ? (kCnt - eCnt) : 0L;
+            string expRatio = kCnt > 0L ? PerfSnapshot.FormatPct1((double)eCnt * 100.0 / (double)kCnt) : "0.0%";
+            string ttlStr = avgMs > 0L ? PerfMonitor.FormatUptimeHuman(avgMs / 1000L) : "-";
+            string shareStr = outTotalKeys > 0L ? PerfSnapshot.FormatPct1((double)kCnt * 100.0 / (double)outTotalKeys) : "0.0%";
+
+            List<string> row = new List<string>();
+            row.Add("db" + Convert.ToString(i));
+            row.Add(MainWindow.FormatCompactKeyCount(kCnt));
+            row.Add(MainWindow.FormatCompactKeyCount(eCnt));
+            row.Add(MainWindow.FormatCompactKeyCount(persistCnt));
+            row.Add(expRatio);
+            row.Add(ttlStr);
+            row.Add(shareStr);
+            tbl.AddRow(row);
+        }
+        if (emptyDbCount > 0) {
+            List<string> tail = new List<string>{
+                "(其余 " + Convert.ToString(emptyDbCount) + " 个空逻辑库)", "0", "0", "0", "0.0%", "-", "0.0%"
+            };
+            tbl.AddRow(tail);
+        }
+        return tbl;
+    }
+
+    public static DbResult BuildRedisCommandStatsTable(Dictionary<string, string> info, out string outTopCmdSummary) {
+        outTopCmdSummary = "";
+        List<RedisCmdStatItem> items = new List<RedisCmdStatItem>();
+        long totalUsec = 0L;
+
+        foreach (string k in info.Keys) {
+            if (k != null && k.StartsWith("cmdstat_") && k.Length > 8) {
+                string v = info[k];
+                RedisCmdStatItem it = new RedisCmdStatItem();
+                it.cmd = k.Substring(8, k.Length - 8).ToUpper();
+                it.calls = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "calls="));
+                it.usec = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "usec="));
+                it.usecPerCall = PerfMonitor.SafeDouble(PerfMonitor.ParseKvToken(v, "usec_per_call="));
+                it.rejected = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "rejected_calls="));
+                it.failed = PerfMonitor.SafeLong(PerfMonitor.ParseKvToken(v, "failed_calls="));
+                if (it.calls > 0L || it.rejected > 0L || it.failed > 0L) {
+                    items.Add(it);
+                    totalUsec = totalUsec + it.usec;
+                }
+            }
+        }
+
+        // 按累计 CPU 微秒耗时降序排列（相同耗时按调用次数降序）
+        for (int i = 1; i < items.Count; i = i + 1) {
+            RedisCmdStatItem cur = items[i];
+            int j = i - 1;
+            while (j >= 0 && (items[j].usec < cur.usec || (items[j].usec == cur.usec && items[j].calls < cur.calls))) {
+                items[j + 1] = items[j];
+                j = j - 1;
+            }
+            items[j + 1] = cur;
+        }
+
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(7);
+        tbl.AddColumnName("命令");
+        tbl.AddColumnName("累计调用次数");
+        tbl.AddColumnName("累计耗时(ms)");
+        tbl.AddColumnName("平均单次(μs)");
+        tbl.AddColumnName("CPU 耗时占比");
+        tbl.AddColumnName("拒绝 / 失败");
+        tbl.AddColumnName("复杂度与风险提示");
+
+        for (int i = 0; i < items.Count; i = i + 1) {
+            RedisCmdStatItem it = items[i];
+            double totalMs = (double)it.usec / 1000.0;
+            string share = totalUsec > 0L ? PerfSnapshot.FormatPct1((double)it.usec * 100.0 / (double)totalUsec) : "0.0%";
+            if (i == 0) {
+                outTopCmdSummary = it.cmd + " (" + share + ")";
+            }
+            List<string> row = new List<string>();
+            row.Add(it.cmd);
+            row.Add(MainWindow.FormatCompactKeyCount(it.calls));
+            row.Add(PerfMonitor.FormatRate2(totalMs));
+            row.Add(PerfMonitor.FormatRate2(it.usecPerCall));
+            row.Add(share);
+            row.Add(Convert.ToString(it.rejected) + " / " + Convert.ToString(it.failed));
+            row.Add(PerfMonitor.RedisCmdComplexityHint(it.cmd));
+            tbl.AddRow(row);
+        }
+        return tbl;
+    }
+
+    public static DbResult BuildRedisSlowLogTable(RedisReply? slowRep) {
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(6);
+        tbl.AddColumnName("慢日志 ID");
+        tbl.AddColumnName("发生时间 (UTC)");
+        tbl.AddColumnName("执行耗时(ms)");
+        tbl.AddColumnName("客户端地址");
+        tbl.AddColumnName("客户端名称");
+        tbl.AddColumnName("完整命令与参数");
+
+        if (slowRep == null || slowRep!.kind != RedisReply.ARRAY) {
+            return tbl;
+        }
+        int n = slowRep!.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            RedisReply item = slowRep!.At(i);
+            if (item == null || item.kind != RedisReply.ARRAY || item.Count() < 4) {
+                continue;
+            }
+            long id = item.At(0).integer64;
+            long tsSec = item.At(1).integer64;
+            long durUsec = item.At(2).integer64;
+            RedisReply argsArr = item.At(3);
+            string addr = item.Count() >= 5 ? item.At(4).AsString() : "-";
+            string cname = item.Count() >= 6 ? item.At(5).AsString() : "-";
+
+            StringBuilder cmdSb = new StringBuilder();
+            if (argsArr != null && argsArr.kind == RedisReply.ARRAY) {
+                int ac = argsArr.Count();
+                for (int a = 0; a < ac; a = a + 1) {
+                    if (a > 0) { cmdSb.Append(" "); }
+                    string arg = argsArr.At(a).AsString();
+                    if (arg.IndexOf(" ", 0) >= 0) {
+                        cmdSb.Append("\"" + BrowseTabModel.TruncateUtf8(arg, 120, "…") + "\"");
+                    } else {
+                        cmdSb.Append(BrowseTabModel.TruncateUtf8(arg, 120, "…"));
+                    }
+                }
+            }
+
+            List<string> row = new List<string>();
+            row.Add(Convert.ToString(id));
+            row.Add(PerfMonitor.FormatUtcIso(tsSec * 1000L));
+            row.Add(PerfMonitor.FormatRate2((double)durUsec / 1000.0));
+            row.Add(addr.Length > 0 ? addr : "-");
+            row.Add(cname.Length > 0 ? cname : "-");
+            row.Add(cmdSb.ToString());
+            tbl.AddRow(row);
+        }
+        return tbl;
+    }
+
+    static async bool CollectRedisAsync(DbSession sess, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        int dbIdx = sess.profile.redisDb >= 0 ? sess.profile.redisDb : 0;
+
+        // 1. 测量真实 PING RTT
+        long tPing0 = DateTime.GetCurrentUnixMilliseconds();
+        try {
+            await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "PING" });
+        } catch (Exception) { }
+        snap.pingRttMs = DateTime.GetCurrentUnixMilliseconds() - tPing0;
+        if (snap.pingRttMs < 0L) { snap.pingRttMs = 0L; }
+
+        // 2. 采集 INFO ALL（自动兼容不支持 INFO ALL 的精简实例回退 INFO + INFO commandstats）
+        string rawInfo = "";
+        try {
+            RedisReply? repAll = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "INFO", "ALL" });
+            if (repAll != null && !repAll!.IsError() && repAll!.AsString().Length > 0) {
+                rawInfo = repAll!.AsString();
+            }
+        } catch (Exception) { }
+
+        if (rawInfo.Length == 0) {
+            try {
+                RedisReply? repDef = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "INFO" });
+                if (repDef != null && !repDef!.IsError()) {
+                    rawInfo = repDef!.AsString();
+                }
+                RedisReply? repCmd = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "INFO", "commandstats" });
+                if (repCmd != null && !repCmd!.IsError()) {
+                    rawInfo = rawInfo + "\n" + repCmd!.AsString();
+                }
+            } catch (Exception) { }
+        }
+
+        Dictionary<string, string> info = PerfMonitor.ParseRedisInfoDict(rawInfo);
+        string ver = PerfMonitor.DictGet(info, "redis_version", "");
+        if (ver.Length > 0 && snap.serverVersion.Length == 0) {
+            snap.serverVersion = "Redis " + ver;
+        }
+
+        // 3. 采集活跃客户端连接 (CLIENT LIST) 与服务端慢日志 (SLOWLOG LEN + SLOWLOG GET 100)
+        string rawClients = "";
+        try {
+            RedisReply? cliRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "CLIENT", "LIST" });
+            if (cliRep != null && !cliRep!.IsError()) {
+                rawClients = cliRep!.AsString();
+            }
+        } catch (Exception) { }
+
+        long slowLen = 0L;
+        RedisReply? slowRep = null;
+        try {
+            RedisReply? slenRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "SLOWLOG", "LEN" });
+            if (slenRep != null && !slenRep!.IsError()) {
+                slowLen = slenRep!.integer64;
+            }
+            slowRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "SLOWLOG", "GET", "100" });
+        } catch (Exception) { }
+
+        // 4. 解析核心指标与差值速率
+        int clients = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "connected_clients", "1"));
+        int maxClients = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "maxclients", "0"));
+        int blocked = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "blocked_clients", "0"));
+        long rejectedConns = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "rejected_connections", "0"));
+        long totalConns = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "total_connections_received", "0"));
+
+        long usedMem = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "used_memory", "0"));
+        string usedMemHuman = PerfMonitor.DictGet(info, "used_memory_human", PerfMonitor.FormatBytes(usedMem));
+        long rssMem = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "used_memory_rss", "0"));
+        string rssMemHuman = PerfMonitor.DictGet(info, "used_memory_rss_human", PerfMonitor.FormatBytes(rssMem));
+        string peakMemHuman = PerfMonitor.DictGet(info, "used_memory_peak_human", "-");
+        long maxMem = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "maxmemory", "0"));
+        string maxMemHuman = maxMem > 0L
+            ? PerfMonitor.DictGet(info, "maxmemory_human", PerfMonitor.FormatBytes(maxMem))
+            : "无限制 (0)";
+        string evictionPolicy = PerfMonitor.DictGet(info, "maxmemory_policy", "noeviction");
+        double fragRatio = PerfMonitor.SafeDouble(PerfMonitor.DictGet(info, "mem_fragmentation_ratio", "1.0"));
+
+        long opsInst = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "instantaneous_ops_per_sec", "0"));
+        long totalCmds = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "total_commands_processed", "0"));
+        long hits = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "keyspace_hits", "0"));
+        long misses = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "keyspace_misses", "0"));
+        long evicted = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "evicted_keys", "0"));
+        long expired = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "expired_keys", "0"));
+        long uptimeSec = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "uptime_in_seconds", "0"));
+
+        double inKbps = PerfMonitor.SafeDouble(PerfMonitor.DictGet(info, "instantaneous_input_kbps", "0"));
+        double outKbps = PerfMonitor.SafeDouble(PerfMonitor.DictGet(info, "instantaneous_output_kbps", "0"));
+        long netInTotal = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "total_net_input_bytes", "0"));
+        long netOutTotal = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "total_net_output_bytes", "0"));
+
+        double cpuSys = PerfMonitor.SafeDouble(PerfMonitor.DictGet(info, "used_cpu_sys", "0"));
+        double cpuUser = PerfMonitor.SafeDouble(PerfMonitor.DictGet(info, "used_cpu_user", "0"));
+        double cpuTotalSec = cpuSys + cpuUser;
+
+        string role = PerfMonitor.DictGet(info, "role", "master");
+        int slaves = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "connected_slaves", "0"));
+        string masterLink = PerfMonitor.DictGet(info, "master_link_status", "");
+        int clusterEnabled = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "cluster_enabled", "0"));
+
+        string rdbStatus = PerfMonitor.DictGet(info, "rdb_last_bgsave_status", "ok");
+        long rdbUnsaved = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "rdb_changes_since_last_save", "0"));
+        int aofEnabled = PerfMonitor.SafeInt(PerfMonitor.DictGet(info, "aof_enabled", "0"));
+        string aofRewriteStatus = PerfMonitor.DictGet(info, "aof_last_bgrewrite_status", "ok");
+        long latestForkUsec = PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "latest_fork_usec", "0"));
+
+        // 计算差值速率（真实瞬时命中率、CPU %、命令增量速率、淘汰增量）
+        double deltaCmdPerSec = 0.0;
+        bool hasDeltaCmd = baseRec.TryGetDeltaPerSec("redis.total_commands", totalCmds, snap.collectedAtMs, out deltaCmdPerSec);
+        long dHits = 0L;
+        long dMiss = 0L;
+        if (baseRec.TryGetCounterDelta("redis.hits", hits, out dHits)
+            && baseRec.TryGetCounterDelta("redis.misses", misses, out dMiss)
+            && (dHits + dMiss) > 0L) {
+            snap.realtimeHitRatePct = (double)dHits * 100.0 / (double)(dHits + dMiss);
+        }
+        double cpuPctRate = 0.0;
+        bool hasCpuRate = baseRec.TryGetDoubleDeltaPerSec("redis.cpu_total", cpuTotalSec, snap.collectedAtMs, out cpuPctRate);
+        if (hasCpuRate) { cpuPctRate = cpuPctRate * 100.0; }
+
+        double evictedPerSec = 0.0;
+        baseRec.TryGetDeltaPerSec("redis.evicted", evicted, snap.collectedAtMs, out evictedPerSec);
+
+        baseRec.Put("redis.total_commands", totalCmds);
+        baseRec.Put("redis.hits", hits);
+        baseRec.Put("redis.misses", misses);
+        baseRec.Put("redis.evicted", evicted);
+        baseRec.PutDouble("redis.cpu_total", cpuTotalSec);
+
+        // 组装顶层 KPI
+        snap.activeConnections = clients;
+        snap.maxConnections = maxClients;
+        snap.blockedCount = blocked;
+        if (maxClients > 0) {
+            snap.connUsagePct = (clients * 100) / maxClients;
+            if (snap.connUsagePct > 100) { snap.connUsagePct = 100; }
+        }
+        snap.memoryOrSize = usedMemHuman;
+        if (maxMem > 0L && usedMem >= 0L) {
+            snap.memUsagePct = (int)((usedMem * 100L) / maxMem);
+            if (snap.memUsagePct > 100) { snap.memUsagePct = 100; }
+        }
+        if (hits + misses > 0L) {
+            snap.cacheHitRatePct = (double)hits * 100.0 / (double)(hits + misses);
+        }
+        snap.opsPerSec = opsInst > 0L ? (double)opsInst : (hasDeltaCmd ? deltaCmdPerSec : 0.0);
+        snap.netInKbps = inKbps;
+        snap.netOutKbps = outKbps;
+        snap.throughputText = Convert.ToString(opsInst) + " ops/s";
+
+        int clientListBlocked = 0;
+        long maxClientOmem = 0L;
+        snap.sessionsTable = PerfMonitor.BuildRedisClientListTable(rawClients, out clientListBlocked, out maxClientOmem);
+        if (clientListBlocked > snap.blockedCount) {
+            snap.blockedCount = clientListBlocked;
+        }
+
+        int cfgDbCount = sess.catalog != null && sess.catalog.redisDatabaseCount > 0 ? sess.catalog.redisDatabaseCount : 16;
+        long totalKeys = 0L;
+        long totalExpires = 0L;
+        int populatedDbs = 0;
+        snap.storageTable = PerfMonitor.BuildRedisKeyspaceStorageTable(
+            info, cfgDbCount, out totalKeys, out totalExpires, out populatedDbs);
+
+        string topCmdSummary = "";
+        snap.hotspotTable = PerfMonitor.BuildRedisCommandStatsTable(info, out topCmdSummary);
+        snap.serverSlowTable = PerfMonitor.BuildRedisSlowLogTable(slowRep);
+        snap.serverSlowCount = slowLen > (long)snap.serverSlowTable!.RowCount()
+            ? slowLen
+            : (long)snap.serverSlowTable!.RowCount();
+
+        // KPI 副标题精细化
+        snap.kpiConnsSub = (maxClients > 0 ? ("上限 " + Convert.ToString(maxClients)) : "客户端连接")
+            + " · 阻塞 " + Convert.ToString(snap.blockedCount)
+            + (rejectedConns > 0L ? (" · 拒绝 " + Convert.ToString(rejectedConns)) : "");
+        snap.kpiMemSub = "RSS " + rssMemHuman + " · 碎片 " + PerfMonitor.FormatRate2(fragRatio)
+            + (maxMem > 0L ? (" / " + maxMemHuman) : " · 无上限");
+        snap.kpiHitSub = (snap.realtimeHitRatePct >= 0.0
+                ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct) + " · ")
+                : "")
+            + "总 Keys " + MainWindow.FormatCompactKeyCount(totalKeys)
+            + " (" + Convert.ToString(populatedDbs) + " 库有数据)";
+        snap.kpiTpsSub = "入 " + PerfMonitor.FormatRate1(inKbps) + " · 出 " + PerfMonitor.FormatRate1(outKbps) + " KB/s"
+            + (hasCpuRate ? (" · CPU " + PerfMonitor.FormatRate1(cpuPctRate) + "%") : "");
+        snap.kpiLatencySub = "PING " + Convert.ToString(snap.pingRttMs) + "ms"
+            + (latestForkUsec > 0L ? (" · Fork " + PerfMonitor.FormatRate2((double)latestForkUsec / 1000.0) + "ms") : "");
+        snap.kpiSlowSub = "SLOWLOG " + Convert.ToString(snap.serverSlowCount) + " 条"
+            + (topCmdSummary.Length > 0 ? (" · 热点 " + topCmdSummary) : "");
+
+        // 5. 确定性 DBA 健康诊断规则（零 AI）
+        if (rejectedConns > 0L) {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                "发生连接拒绝 (rejected_connections=" + Convert.ToString(rejectedConns) + ")，客户端数曾触及 maxclients 上限");
+        }
+        if (maxClients > 0 && snap.connUsagePct >= 85) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "客户端连接占用率达 " + Convert.ToString(snap.connUsagePct) + "% (" + Convert.ToString(clients) + "/" + Convert.ToString(maxClients) + ")");
+        }
+        if (maxMem <= 0L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "未配置 maxmemory 内存上限 (当前策略 " + evictionPolicy + ")，数据集持续增长可能触发宿主机 OOM");
+        } else if (snap.memUsagePct >= 90) {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                "Redis 内存使用率已达 " + Convert.ToString(snap.memUsagePct) + "% (" + usedMemHuman + " / " + maxMemHuman + ")");
+        }
+        if (fragRatio > 1.50 && usedMem > 33554432L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "内存碎片率偏高 (mem_fragmentation_ratio=" + PerfMonitor.FormatRate2(fragRatio) + ")，建议评估 activedefrag 或重启整理");
+        } else if (fragRatio > 0.0 && fragRatio < 0.95) {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                "内存碎片率 < 1.0 (" + PerfMonitor.FormatRate2(fragRatio) + ")，表明部分 Redis 内存已被操作系统换出至 Swap 磁盘，延迟将显著飙升");
+        }
+        if (evicted > 0L) {
+            snap.AddAdvisory(evictedPerSec > 0.0 ? PerfSnapshot.HealthCrit : PerfSnapshot.HealthWarn,
+                "已发生 Key 内存不足驱逐 (evicted_keys=" + MainWindow.FormatCompactKeyCount(evicted)
+                + (evictedPerSec > 0.0 ? (", 当前 " + PerfMonitor.FormatRate1(evictedPerSec) + "/s") : "") + ")");
+        }
+        if (snap.blockedCount > 0) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "当前存在 " + Convert.ToString(snap.blockedCount) + " 个阻塞等待客户端 (BLPOP/BRPOP/XREAD BLOCK/WAIT)");
+        }
+        if (maxClientOmem > 16777216L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "检测到单客户端输出缓冲区达 " + PerfMonitor.FormatBytes(maxClientOmem) + "，请排查慢消费者或大体积返回");
+        }
+        if (rdbStatus != "ok") {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit, "最近一次 RDB 持久化失败 (rdb_last_bgsave_status=" + rdbStatus + ")");
+        }
+        if (aofEnabled != 0 && aofRewriteStatus != "ok") {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit, "最近一次 AOF 重写失败 (aof_last_bgrewrite_status=" + aofRewriteStatus + ")");
+        }
+        if (role == "slave" && masterLink.Length > 0 && masterLink != "up") {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit, "从节点与主库复制链路断开 (master_link_status=" + masterLink + ")");
+        }
+        if (latestForkUsec > 100000L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "最近一次持久化 Fork 阻塞主线程达 " + PerfMonitor.FormatRate1((double)latestForkUsec / 1000.0) + " ms");
+        }
+        if ((hits + misses) >= 1000L && snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 80.0) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "Keyspace 缓存命中率偏低 (" + snap.CacheHitText() + ")，请检查缓存穿透或过期策略");
+        }
+
+        // 6. 构建 6 大分类完整核心指标表 (metricsTable)
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "服务与拓扑", "引擎版本 / 运行角色",
+            (snap.serverVersion.Length > 0 ? snap.serverVersion : "Redis") + " · " + role + (clusterEnabled != 0 ? " (Cluster)" : " (Standalone)"),
+            "运行 " + PerfMonitor.FormatUptimeHuman(uptimeSec),
+            (role == "slave" && masterLink != "up" && masterLink.Length > 0) ? "告警" : "正常",
+            role == "master" ? ("挂载从节点 " + Convert.ToString(slaves) + " 个") : ("主从链路 " + masterLink));
+
+        PerfMonitor.AddMetricRow(kv, "连接与客户端", "活跃客户端 (connected_clients)",
+            Convert.ToString(clients) + (maxClients > 0 ? (" / " + Convert.ToString(maxClients)) : ""),
+            snap.connUsagePct >= 0 ? (Convert.ToString(snap.connUsagePct) + "% 占用") : ("累计连接 " + MainWindow.FormatCompactKeyCount(totalConns)),
+            snap.connUsagePct >= 85 ? "关注" : "正常",
+            "当前并发打开的客户端 TCP 会话数");
+        PerfMonitor.AddMetricRow(kv, "连接与客户端", "阻塞客户端 (blocked_clients)",
+            Convert.ToString(snap.blockedCount), "-",
+            snap.blockedCount > 0 ? "关注" : "正常",
+            "处于 BLPOP / XREAD / WAIT 等阻塞命令中的连接数");
+        PerfMonitor.AddMetricRow(kv, "连接与客户端", "拒绝连接累计 (rejected_connections)",
+            Convert.ToString(rejectedConns), "-",
+            rejectedConns > 0L ? "告警" : "正常",
+            "超出 maxclients 被拒绝的新连接次数");
+
+        PerfMonitor.AddMetricRow(kv, "内存与碎片", "数据集分配内存 (used_memory)",
+            usedMemHuman + " (峰值 " + peakMemHuman + ")",
+            snap.memUsagePct >= 0 ? ("上限占比 " + Convert.ToString(snap.memUsagePct) + "%") : "无 maxmemory 上限",
+            snap.memUsagePct >= 90 ? "告警" : "正常",
+            "Redis 分配器管理的逻辑总内存");
+        PerfMonitor.AddMetricRow(kv, "内存与碎片", "物理常驻内存 (used_memory_rss)",
+            rssMemHuman, "碎片率 " + PerfMonitor.FormatRate2(fragRatio),
+            (fragRatio > 1.50 || (fragRatio > 0.0 && fragRatio < 0.95)) ? "关注" : "正常",
+            "1.0~1.5 为理想区间；<1.0 提示触发 Swap，>1.5 提示内存碎片偏多");
+        PerfMonitor.AddMetricRow(kv, "内存与碎片", "内存上限与淘汰策略 (maxmemory_policy)",
+            maxMemHuman + " · " + evictionPolicy,
+            "累计驱逐 " + MainWindow.FormatCompactKeyCount(evicted),
+            (maxMem <= 0L || evicted > 0L) ? "关注" : "正常",
+            "内存满时的键驱逐策略与已驱逐 Key 总数");
+        PerfMonitor.AddMetricRow(kv, "内存与碎片", "自然过期回收 Key (expired_keys)",
+            MainWindow.FormatCompactKeyCount(expired),
+            "含 TTL Key " + MainWindow.FormatCompactKeyCount(totalExpires),
+            "正常",
+            "因到达 TTL 过期被惰性/定期清理的累计 Key 数");
+
+        PerfMonitor.AddMetricRow(kv, "吞吐与命中率", "实时命令吞吐 (instantaneous_ops_per_sec)",
+            Convert.ToString(opsInst) + " ops/s",
+            "累计 " + MainWindow.FormatCompactKeyCount(totalCmds) + " 次",
+            "正常",
+            hasDeltaCmd ? ("采样区间均值 " + PerfMonitor.FormatRate1(deltaCmdPerSec) + " ops/s") : "服务端每秒处理的命令数");
+        PerfMonitor.AddMetricRow(kv, "吞吐与命中率", "Keyspace 缓存命中率",
+            snap.CacheHitText(),
+            snap.realtimeHitRatePct >= 0.0 ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct)) : ("命中 " + MainWindow.FormatCompactKeyCount(hits)),
+            (snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 80.0 && (hits + misses) >= 1000L) ? "关注" : "正常",
+            "hits=" + MainWindow.FormatCompactKeyCount(hits) + ", misses=" + MainWindow.FormatCompactKeyCount(misses));
+        PerfMonitor.AddMetricRow(kv, "吞吐与命中率", "全实例 Key 总量 (INFO keyspace)",
+            MainWindow.FormatCompactKeyCount(totalKeys),
+            Convert.ToString(populatedDbs) + " / " + Convert.ToString(cfgDbCount) + " 逻辑库非空",
+            "正常",
+            "可在「库表与空间分布」页签查看各 db0..dbN 明细并双击直达浏览");
+
+        PerfMonitor.AddMetricRow(kv, "网络与 CPU", "实时网络带宽 (input / output)",
+            "入 " + PerfMonitor.FormatRate1(inKbps) + " KB/s · 出 " + PerfMonitor.FormatRate1(outKbps) + " KB/s",
+            "累计入 " + PerfMonitor.FormatBytes(netInTotal) + " / 出 " + PerfMonitor.FormatBytes(netOutTotal),
+            "正常",
+            "Redis 服务端实时网络吞吐流量");
+        PerfMonitor.AddMetricRow(kv, "网络与 CPU", "进程 CPU 累计与实时核占用",
+            "Sys " + PerfMonitor.FormatRate1(cpuSys) + "s · User " + PerfMonitor.FormatRate1(cpuUser) + "s",
+            hasCpuRate ? ("实时单核占用 " + PerfMonitor.FormatRate1(cpuPctRate) + "%") : "二次采样后显示实时 CPU%",
+            (hasCpuRate && cpuPctRate >= 85.0) ? "关注" : "正常",
+            "Redis 主事件循环为单核密集型，单核接近 100% 即达吞吐瓶颈");
+        PerfMonitor.AddMetricRow(kv, "网络与 CPU", "PING 回路延迟与最近 Fork 耗时",
+            "PING " + Convert.ToString(snap.pingRttMs) + " ms",
+            "Fork " + PerfMonitor.FormatRate2((double)latestForkUsec / 1000.0) + " ms",
+            latestForkUsec > 100000L ? "关注" : "正常",
+            "RDB/AOF 后台子进程 fork 期间主线程暂停微秒数");
+
+        PerfMonitor.AddMetricRow(kv, "持久化与慢日志", "RDB 快照状态 (rdb_last_bgsave_status)",
+            rdbStatus + " (待落盘变更 " + MainWindow.FormatCompactKeyCount(rdbUnsaved) + ")",
+            "耗时 " + PerfMonitor.DictGet(info, "rdb_last_bgsave_time_sec", "0") + "s",
+            rdbStatus != "ok" ? "告警" : "正常",
+            "后台 BGSAVE 状态与距上次快照以来的写变更次数");
+        PerfMonitor.AddMetricRow(kv, "持久化与慢日志", "AOF 日志状态 (aof_enabled)",
+            aofEnabled != 0 ? ("已开启 · 重写状态 " + aofRewriteStatus) : "未开启 (仅 RDB / 纯内存)",
+            aofEnabled != 0 ? ("AOF 大小 " + PerfMonitor.FormatBytes(PerfMonitor.SafeLong(PerfMonitor.DictGet(info, "aof_current_size", "0")))) : "-",
+            (aofEnabled != 0 && aofRewriteStatus != "ok") ? "告警" : "正常",
+            "AOF 增量持久化与后台 BGREWRITEAOF 健康度");
+        PerfMonitor.AddMetricRow(kv, "持久化与慢日志", "服务端慢命令队列 (SLOWLOG)",
+            Convert.ToString(snap.serverSlowCount) + " 条",
+            topCmdSummary.Length > 0 ? ("最耗时命令 " + topCmdSummary) : "-",
+            snap.serverSlowCount > 0L ? "关注" : "正常",
+            "可在「服务端慢查询」页签查看完整慢命令并右键诊断或清空");
+
+        snap.metricsTable = kv;
+        snap.statusSummary = role + " · 内存 " + usedMemHuman + " (碎片 " + PerfMonitor.FormatRate2(fragRatio)
+            + ") · " + Convert.ToString(opsInst) + " ops/s · 命中率 " + snap.CacheHitText()
+            + " · Keys " + MainWindow.FormatCompactKeyCount(totalKeys);
+        return true;
+    }
+
+    // Redis 命令无损剖析器：对任意 Redis 命令分析 COMMAND INFO 元信息，若含目标 Key 则进一步采集 TYPE/TTL/MEMORY USAGE/OBJECT ENCODING。
+    static async QueryOutcome InspectRedisCommandPlanAsync(DbSession sess, string rawCmd, long t0) {
+        List<string> args = DbSession.TokenizeRedisCommand(rawCmd);
+        if (args.Count == 0) {
+            return QueryOutcome.Fail(rawCmd, "空 Redis 命令", 0L);
+        }
+        int dbIdx = sess.profile.redisDb >= 0 ? sess.profile.redisDb : 0;
+        string cmdName = args[0].ToUpper();
+
+        DbResult diag = new DbResult();
+        diag.SetColumnCount(3);
+        diag.AddColumnName("剖析维度");
+        diag.AddColumnName("结果值");
+        diag.AddColumnName("性能与复杂度说明");
+
+        diag.AddRow(new List<string>{ "目标逻辑库", "db" + Convert.ToString(dbIdx), "当前剖析绑定的 Redis 逻辑库槽位" });
+        diag.AddRow(new List<string>{ "目标命令", cmdName, PerfMonitor.RedisCmdComplexityHint(cmdName) });
+
+        int firstKeyPos = 1;
+        try {
+            RedisReply? ci = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "COMMAND", "INFO", cmdName });
+            if (ci != null && ci!.kind == RedisReply.ARRAY && ci!.Count() >= 1) {
+                RedisReply spec = ci!.At(0);
+                if (spec != null && spec.kind == RedisReply.ARRAY && spec.Count() >= 6) {
+                    long arity = spec.At(1).integer64;
+                    firstKeyPos = (int)spec.At(3).integer64;
+                    StringBuilder flagSb = new StringBuilder();
+                    RedisReply fl = spec.At(2);
+                    if (fl != null && fl.kind == RedisReply.ARRAY) {
+                        for (int f = 0; f < fl.Count(); f = f + 1) {
+                            if (f > 0) { flagSb.Append(", "); }
+                            flagSb.Append(fl.At(f).AsString());
+                        }
+                    }
+                    diag.AddRow(new List<string>{
+                        "服务端命令契约 (COMMAND INFO)",
+                        "arity=" + Convert.ToString(arity) + ", firstKey=" + Convert.ToString(firstKeyPos),
+                        "标志: " + flagSb.ToString()
+                    });
+                }
+            }
+        } catch (Exception) { }
+
+        if (firstKeyPos >= 1 && firstKeyPos < args.Count) {
+            string targetKey = args[firstKeyPos];
+            try {
+                RedisReply? tr = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "TYPE", targetKey });
+                string kt = tr != null ? tr!.AsString() : "unknown";
+                RedisReply? ttlr = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "TTL", targetKey });
+                long ttl = ttlr != null ? ttlr!.integer64 : -2L;
+                string ttlDesc = ttl == -2L ? "不存在 (-2)" : (ttl == -1L ? "永不过期 (-1)" : (Convert.ToString(ttl) + " 秒"));
+                diag.AddRow(new List<string>{ "目标 Key 类型与 TTL", targetKey + " -> " + kt, "剩余存活: " + ttlDesc });
+
+                if (kt != "none") {
+                    RedisReply? memRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "MEMORY", "USAGE", targetKey });
+                    if (memRep != null && !memRep!.IsError() && !memRep!.IsNil()) {
+                        long memBytes = memRep!.integer64;
+                        diag.AddRow(new List<string>{
+                            "Key 实际内存占用 (MEMORY USAGE)",
+                            PerfMonitor.FormatBytes(memBytes) + " (" + Convert.ToString(memBytes) + " B)",
+                            memBytes > 1048576L ? "大 Key (>1MB)，请避免全量读取，删除请用 UNLINK" : "内存体积健康"
+                        });
+                    }
+                    RedisReply? encRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "OBJECT", "ENCODING", targetKey });
+                    if (encRep != null && !encRep!.IsError() && !encRep!.IsNil()) {
+                        diag.AddRow(new List<string>{ "底层数据结构编码 (OBJECT ENCODING)", encRep!.AsString(), "紧凑编码 (listpack/ziplist/intset/embstr) 内存效率更高" });
+                    }
+                    RedisReply? idleRep = await sess.ExecRedisInDbAsync(dbIdx, new List<string>{ "OBJECT", "IDLETIME", targetKey });
+                    if (idleRep != null && !idleRep!.IsError() && !idleRep!.IsNil()) {
+                        diag.AddRow(new List<string>{ "Key 空闲未访问时长 (IDLETIME)", PerfMonitor.FormatUptimeHuman(idleRep!.integer64), "长时间未访问的大 Key 可评估缩短 TTL" });
+                    }
+                }
+            } catch (Exception) { }
+        }
+
+        return QueryOutcome.Rows("REDIS PROFILE: " + rawCmd, diag, DateTime.GetCurrentUnixMilliseconds() - t0);
+    }
+}

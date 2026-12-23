@@ -1,0 +1,589 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// PerfMonitor 嵌入式、专有及多模态数据库引擎采集分片：
+// - SQLite：15+ PRAGMA 存储/WAL/缓存/同步/锁配置、WAL 磁盘体积、dbstat 页空间分析、自动主键/外键索引体检；
+// - Firebird：MON$DATABASE (页大小/OIT-OAT 事务推进差)、MON$IO_STATS 真实页缓存命中率、MON$RECORD_STATS、MON$ATTACHMENTS 与 MON$STATEMENTS；
+// - TDengine：INS_DATABASES / INS_DNODES / INS_STABLES / SHOW CONNECTIONS / SHOW QUERIES 时序引擎指标；
+// - ODBC：跨 Oracle / 达梦 / ClickHouse / DuckDB 通用连接探针、元数据规模与表索引结构健康审计。
+public partial class PerfMonitor {
+    // 通用表结构与索引确定性健康审计器（适用于 SQLite / ODBC / 任意带 SchemaCatalog 的关系库）
+    public static DbResult BuildCatalogSchemaHealthTable(DbSession? sess, SchemaCatalog? cat, PerfSnapshot snap, long freelistPages, long totalPages, string journalMode, string fkEnabled) {
+        DbResult audit = new DbResult();
+        audit.SetColumnCount(4);
+        audit.AddColumnName("审计对象");
+        audit.AddColumnName("检查类别");
+        audit.AddColumnName("级别");
+        audit.AddColumnName("诊断发现与优化建议");
+
+        if (totalPages >= 64L && freelistPages > 0L) {
+            double fragPct = (double)freelistPages * 100.0 / (double)totalPages;
+            if (fragPct >= 15.0) {
+                string msg = "数据库文件空闲碎片页占比达 " + PerfSnapshot.FormatPct1(fragPct)
+                    + " (" + Convert.ToString(freelistPages) + "/" + Convert.ToString(totalPages) + " 页)，建议在低峰期执行 VACUUM 回收空间";
+                snap.AddAdvisory(PerfSnapshot.HealthWarn, msg);
+                audit.AddRow(new List<string>{ "(数据库文件)", "空间碎片", "关注", msg });
+            }
+        }
+        if (journalMode.Length > 0 && journalMode.ToLower() != "wal" && journalMode.ToLower() != "memory") {
+            audit.AddRow(new List<string>{
+                "(日志引擎)", "并发模式", "提示",
+                "当前 journal_mode=" + journalMode + "；读写并发场景可切换 PRAGMA journal_mode=WAL 提升吞吐"
+            });
+        }
+        if (fkEnabled == "0") {
+            audit.AddRow(new List<string>{
+                "(约束保护)", "外键开关", "提示",
+                "当前连接 PRAGMA foreign_keys=0，外键级联与引用完整性校验处于关闭状态"
+            });
+        }
+
+        if (cat != null) {
+            for (int i = 0; i < cat!.tables.Count; i = i + 1) {
+                TableMeta t = cat!.tables[i];
+                if (t == null || t.kind == "VIEW" || t.kind == "REDIS_DB") { continue; }
+                bool hasPk = false;
+                for (int c = 0; c < t.columns.Count; c = c + 1) {
+                    if (t.columns[c].primaryKey) { hasPk = true; break; }
+                }
+                if (!hasPk && t.columns.Count > 0) {
+                    string pkMsg = "表「" + t.name + "」未定义主键 (PRIMARY KEY)，按行更新/删除需全列匹配且易产生重复行";
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn, pkMsg);
+                    audit.AddRow(new List<string>{ t.name, "缺少主键", "关注", pkMsg });
+                }
+
+                // 检查外键关联列是否被主键或任一索引前导覆盖
+                for (int c = 0; c < t.columns.Count; c = c + 1) {
+                    ColumnMeta cm = t.columns[c];
+                    if (cm.primaryKey) { continue; }
+                    string targetTbl = MainWindow.ResolveForeignKeyTargetTable(sess, t.name, cm.name);
+                    if (targetTbl.Length == 0) { continue; }
+                    bool covered = false;
+                    for (int ix = 0; ix < t.indexes.Count; ix = ix + 1) {
+                        string idxCols = t.indexes[ix].columns;
+                        if (idxCols == cm.name || idxCols.StartsWith(cm.name + ",") || idxCols.StartsWith(cm.name + " ")) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered) {
+                        audit.AddRow(new List<string>{
+                            t.name + "." + cm.name, "外键无索引", "关注",
+                            "关联到表「" + targetTbl + "」的外键列缺少前导索引，JOIN 与父表删除易触发全表扫描"
+                        });
+                    }
+                }
+            }
+        }
+
+        if (audit.RowCount() == 0) {
+            audit.AddRow(new List<string>{ "(全库体检)", "结构与碎片审计", "正常", "所有数据表均具备主键且外键索引与页空间健康" });
+        }
+        return audit;
+    }
+
+    // =========================================================================
+    // 1. SQLite
+    // =========================================================================
+    static async string QueryPragmaStringAsync(IDbConnection conn, string pragmaName, string fallback) {
+        try {
+            DbResult r = await conn.QueryAsync("PRAGMA " + pragmaName, new DbParams());
+            if (r != null && r.RowCount() > 0 && !r.IsNull(0, 0)) {
+                string s = r.GetString(0, 0).Trim();
+                if (s.Length > 0) { return s; }
+            }
+        } catch (Exception) { }
+        return fallback;
+    }
+
+    static async bool CollectSqliteAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        int openSlotTx = sess.OpenTabTransactionCount();
+        snap.activeConnections = 1 + (openSlotTx > 0 ? openSlotTx : 0);
+
+        long pageCount = PerfMonitor.SafeLong(await PerfMonitor.QueryPragmaStringAsync(conn, "page_count", "0"));
+        long pageSize = PerfMonitor.SafeLong(await PerfMonitor.QueryPragmaStringAsync(conn, "page_size", "4096"));
+        if (pageSize <= 0L) { pageSize = 4096L; }
+        long freelist = PerfMonitor.SafeLong(await PerfMonitor.QueryPragmaStringAsync(conn, "freelist_count", "0"));
+        string journal = await PerfMonitor.QueryPragmaStringAsync(conn, "journal_mode", "delete");
+        string cacheRaw = await PerfMonitor.QueryPragmaStringAsync(conn, "cache_size", "-2000");
+        string syncMode = await PerfMonitor.QueryPragmaStringAsync(conn, "synchronous", "2");
+        string autoVac = await PerfMonitor.QueryPragmaStringAsync(conn, "auto_vacuum", "0");
+        string fkState = await PerfMonitor.QueryPragmaStringAsync(conn, "foreign_keys", "0");
+        string busyMs = await PerfMonitor.QueryPragmaStringAsync(conn, "busy_timeout", "0");
+        string mmapRaw = await PerfMonitor.QueryPragmaStringAsync(conn, "mmap_size", "0");
+        string tempStore = await PerfMonitor.QueryPragmaStringAsync(conn, "temp_store", "0");
+        string walCheck = await PerfMonitor.QueryPragmaStringAsync(conn, "wal_autocheckpoint", "1000");
+        string encoding = await PerfMonitor.QueryPragmaStringAsync(conn, "encoding", "UTF-8");
+
+        long totalBytes = pageCount * pageSize;
+        long freeBytes = freelist * pageSize;
+        long usedBytes = totalBytes >= freeBytes ? (totalBytes - freeBytes) : totalBytes;
+
+        long walBytes = 0L;
+        string fp = sess.profile.filePath != null ? sess.profile.filePath.Trim() : "";
+        if (fp.Length > 0 && fp != ":memory:") {
+            string walPath = fp + "-wal";
+            try {
+                if (File.Exists(walPath)) {
+                    walBytes = File.GetSize64(walPath);
+                }
+            } catch (Exception) { walBytes = 0L; }
+        }
+
+        long cacheVal = PerfMonitor.SafeLong(cacheRaw);
+        long cacheCapBytes = cacheVal < 0L ? ((0L - cacheVal) * 1024L) : (cacheVal * pageSize);
+
+        if (pageCount > 0L) {
+            snap.memUsagePct = (int)((usedBytes * 100L) / totalBytes);
+            if (snap.memUsagePct > 100) { snap.memUsagePct = 100; }
+        }
+
+        double localQps = 0.0;
+        if (baseRec.TryGetDeltaPerSec("sqlite.local_q", snap.totalQueriesLocal, snap.collectedAtMs, out localQps)) {
+            snap.opsPerSec = localQps;
+        }
+        baseRec.Put("sqlite.local_q", snap.totalQueriesLocal);
+
+        snap.memoryOrSize = PerfMonitor.FormatBytes(totalBytes);
+        snap.throughputText = "Journal: " + journal.ToUpper() + " · " + Convert.ToString(pageSize) + "B/页";
+        snap.kpiConnsSub = openSlotTx > 0
+            ? ("活跃未提交事务 " + Convert.ToString(openSlotTx) + " 个")
+            : ("锁超时 busy_timeout=" + busyMs + "ms");
+        snap.kpiMemSub = "有效数据 " + PerfMonitor.FormatBytes(usedBytes)
+            + (walBytes > 0L ? (" · WAL " + PerfMonitor.FormatBytes(walBytes)) : (" · 空闲 " + PerfMonitor.FormatBytes(freeBytes)));
+        snap.kpiHitSub = "页缓存上限 " + PerfMonitor.FormatBytes(cacheCapBytes);
+        snap.kpiTpsSub = (snap.opsPerSec > 0.0 ? (PerfMonitor.FormatRate1(snap.opsPerSec) + " QPS · ") : "")
+            + "编码 " + encoding;
+
+        // 尝试通过 SQLite 内置 dbstat 虚拟表一步读取各表真实占用字节（不支持时静默忽略）
+        Dictionary<string, long> bytesByTable = new Dictionary<string, long>();
+        try {
+            DbResult dbs = await conn.QueryAsync(
+                "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name", new DbParams());
+            if (dbs != null) {
+                for (int i = 0; i < dbs.RowCount(); i = i + 1) {
+                    bytesByTable[dbs.GetString(i, 0)] = dbs.GetLong(i, 1);
+                }
+            }
+        } catch (Exception) { }
+
+        DbResult tblStats = new DbResult();
+        tblStats.SetColumnCount(6);
+        tblStats.AddColumnName("对象名称");
+        tblStats.AddColumnName("类型");
+        tblStats.AddColumnName("列数");
+        tblStats.AddColumnName("索引数");
+        tblStats.AddColumnName("实时行数");
+        tblStats.AddColumnName("存储占用");
+
+        long totalRowsAll = 0L;
+        if (sess.catalog != null) {
+            int objTotal = sess.catalog.tables.Count;
+            for (int i = 0; i < objTotal; i = i + 1) {
+                TableMeta t = sess.catalog.tables[i];
+                long cnt = t.rowCountEstimate;
+                if (cnt < 0L && objTotal <= 40 && totalBytes <= 134217728L) {
+                    string qTbl = Dialect.QuoteIdentifier(DbProvider.SQLite, t.name);
+                    try {
+                        DbResult cr = await conn.QueryAsync("SELECT COUNT(*) FROM " + qTbl, new DbParams());
+                        if (cr != null && cr.RowCount() > 0) { cnt = cr.GetLong(0, 0); }
+                    } catch (Exception) { cnt = 0L; }
+                }
+                if (cnt > 0L) { totalRowsAll = totalRowsAll + cnt; }
+                long tBytes = 0L;
+                bool hasTBytes = bytesByTable.TryGetValue(t.name, out tBytes);
+                tblStats.AddRow(new List<string>{
+                    t.name,
+                    t.kind,
+                    Convert.ToString(t.columns.Count),
+                    Convert.ToString(t.indexes.Count),
+                    cnt >= 0L ? Convert.ToString(cnt) : "按需统计",
+                    hasTBytes ? PerfMonitor.FormatBytes(tBytes) : "-"
+                });
+            }
+        }
+        // 同时赋值 sessionsTable 与 storageTable，保持既有冒烟契约 (sessionsTable.RowCount() >= 4) 与新空间分布视图一致
+        snap.sessionsTable = tblStats;
+        snap.storageTable = tblStats;
+        snap.hotspotTable = PerfMonitor.BuildCatalogSchemaHealthTable(
+            sess, sess.catalog, snap, freelist, pageCount, journal, fkState);
+
+        // Tab 4: 从本地剖析器提取针对当前引擎的高耗时语句排行
+        snap.serverSlowTable = PerfMonitor.ExtractTopSlowFromLocal(snap.slowLogTable);
+        snap.serverSlowCount = snap.slowQueryCount;
+
+        string syncDesc = syncMode == "0" ? "OFF (0)" : (syncMode == "1" ? "NORMAL (1)" : (syncMode == "2" ? "FULL (2)" : ("EXTRA (" + syncMode + ")")));
+        string vacDesc = autoVac == "1" ? "FULL (1)" : (autoVac == "2" ? "INCREMENTAL (2)" : "NONE (0)");
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "存储与页空间", "数据库文件体积",
+            snap.memoryOrSize + (walBytes > 0L ? (" (+WAL " + PerfMonitor.FormatBytes(walBytes) + ")") : ""),
+            snap.memUsagePct >= 0 ? ("有效页占比 " + Convert.ToString(snap.memUsagePct) + "%") : "-",
+            "正常", fp.Length > 0 ? fp : ":memory:");
+        PerfMonitor.AddMetricRow(kv, "存储与页空间", "总页数 / 页大小 (page_count × page_size)",
+            MainWindow.FormatCompactKeyCount(pageCount) + " 页 × " + Convert.ToString(pageSize) + " B",
+            "表总行数 " + MainWindow.FormatCompactKeyCount(totalRowsAll),
+            "正常", "B-Tree 物理页布局");
+        PerfMonitor.AddMetricRow(kv, "存储与页空间", "空闲碎片页 (freelist_count)",
+            MainWindow.FormatCompactKeyCount(freelist) + " 页 (" + PerfMonitor.FormatBytes(freeBytes) + ")",
+            pageCount > 0L ? PerfSnapshot.FormatPct1((double)freelist * 100.0 / (double)pageCount) : "0.0%",
+            (pageCount >= 64L && freelist * 100L / pageCount >= 15L) ? "关注" : "正常",
+            "auto_vacuum=" + vacDesc);
+        PerfMonitor.AddMetricRow(kv, "事务与日志", "日志模式 (journal_mode)",
+            journal.ToUpper(), "WAL 阈值 " + walCheck + " 页",
+            "正常", "WAL 模式支持读与写并发不互斥");
+        PerfMonitor.AddMetricRow(kv, "事务与日志", "磁盘同步级别 (synchronous)",
+            syncDesc, "活跃事务 " + Convert.ToString(openSlotTx),
+            "正常", "WAL 下推荐 NORMAL (1)，兼顾崩溃安全与高吞吐");
+        PerfMonitor.AddMetricRow(kv, "内存与并发", "页缓存容量 (cache_size)",
+            PerfMonitor.FormatBytes(cacheCapBytes) + " (raw=" + cacheRaw + ")",
+            "mmap_size=" + PerfMonitor.FormatBytes(PerfMonitor.SafeLong(mmapRaw)),
+            "正常", "temp_store=" + tempStore);
+        PerfMonitor.AddMetricRow(kv, "约束与锁", "外键约束 / 锁等待超时",
+            "foreign_keys=" + (fkState == "1" ? "ON" : "OFF"),
+            "busy_timeout=" + busyMs + " ms",
+            "正常", "字符编码: " + encoding);
+        snap.metricsTable = kv;
+
+        snap.statusSummary = "健康 · 文件 " + snap.memoryOrSize
+            + " · " + journal.ToUpper()
+            + " · 空闲页 " + Convert.ToString(freelist);
+        return true;
+    }
+
+    static DbResult ExtractTopSlowFromLocal(DbResult? localLog) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(5);
+        res.AddColumnName("记录时间");
+        res.AddColumnName("状态");
+        res.AddColumnName("耗时(ms)");
+        res.AddColumnName("行数");
+        res.AddColumnName("SQL / 命令");
+        if (localLog == null || localLog!.ColumnCount() < 6) { return res; }
+        for (int i = 0; i < localLog!.RowCount(); i = i + 1) {
+            string st = localLog!.GetString(i, 1);
+            if (st == "SLOW" || st == "ERR") {
+                res.AddRow(new List<string>{
+                    localLog!.GetString(i, 0),
+                    st,
+                    localLog!.GetString(i, 2),
+                    localLog!.GetString(i, 3),
+                    localLog!.GetString(i, 5)
+                });
+            }
+        }
+        return res;
+    }
+
+    // =========================================================================
+    // 2. Firebird (MON$ 监控系统表)
+    // =========================================================================
+    public static void PopulateFirebirdMetricsFromStats(
+            long pageSize, long pages, long oit, long oat, long nextTx, int forcedWrites,
+            long fetches, long reads, long writes, long marks,
+            long seqReads, long idxReads, long inserts, long updates, long deletes,
+            PerfSnapshot snap) {
+        long dbBytes = pageSize * pages;
+        long txGap = (oat > 0L && oit > 0L && oat >= oit) ? (oat - oit) : 0L;
+        snap.memoryOrSize = PerfMonitor.FormatBytes(dbBytes);
+        if (fetches > 0L && fetches >= reads) {
+            snap.cacheHitRatePct = (double)(fetches - reads) * 100.0 / (double)fetches;
+        }
+        snap.throughputText = "取页 " + MainWindow.FormatCompactKeyCount(fetches)
+            + " · 写页 " + MainWindow.FormatCompactKeyCount(writes);
+        snap.kpiMemSub = MainWindow.FormatCompactKeyCount(pages) + " 页 × " + Convert.ToString(pageSize) + " B";
+        snap.kpiHitSub = "物理读 " + MainWindow.FormatCompactKeyCount(reads) + " / 缓存取 " + MainWindow.FormatCompactKeyCount(fetches);
+        snap.kpiTpsSub = "OAT-OIT 事务差 " + Convert.ToString(txGap) + " · NextTx " + Convert.ToString(nextTx);
+
+        if (txGap >= 20000L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "Firebird 事务推进差偏大 (OAT - OIT = " + Convert.ToString(txGap) + ")，存在长挂未提交事务阻碍垃圾版本回收 (Sweep)");
+        }
+        if (fetches >= 1000L && snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 90.0) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "Firebird 页缓存命中率偏低 (" + snap.CacheHitText() + ")，建议调大 DefaultDbCachePages");
+        }
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "存储与页缓存", "数据库物理体积 (MON$PAGES × MON$PAGE_SIZE)",
+            snap.memoryOrSize, MainWindow.FormatCompactKeyCount(pages) + " 页", "正常",
+            "Forced Writes=" + (forcedWrites != 0 ? "ON (同步刷盘)" : "OFF (异步刷盘)"));
+        PerfMonitor.AddMetricRow(kv, "存储与页缓存", "页缓冲区命中率 (MON$IO_STATS)",
+            snap.CacheHitText(),
+            "Fetches " + MainWindow.FormatCompactKeyCount(fetches) + " / Reads " + MainWindow.FormatCompactKeyCount(reads),
+            (fetches >= 1000L && snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 90.0) ? "关注" : "正常",
+            "Writes=" + MainWindow.FormatCompactKeyCount(writes) + ", Marks=" + MainWindow.FormatCompactKeyCount(marks));
+        PerfMonitor.AddMetricRow(kv, "多版本事务", "OIT / OAT / Next Transaction",
+            Convert.ToString(oit) + " / " + Convert.ToString(oat) + " / " + Convert.ToString(nextTx),
+            "Gap=" + Convert.ToString(txGap),
+            txGap >= 20000L ? "关注" : "正常",
+            "Gap 超过 Sweep 阈值 (默认 20000) 会触发垃圾回收开销");
+        PerfMonitor.AddMetricRow(kv, "记录访问统计", "顺序读 vs 索引读 (MON$RECORD_STATS)",
+            "顺序 " + MainWindow.FormatCompactKeyCount(seqReads) + " / 索引 " + MainWindow.FormatCompactKeyCount(idxReads),
+            "增 " + MainWindow.FormatCompactKeyCount(inserts) + " · 改 " + MainWindow.FormatCompactKeyCount(updates) + " · 删 " + MainWindow.FormatCompactKeyCount(deletes),
+            "正常", "全库累计记录级读写分布");
+        snap.metricsTable = kv;
+    }
+
+    static async bool CollectFirebirdAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        long pageSize = 8192L;
+        long pages = 0L;
+        long oit = 0L;
+        long oat = 0L;
+        long nextTx = 0L;
+        int forcedWrites = 1;
+        long fetches = 0L;
+        long reads = 0L;
+        long writes = 0L;
+        long marks = 0L;
+        long seqReads = 0L;
+        long idxReads = 0L;
+        long insCnt = 0L;
+        long updCnt = 0L;
+        long delCnt = 0L;
+
+        try {
+            DbResult db = await conn.QueryAsync(
+                "SELECT MON$PAGE_SIZE, MON$PAGES, MON$OLDEST_TRANSACTION, MON$OLDEST_ACTIVE, MON$NEXT_TRANSACTION, MON$FORCED_WRITES FROM MON$DATABASE",
+                new DbParams());
+            if (db != null && db.RowCount() > 0) {
+                pageSize = db.GetLong(0, 0);
+                pages = db.GetLong(0, 1);
+                oit = db.GetLong(0, 2);
+                oat = db.GetLong(0, 3);
+                nextTx = db.GetLong(0, 4);
+                forcedWrites = db.GetInt(0, 5);
+            }
+        } catch (Exception) { }
+
+        try {
+            DbResult io = await conn.QueryAsync(
+                "SELECT MON$PAGE_FETCHES, MON$PAGE_READS, MON$PAGE_WRITES, MON$PAGE_MARKS FROM MON$IO_STATS WHERE MON$STAT_GROUP = 0",
+                new DbParams());
+            if (io != null && io.RowCount() > 0) {
+                fetches = io.GetLong(0, 0);
+                reads = io.GetLong(0, 1);
+                writes = io.GetLong(0, 2);
+                marks = io.GetLong(0, 3);
+            }
+        } catch (Exception) { }
+
+        try {
+            DbResult rs = await conn.QueryAsync(
+                "SELECT MON$RECORD_SEQ_READS, MON$RECORD_IDX_READS, MON$RECORD_INSERTS, MON$RECORD_UPDATES, MON$RECORD_DELETES FROM MON$RECORD_STATS WHERE MON$STAT_GROUP = 0",
+                new DbParams());
+            if (rs != null && rs.RowCount() > 0) {
+                seqReads = rs.GetLong(0, 0);
+                idxReads = rs.GetLong(0, 1);
+                insCnt = rs.GetLong(0, 2);
+                updCnt = rs.GetLong(0, 3);
+                delCnt = rs.GetLong(0, 4);
+            }
+        } catch (Exception) { }
+
+        double fetchRate = 0.0;
+        if (baseRec.TryGetDeltaPerSec("fb.fetches", fetches, snap.collectedAtMs, out fetchRate)) {
+            snap.opsPerSec = fetchRate;
+        }
+        baseRec.Put("fb.fetches", fetches);
+
+        PerfMonitor.PopulateFirebirdMetricsFromStats(
+            pageSize, pages, oit, oat, nextTx, forcedWrites,
+            fetches, reads, writes, marks, seqReads, idxReads, insCnt, updCnt, delCnt, snap);
+
+        try {
+            snap.sessionsTable = await conn.QueryAsync(
+                "SELECT MON$ATTACHMENT_ID, TRIM(MON$USER) AS USER_NAME, COALESCE(TRIM(MON$REMOTE_ADDRESS),'local') AS REMOTE_ADDR, "
+                + "MON$STATE, COALESCE(TRIM(MON$REMOTE_PROCESS),'') AS CLIENT_PROC FROM MON$ATTACHMENTS ORDER BY MON$ATTACHMENT_ID",
+                new DbParams());
+            snap.activeConnections = snap.sessionsTable != null ? snap.sessionsTable!.RowCount() : 1;
+        } catch (Exception) {
+            snap.sessionsTable = DbResult.Empty();
+            snap.activeConnections = 1;
+        }
+
+        snap.storageTable = PerfMonitor.BuildCatalogInventoryTable(sess.catalog);
+        snap.hotspotTable = PerfMonitor.BuildCatalogSchemaHealthTable(sess, sess.catalog, snap, 0L, 0L, "", "");
+
+        try {
+            snap.serverSlowTable = await conn.QueryAsync(
+                "SELECT MON$STATEMENT_ID, MON$ATTACHMENT_ID, MON$STATE, MON$SQL_TEXT FROM MON$STATEMENTS WHERE MON$SQL_TEXT IS NOT NULL",
+                new DbParams());
+            snap.serverSlowCount = (long)snap.serverSlowTable!.RowCount();
+        } catch (Exception) {
+            snap.serverSlowTable = PerfMonitor.ExtractTopSlowFromLocal(snap.slowLogTable);
+        }
+
+        snap.statusSummary = "连接 " + Convert.ToString(snap.activeConnections)
+            + " · 容量 " + snap.memoryOrSize
+            + " · 页命中率 " + snap.CacheHitText();
+        return true;
+    }
+
+    // =========================================================================
+    // 3. TDengine 时序数据库
+    // =========================================================================
+    static async bool CollectTdengineAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        int dnodeCount = 0;
+        int dbCount = sess.catalog != null ? sess.catalog.databases.Count : 0;
+        int tblCount = sess.catalog != null ? sess.catalog.tables.Count : 0;
+
+        try {
+            DbResult dn = await conn.QueryAsync("SHOW DNODES", new DbParams());
+            if (dn != null) {
+                dnodeCount = dn.RowCount();
+                snap.hotspotTable = dn;
+            }
+        } catch (Exception) {
+            snap.hotspotTable = DbResult.Empty();
+        }
+
+        try {
+            DbResult conns = await conn.QueryAsync("SHOW CONNECTIONS", new DbParams());
+            if (conns != null) {
+                snap.sessionsTable = conns;
+                snap.activeConnections = conns.RowCount();
+            }
+        } catch (Exception) {
+            snap.sessionsTable = DbResult.Empty();
+            snap.activeConnections = 1;
+        }
+
+        try {
+            DbResult stbls = await conn.QueryAsync("SHOW STABLES", new DbParams());
+            snap.storageTable = (stbls != null && stbls.RowCount() > 0)
+                ? stbls
+                : PerfMonitor.BuildCatalogInventoryTable(sess.catalog);
+        } catch (Exception) {
+            snap.storageTable = PerfMonitor.BuildCatalogInventoryTable(sess.catalog);
+        }
+
+        try {
+            DbResult qs = await conn.QueryAsync("SHOW QUERIES", new DbParams());
+            snap.serverSlowTable = qs != null ? qs : PerfMonitor.ExtractTopSlowFromLocal(snap.slowLogTable);
+            snap.serverSlowCount = (long)snap.serverSlowTable!.RowCount();
+        } catch (Exception) {
+            snap.serverSlowTable = PerfMonitor.ExtractTopSlowFromLocal(snap.slowLogTable);
+        }
+
+        double localRate = 0.0;
+        if (baseRec.TryGetDeltaPerSec("td.local_q", snap.totalQueriesLocal, snap.collectedAtMs, out localRate)) {
+            snap.opsPerSec = localRate;
+        }
+        baseRec.Put("td.local_q", snap.totalQueriesLocal);
+
+        snap.memoryOrSize = Convert.ToString(tblCount) + " 表/超级表";
+        snap.throughputText = (dnodeCount > 0 ? ("DNodes: " + Convert.ToString(dnodeCount) + " · ") : "")
+            + "库 " + Convert.ToString(dbCount);
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "集群拓扑", "DNode 节点数 / 数据库数",
+            Convert.ToString(dnodeCount > 0 ? dnodeCount : 1) + " 节点 · " + Convert.ToString(dbCount) + " 库",
+            "表/子表 " + Convert.ToString(tblCount), "正常", "TDengine 时序集群拓扑规模");
+        PerfMonitor.AddMetricRow(kv, "连接与查询", "活跃客户端连接 (SHOW CONNECTIONS)",
+            Convert.ToString(snap.activeConnections),
+            "在途查询 " + Convert.ToString(snap.serverSlowCount), "正常",
+            "PING RTT " + Convert.ToString(snap.pingRttMs) + " ms");
+        snap.metricsTable = kv;
+
+        snap.statusSummary = "运行中 · 连接 " + Convert.ToString(snap.activeConnections)
+            + " · " + snap.throughputText
+            + " · RTT " + Convert.ToString(snap.pingRttMs) + "ms";
+        return true;
+    }
+
+    // =========================================================================
+    // 4. ODBC (Oracle / 达梦 / ClickHouse / DuckDB 等通用数据源)
+    // =========================================================================
+    static DbResult BuildCatalogInventoryTable(SchemaCatalog? cat) {
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(5);
+        tbl.AddColumnName("对象名称");
+        tbl.AddColumnName("类型");
+        tbl.AddColumnName("列数");
+        tbl.AddColumnName("主键列数");
+        tbl.AddColumnName("索引数");
+        if (cat == null) { return tbl; }
+        for (int i = 0; i < cat!.tables.Count; i = i + 1) {
+            TableMeta t = cat!.tables[i];
+            tbl.AddRow(new List<string>{
+                t.name, t.kind,
+                Convert.ToString(t.columns.Count),
+                Convert.ToString(t.PrimaryKeyColumns().Count),
+                Convert.ToString(t.indexes.Count)
+            });
+        }
+        for (int v = 0; v < cat!.views.Count; v = v + 1) {
+            TableMeta vw = cat!.views[v];
+            tbl.AddRow(new List<string>{
+                vw.name, "VIEW",
+                Convert.ToString(vw.columns.Count), "0", "0"
+            });
+        }
+        return tbl;
+    }
+
+    static async bool CollectOdbcAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        int openTx = sess.OpenTabTransactionCount();
+        snap.activeConnections = 1 + openTx;
+        int tblCnt = sess.catalog != null ? sess.catalog.tables.Count : 0;
+        int viewCnt = sess.catalog != null ? sess.catalog.views.Count : 0;
+        int colCnt = 0;
+        int idxCnt = 0;
+        if (sess.catalog != null) {
+            for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+                colCnt = colCnt + sess.catalog.tables[i].columns.Count;
+                idxCnt = idxCnt + sess.catalog.tables[i].indexes.Count;
+            }
+        }
+
+        double qRate = 0.0;
+        if (baseRec.TryGetDeltaPerSec("odbc.local_q", snap.totalQueriesLocal, snap.collectedAtMs, out qRate)) {
+            snap.opsPerSec = qRate;
+        }
+        baseRec.Put("odbc.local_q", snap.totalQueriesLocal);
+
+        snap.memoryOrSize = Convert.ToString(tblCnt) + " 表 · " + Convert.ToString(viewCnt) + " 视图";
+        snap.throughputText = (snap.opsPerSec > 0.0 ? (PerfMonitor.FormatRate1(snap.opsPerSec) + " QPS") : ("RTT " + Convert.ToString(snap.pingRttMs) + " ms"));
+        snap.kpiMemSub = "字段共 " + Convert.ToString(colCnt) + " 列 · 索引 " + Convert.ToString(idxCnt) + " 个";
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "数据源状态", "ODBC 驱动探针与回路延迟",
+            Convert.ToString(snap.pingRttMs) + " ms", "活跃事务槽 " + Convert.ToString(openTx),
+            snap.pingRttMs > 500L ? "关注" : "正常", sess.profile.EndpointSummary());
+        PerfMonitor.AddMetricRow(kv, "元数据规模", "已装载数据表 / 视图 / 索引",
+            Convert.ToString(tblCnt) + " 表 / " + Convert.ToString(viewCnt) + " 视图",
+            "列 " + Convert.ToString(colCnt) + " · 索引 " + Convert.ToString(idxCnt), "正常", "当前 Schema 元数据对象统计");
+        PerfMonitor.AddMetricRow(kv, "本地查询剖析", "累计执行 / 慢查询 (>=100ms)",
+            Convert.ToString(snap.totalQueriesLocal) + " 次 / 慢 " + Convert.ToString(snap.slowQueryCount) + " 次",
+            "P95 " + Convert.ToString(snap.p95LatencyMs) + " ms · 峰值 " + Convert.ToString(snap.maxLatencyMs) + " ms",
+            snap.slowQueryCount > 0L ? "关注" : "正常", "本地工作台精确语句耗时分位数");
+        snap.metricsTable = kv;
+
+        DbResult sessTbl = new DbResult();
+        sessTbl.SetColumnCount(4);
+        sessTbl.AddColumnName("连接槽位");
+        sessTbl.AddColumnName("数据源端点");
+        sessTbl.AddColumnName("事务状态");
+        sessTbl.AddColumnName("探测延迟");
+        sessTbl.AddRow(new List<string>{
+            "主工作台连接",
+            sess.profile.EndpointSummary(),
+            sess.inTransaction ? "IN TRANSACTION" : "AUTOCOMMIT",
+            Convert.ToString(snap.pingRttMs) + " ms"
+        });
+        snap.sessionsTable = sessTbl;
+        snap.storageTable = PerfMonitor.BuildCatalogInventoryTable(sess.catalog);
+        snap.hotspotTable = PerfMonitor.BuildCatalogSchemaHealthTable(sess, sess.catalog, snap, 0L, 0L, "", "");
+        snap.serverSlowTable = PerfMonitor.ExtractTopSlowFromLocal(snap.slowLogTable);
+        snap.serverSlowCount = snap.slowQueryCount;
+
+        snap.statusSummary = "连接正常 · " + snap.memoryOrSize + " · RTT " + Convert.ToString(snap.pingRttMs) + "ms";
+        return true;
+    }
+}

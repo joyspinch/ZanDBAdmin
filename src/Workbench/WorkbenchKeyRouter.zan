@@ -216,10 +216,12 @@ public class WorkbenchKeyRouter : IKeyRouter {
             return true;
         }
 
-        // Cmd/Ctrl + R：刷新当前表数据（带未提交草稿保护）或元数据
+        // Cmd/Ctrl + R：刷新当前表数据（带未提交草稿保护）、性能监测快照或元数据
         if (keyCode == 82 || keyCode == 114) {
             if (hostWin.ActiveWorkspaceTabIndex() == 0) {
                 hostWin.ReloadActiveTableRowsInteractive();
+            } else if (hostWin.ActiveWorkspaceTabIndex() == 3) {
+                hostWin.RefreshPerfMonitor();
             } else {
                 hostWin.RefreshActiveSchema();
             }

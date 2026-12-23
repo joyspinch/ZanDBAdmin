@@ -401,6 +401,7 @@ public partial class MainWindow {
     void SyncActiveSessionHeader() {
         ConnectionProfile? target = this.ResolveTargetProfile();
         this.RefreshQueryConnSelector();
+        this.RefreshMonitorConnSelector();
         this.SyncTransactionUi();
         if (target == null) {
             this.connBadge!.Text = "无连接配置";

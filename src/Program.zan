@@ -242,7 +242,7 @@ public class Program {
         string heavySql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt;";
         Task cancelTimer = Task.Run(() => {
             int waited = 0;
-            while (!src.IsTabRunning("qtab-cancel") && waited < 400) {
+            while (!src.IsTabRunning("qtab-cancel") && waited < 2500) {
                 System.Threading.Thread.Sleep(5);
                 waited = waited + 5;
             }
@@ -629,11 +629,17 @@ public class Program {
             return 1;
         }
 
+        // 13. 跨 11 引擎全维度性能监测、差值速率基线、确定性健康审计、透明 SVG 趋势线与巡检报告回归
+        if (!(await SmokePerfMonitorVerify.RunAllAsync(tmpDir))) {
+            mgr.CloseAll();
+            return 1;
+        }
+
         mgr.CloseAll();
         try { Directory.DeleteRecursive(tmpDir); } catch (Exception cleanEx) { }
         Console.WriteLine("SMOKE PASS: vault_aes256gcm=OK, sql_guard=OK, tab_pool_cancel_ms=" + Convert.ToString(cancelElapsed)
             + ", staged_tx_nopk=OK, fk_jump=OK, migrate_conflicts=" + Convert.ToString(pre.conflictTableCount)
-            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql8_tls_dualstack=OK, redis_multidb_1m=OK");
+            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql8_tls_dualstack=OK, redis_multidb_1m=OK, perf_monitor_11engines=OK");
         return 0;
     }
 

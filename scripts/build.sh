@@ -34,13 +34,18 @@ while IFS= read -r f; do
     SOURCES+=("$f")
 done < <(find "$ROOT_DIR/src" -name "*.zan" | sort)
 
+PKG_ARGS=()
+if [ ! -d "$ZAN_LANG_DIR/packages/Zan.Data" ]; then
+    PKG_ARGS=(--pkg-dir "$PKG_DIR")
+fi
+
 echo "[build] zanc: $ZANC"
-echo "[build] pkg-dir: $PKG_DIR"
+echo "[build] pkg-dir: $([ ${#PKG_ARGS[@]} -gt 0 ] && echo "$PKG_DIR" || echo "$ZAN_LANG_DIR/packages (auto)")"
 echo "[build] files: ${#SOURCES[@]}"
 
 "$ZANC" "${SOURCES[@]}" \
     --auto-stdlib \
-    --pkg-dir "$PKG_DIR" \
+    ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     -o "$OUT_DIR/ZanDBAdmin"
 
 echo "[build] ok -> $OUT_DIR/ZanDBAdmin"

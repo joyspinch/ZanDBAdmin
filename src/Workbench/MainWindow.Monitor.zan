@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using Zan.Data;
+using Zan.Data.Orm;
 using Zan.Gui;
 using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
 using Zan.Gui.Platform.Common;
 using Zan.Gui.Widget;
 
@@ -45,23 +49,59 @@ public class MonitorAutoTimer : AppLoopParticipant {
     }
 }
 
-// MainWindow 性能监测与查询剖析面板分片：
-// - 顶部采用统一的 40px 固定高度 .db-toolbar-strip，内置自动轮询档位（手动 / 3秒 / 5秒 / 10秒）；
-// - 核心指标栏采用标准 `Grid.Of(3)` 严格三等宽列排版；
-// - 本地查询剖析日志表格支持右键一键装入查询编辑器并执行 EXPLAIN 分析。
+// MainWindow 全引擎性能监测、实时趋势、健康诊断与后端会话治理面板分片：
+// - 支持直接选择任一已连接数据库会话进行独立监测与 1s/2s/5s/10s 定时采样；
+// - 6 大 KPI 卡片融合主指标、辅助上下文、容量利用率进度条 (Progress) 与动态矢量透明折线面积图 (SVG Sparkline)；
+// - 内置确定性 DBA 健康规则告警条、6 大明细子标签页、毫秒级内存关键字过滤、一键远程终止慢会话/慢查询及 Markdown 巡检报告导出。
 public partial class MainWindow {
+    SelectBox? monConnSelect = null;
+    List<string> monConnIds = new List<string>();
+    string monTargetConnId = "";
+    bool suppressMonConnSwitch = false;
+
+    Label? monHealthBadge = null;
     Label? monSummaryLabel = null;
+    Input? monFilterInput = null;
     SelectBox? monAutoSelect = null;
     int monAutoIntervalMs = 0;
     bool monRefreshing = false;
-    Label? kpiConnsVal = null;
-    Label? kpiMemVal = null;
-    Label? kpiHitVal = null;
-    Label? kpiTpsVal = null;
-    Label? kpiLatencyVal = null;
-    Label? kpiSlowVal = null;
     Button? btnMonRefresh = null;
+
+    Flex? monAdvisoryBar = null;
+    Label? monAdvisoryLabel = null;
+
+    Label? kpiConnsVal = null;
+    Label? kpiConnsSub = null;
+    Progress? kpiConnsProg = null;
+
+    Label? kpiMemVal = null;
+    Label? kpiMemSub = null;
+    Progress? kpiMemProg = null;
+
+    Label? kpiHitVal = null;
+    Label? kpiHitSub = null;
+    Progress? kpiHitProg = null;
+
+    Label? kpiTpsVal = null;
+    Label? kpiTpsSub = null;
+    Image? kpiTpsSpark = null;
+
+    Label? kpiLatencyVal = null;
+    Label? kpiLatencySub = null;
+    Image? kpiRttSpark = null;
+
+    Label? kpiSlowVal = null;
+    Label? kpiSlowSub = null;
+
     Tabs? monSubTabs = null;
+    Flex? monSubActionBar = null;
+    Button? btnMonViewTrend = null;
+    Button? btnMonViewLocalLog = null;
+    Button? btnMonClearLocalLog = null;
+    Button? btnMonResetServerSlow = null;
+    Label? monSubHintLabel = null;
+    bool monTab5ShowLocalProfiler = false;
+
     Panel? monGridHost = null;
     PerfSnapshot? lastPerfSnapshot = null;
 
@@ -78,33 +118,120 @@ public partial class MainWindow {
         }
     }
 
+    DbSession? ResolveMonitorTargetSession() {
+        if (this.monTargetConnId.Length > 0) {
+            DbSession? picked = this.sessionMgr.GetById(this.monTargetConnId);
+            if (picked != null && picked!.IsConnected()) {
+                return picked;
+            }
+        }
+        DbSession? active = this.sessionMgr.GetActive();
+        if (active != null && active!.IsConnected()) {
+            this.monTargetConnId = active!.profile.id;
+            return active;
+        }
+        List<DbSession> all = this.sessionMgr.ConnectedSessions();
+        if (all.Count > 0) {
+            this.monTargetConnId = all[0].profile.id;
+            return all[0];
+        }
+        return null;
+    }
+
+    public void RefreshMonitorConnSelector() {
+        if (this.monConnSelect == null) { return; }
+        this.suppressMonConnSwitch = true;
+        this.monConnIds.Clear();
+        this.monConnSelect!.ClearOptions();
+
+        List<DbSession> list = this.sessionMgr.ConnectedSessions();
+        if (list.Count == 0) {
+            this.monConnSelect!.AddOption("未连接数据库");
+            this.monConnSelect!.SetIndex(0);
+            this.monTargetConnId = "";
+            this.suppressMonConnSwitch = false;
+            return;
+        }
+
+        string wantId = this.monTargetConnId;
+        if (wantId.Length == 0 || !this.sessionMgr.IsConnected(wantId)) {
+            DbSession? act = this.sessionMgr.GetActive();
+            wantId = (act != null && act!.IsConnected()) ? act!.profile.id : list[0].profile.id;
+            this.monTargetConnId = wantId;
+        }
+
+        int selIdx = 0;
+        for (int i = 0; i < list.Count; i = i + 1) {
+            DbSession s = list[i];
+            this.monConnIds.Add(s.profile.id);
+            string label = EngineKind.ShortBadge(s.profile.engine) + " · " + MainWindow.CleanProfileDisplayName(s.profile);
+            this.monConnSelect!.AddOption(label);
+            if (s.profile.id == wantId) { selIdx = i; }
+        }
+        this.monConnSelect!.SetIndex(selIdx);
+        this.suppressMonConnSwitch = false;
+    }
+
     Panel BuildMonitorPane() {
         Panel pane = Panel.Column();
         pane.AddClass("db-pane");
         pane.Grow();
 
+        // 1. 顶部 40px 固定高度工具栏
         Flex bar = Flex.Row().Between().AlignCenter();
         bar.AddClass("db-toolbar-strip");
 
-        this.monSummaryLabel = new Label("点击右侧“采集指标”或开启定时轮询刷新当前活跃数据库运行状态");
+        Flex left = Flex.Row().AlignCenter();
+        left.AddClass("db-bar");
+        left.AddClass("db-min-zero");
+        left.Grow();
+
+        this.monConnSelect = SelectBox.FromOptions(new List<string>{ "未连接数据库" }, "监测连接");
+        this.monConnSelect!.AddClass("db-mon-conn");
+        this.monConnSelect!.Change.Add(() => {
+            if (this.suppressMonConnSwitch || this.monConnSelect == null) { return; }
+            int idx = this.monConnSelect!.SelectedIndex;
+            if (idx >= 0 && idx < this.monConnIds.Count) {
+                this.monTargetConnId = this.monConnIds[idx];
+                this.RefreshPerfMonitor();
+            }
+        });
+
+        this.monHealthBadge = new Label("待采集");
+        this.monHealthBadge!.AddClass("db-badge");
+
+        this.monSummaryLabel = new Label("选择已连接数据库并点击“采集指标”或开启自动轮询");
         this.monSummaryLabel!.AddClass("db-muted");
+        this.monSummaryLabel!.AddClass("db-min-zero");
+
+        left.Add(this.monConnSelect);
+        left.Add(this.monHealthBadge);
+        left.Add(this.monSummaryLabel);
 
         Flex right = Flex.Row().AlignCenter();
         right.AddClass("db-subbar");
 
-        List<string> autoOpts = new List<string>();
-        autoOpts.Add("手动采集");
-        autoOpts.Add("自动 3 秒");
-        autoOpts.Add("自动 5 秒");
-        autoOpts.Add("自动 10 秒");
+        this.monFilterInput = new Input("过滤指标 / 会话 / 表 / SQL...");
+        this.monFilterInput!.AddClass("db-mon-filter");
+        this.monFilterInput!.Clearable = true;
+        this.monFilterInput!.Change.Add(() => {
+            int curSub = this.monSubTabs != null ? this.monSubTabs!.Active() : 0;
+            this.MountCurrentMonitorGrid(curSub);
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+
+        List<string> autoOpts = new List<string>{
+            "手动采集", "自动 1 秒", "自动 2 秒", "自动 5 秒", "自动 10 秒"
+        };
         this.monAutoSelect = SelectBox.FromOptions(autoOpts, "自动刷新");
-        this.monAutoSelect!.InlineStyle("width: 108px; flex-shrink: 0;");
+        this.monAutoSelect!.InlineStyle("width: 102px; flex-shrink: 0;");
         this.monAutoSelect!.SetIndex(0);
         this.monAutoSelect!.Change.Add(() => {
             int idx = this.monAutoSelect!.SelectedIndex;
-            if (idx == 1) { this.monAutoIntervalMs = 3000; }
-            else if (idx == 2) { this.monAutoIntervalMs = 5000; }
-            else if (idx == 3) { this.monAutoIntervalMs = 10000; }
+            if (idx == 1) { this.monAutoIntervalMs = 1000; }
+            else if (idx == 2) { this.monAutoIntervalMs = 2000; }
+            else if (idx == 3) { this.monAutoIntervalMs = 5000; }
+            else if (idx == 4) { this.monAutoIntervalMs = 10000; }
             else { this.monAutoIntervalMs = 0; }
             if (this.monAutoIntervalMs > 0) {
                 this.RefreshPerfMonitor();
@@ -112,42 +239,118 @@ public partial class MainWindow {
             }
         });
 
-        Button btnClearLog = new Button("清空剖析").Ghost().Small();
-        btnClearLog.AddClass("db-no-shrink");
-        btnClearLog.Click.Add(() => {
-            this.perfMonitor.ClearEntries();
+        Button btnResetBase = new Button("重置基线").Ghost().Small();
+        btnResetBase.AddClass("db-no-shrink");
+        btnResetBase.Tip = "清空当前连接的速率差值基线与 60 点趋势曲线重新采样";
+        btnResetBase.Click.Add(() => {
+            this.perfMonitor.ResetBaselineAndHistory(this.monTargetConnId);
+            Toast.Show(this.app, "已重置性能采样基线与趋势历史");
             this.RefreshPerfMonitor();
         });
+
+        Button btnExportRep = new Button("导出报告").Ghost().Small();
+        btnExportRep.AddClass("db-no-shrink");
+        btnExportRep.Tip = "导出完整 Markdown 数据库性能巡检与健康诊断报告";
+        btnExportRep.Click.Add(() => { this.ExportMonitorDiagnosticReport(); });
+
         this.btnMonRefresh = new Button("采集指标").Primary().Small();
         this.btnMonRefresh!.AddClass("db-no-shrink");
         this.btnMonRefresh!.Icon = "refresh";
         this.btnMonRefresh!.Click.Add(() => { this.RefreshPerfMonitor(); });
 
+        right.Add(this.monFilterInput);
         right.Add(this.monAutoSelect);
-        right.Add(btnClearLog);
+        right.Add(btnResetBase);
+        right.Add(btnExportRep);
         right.Add(this.btnMonRefresh);
 
-        bar.Add(this.monSummaryLabel);
+        bar.Add(left);
         bar.Add(right);
         pane.Add(bar);
 
+        // 2. 确定性健康诊断横幅（无异常时自动隐藏，不占纵向空间）
+        this.monAdvisoryBar = Flex.Row().Between().AlignCenter();
+        this.monAdvisoryBar!.AddClass("db-advisory-warn");
+        this.monAdvisoryBar!.SetShown(false);
+        this.monAdvisoryLabel = new Label("");
+        this.monAdvisoryLabel!.AddClass("db-advisory-text");
+        this.monAdvisoryLabel!.wrap = true;
+        this.monAdvisoryLabel!.Grow();
+        Button btnJumpAudit = new Button("查看明细").Ghost().Small();
+        btnJumpAudit.AddClass("db-no-shrink");
+        btnJumpAudit.Click.Add(() => { this.ShowMonitorSubTab(0); });
+        this.monAdvisoryBar!.Add(this.monAdvisoryLabel);
+        this.monAdvisoryBar!.Add(btnJumpAudit);
+        pane.Add(this.monAdvisoryBar);
+
+        // 3. 6 大核心 KPI 卡片（容量进度条 + 实时吞吐/延迟透明 SVG 趋势曲线）
         Grid kpiGrid = Grid.Of(3);
-        kpiGrid.MinColumn(200);
+        kpiGrid.MinColumn(210);
         kpiGrid.AddClass("db-kpi-grid");
 
-        this.kpiConnsVal = this.AddKpiCard(kpiGrid, "活跃连接");
-        this.kpiMemVal = this.AddKpiCard(kpiGrid, "内存 / 库体积");
-        this.kpiHitVal = this.AddKpiCard(kpiGrid, "缓存命中率");
-        this.kpiTpsVal = this.AddKpiCard(kpiGrid, "吞吐 / 运行模式");
-        this.kpiLatencyVal = this.AddKpiCard(kpiGrid, "本地均值 / P95");
-        this.kpiSlowVal = this.AddKpiCard(kpiGrid, "慢查询 (>=100ms)");
+        this.BuildMonitorKpiCards(kpiGrid);
         pane.Add(kpiGrid);
 
+        // 4. 6 大功能明细子标签页
         this.monSubTabs = new Tabs(Tabs.Line());
         this.monSubTabs!.AddClass("db-no-shrink");
-        this.monSubTabs!.OptionsSource = "服务端核心指标|活跃会话与表统计|本地查询剖析日志 (右键可 EXPLAIN)";
+        this.monSubTabs!.OptionsSource = "核心指标|活跃会话与锁|库表与空间分布|热点统计与等待|服务端慢查询|实时趋势与本地剖析";
         this.monSubTabs!.TabChanged.Add(() => { this.ShowMonitorSubTab(this.monSubTabs!.Active()); });
         pane.Add(this.monSubTabs);
+
+        // 5. 子标签页上下文操作条（用于慢日志重置 / 实时趋势表与本地剖析日志切换）
+        this.monSubActionBar = Flex.Row().Between().AlignCenter();
+        this.monSubActionBar!.AddClass("db-mon-subbar");
+        this.monSubActionBar!.SetShown(false);
+
+        Flex subLeft = Flex.Row().AlignCenter();
+        subLeft.AddClass("db-subbar");
+
+        this.btnMonViewTrend = new Button("实时采样趋势 (最近 60 点)").Secondary().Small();
+        this.btnMonViewTrend!.AddClass("db-no-shrink");
+        this.btnMonViewTrend!.Click.Add(() => {
+            this.monTab5ShowLocalProfiler = false;
+            this.SyncMonitorSubActionBar(5);
+            this.MountCurrentMonitorGrid(5);
+            this.app!.RequestRedraw();
+        });
+
+        this.btnMonViewLocalLog = new Button("本地工作台语句剖析 (右键 EXPLAIN)").Ghost().Small();
+        this.btnMonViewLocalLog!.AddClass("db-no-shrink");
+        this.btnMonViewLocalLog!.Click.Add(() => {
+            this.monTab5ShowLocalProfiler = true;
+            this.SyncMonitorSubActionBar(5);
+            this.MountCurrentMonitorGrid(5);
+            this.app!.RequestRedraw();
+        });
+
+        this.monSubHintLabel = new Label("");
+        this.monSubHintLabel!.AddClass("db-subtle");
+
+        subLeft.Add(this.btnMonViewTrend);
+        subLeft.Add(this.btnMonViewLocalLog);
+        subLeft.Add(this.monSubHintLabel);
+
+        Flex subRight = Flex.Row().AlignCenter();
+        subRight.AddClass("db-subbar");
+
+        this.btnMonResetServerSlow = new Button("清空服务端慢日志").Ghost().Small();
+        this.btnMonResetServerSlow!.AddClass("db-no-shrink");
+        this.btnMonResetServerSlow!.Click.Add(() => { this.PromptResetServerSlowLog(); });
+
+        this.btnMonClearLocalLog = new Button("清空本地剖析").Ghost().Small();
+        this.btnMonClearLocalLog!.AddClass("db-no-shrink");
+        this.btnMonClearLocalLog!.Click.Add(() => {
+            this.perfMonitor.ClearEntries();
+            this.RefreshPerfMonitor();
+        });
+
+        subRight.Add(this.btnMonResetServerSlow);
+        subRight.Add(this.btnMonClearLocalLog);
+
+        this.monSubActionBar!.Add(subLeft);
+        this.monSubActionBar!.Add(subRight);
+        pane.Add(this.monSubActionBar);
 
         this.monGridHost = Panel.Column();
         this.monGridHost!.AddClass("db-grid-host");
@@ -157,31 +360,188 @@ public partial class MainWindow {
         return pane;
     }
 
+    void BuildMonitorKpiCards(Grid grid) {
+        // Card 1: 活跃连接
+        Card c1 = new Card();
+        c1.AddClass("db-kpi-card");
+        Label t1 = new Label("活跃连接 / 并发会话");
+        t1.AddClass("db-eyebrow");
+        this.kpiConnsVal = new Label("-");
+        this.kpiConnsVal!.AddClass("db-kpi-val");
+        this.kpiConnsSub = new Label("等待采集");
+        this.kpiConnsSub!.AddClass("db-subtle");
+        this.kpiConnsProg = new Progress(0, 3);
+        this.kpiConnsProg!.StrokeWidth(5);
+        this.kpiConnsProg!.ShowText(false);
+        this.kpiConnsProg!.SetShown(false);
+        c1.Add(t1);
+        c1.Add(this.kpiConnsVal);
+        c1.Add(this.kpiConnsSub);
+        c1.Add(this.kpiConnsProg);
+        grid.Add(c1);
+
+        // Card 2: 内存 / 存储容量
+        Card c2 = new Card();
+        c2.AddClass("db-kpi-card");
+        Label t2 = new Label("内存 / 存储容量");
+        t2.AddClass("db-eyebrow");
+        this.kpiMemVal = new Label("-");
+        this.kpiMemVal!.AddClass("db-kpi-val");
+        this.kpiMemSub = new Label("等待采集");
+        this.kpiMemSub!.AddClass("db-subtle");
+        this.kpiMemProg = new Progress(0, 2);
+        this.kpiMemProg!.StrokeWidth(5);
+        this.kpiMemProg!.ShowText(false);
+        this.kpiMemProg!.SetShown(false);
+        c2.Add(t2);
+        c2.Add(this.kpiMemVal);
+        c2.Add(this.kpiMemSub);
+        c2.Add(this.kpiMemProg);
+        grid.Add(c2);
+
+        // Card 3: 缓存命中率
+        Card c3 = new Card();
+        c3.AddClass("db-kpi-card");
+        Label t3 = new Label("缓存 / 缓冲池命中率");
+        t3.AddClass("db-eyebrow");
+        this.kpiHitVal = new Label("-");
+        this.kpiHitVal!.AddClass("db-kpi-val");
+        this.kpiHitSub = new Label("等待采集");
+        this.kpiHitSub!.AddClass("db-subtle");
+        this.kpiHitProg = new Progress(0, 3);
+        this.kpiHitProg!.StrokeWidth(5);
+        this.kpiHitProg!.ShowText(false);
+        this.kpiHitProg!.SetShown(false);
+        c3.Add(t3);
+        c3.Add(this.kpiHitVal);
+        c3.Add(this.kpiHitSub);
+        c3.Add(this.kpiHitProg);
+        grid.Add(c3);
+
+        // Card 4: 实时吞吐 + 折线面积图
+        Card c4 = new Card();
+        c4.AddClass("db-kpi-card");
+        Label t4 = new Label("实时吞吐 / 网络速率");
+        t4.AddClass("db-eyebrow");
+        this.kpiTpsVal = new Label("-");
+        this.kpiTpsVal!.AddClass("db-kpi-val");
+        this.kpiTpsSub = new Label("等待采集");
+        this.kpiTpsSub!.AddClass("db-subtle");
+        this.kpiTpsSpark = new Image(PerfMonitor.BuildSparklineSvgUri(new List<double>(), "#3B82F6"), "", "fill");
+        this.kpiTpsSpark!.AddClass("db-sparkline-img");
+        c4.Add(t4);
+        c4.Add(this.kpiTpsVal);
+        c4.Add(this.kpiTpsSub);
+        c4.Add(this.kpiTpsSpark);
+        grid.Add(c4);
+
+        // Card 5: 响应延迟 + RTT 折线面积图
+        Card c5 = new Card();
+        c5.AddClass("db-kpi-card");
+        Label t5 = new Label("响应延迟 (本地均值 / P95)");
+        t5.AddClass("db-eyebrow");
+        this.kpiLatencyVal = new Label("-");
+        this.kpiLatencyVal!.AddClass("db-kpi-val");
+        this.kpiLatencySub = new Label("等待采集");
+        this.kpiLatencySub!.AddClass("db-subtle");
+        this.kpiRttSpark = new Image(PerfMonitor.BuildSparklineSvgUri(new List<double>(), "#10B981"), "", "fill");
+        this.kpiRttSpark!.AddClass("db-sparkline-img");
+        c5.Add(t5);
+        c5.Add(this.kpiLatencyVal);
+        c5.Add(this.kpiLatencySub);
+        c5.Add(this.kpiRttSpark);
+        grid.Add(c5);
+
+        // Card 6: 慢查询与高开销统计
+        Card c6 = new Card();
+        c6.AddClass("db-kpi-card");
+        Label t6 = new Label("慢查询 (服务端 / 本地 >=100ms)");
+        t6.AddClass("db-eyebrow");
+        this.kpiSlowVal = new Label("-");
+        this.kpiSlowVal!.AddClass("db-kpi-val");
+        this.kpiSlowSub = new Label("等待采集");
+        this.kpiSlowSub!.AddClass("db-subtle");
+        c6.Add(t6);
+        c6.Add(this.kpiSlowVal);
+        c6.Add(this.kpiSlowSub);
+        grid.Add(c6);
+    }
+
+    void SyncMonitorSubActionBar(int idx) {
+        if (this.monSubActionBar == null) { return; }
+        DbSession? sess = this.ResolveMonitorTargetSession();
+        bool isRo = (sess == null || sess!.profile.readOnly);
+        int kind = sess != null ? sess!.profile.engine : 0;
+
+        if (idx == 4) {
+            bool canResetSlow = !isRo && (EngineKind.IsRedis(kind) || EngineKind.IsMySqlFamily(kind) || EngineKind.IsPgFamily(kind));
+            this.monSubActionBar!.SetShown(true);
+            this.btnMonViewTrend!.SetShown(false);
+            this.btnMonViewLocalLog!.SetShown(false);
+            this.btnMonClearLocalLog!.SetShown(false);
+            this.btnMonResetServerSlow!.SetShown(canResetSlow);
+            this.monSubHintLabel!.SetShown(true);
+            this.monSubHintLabel!.Text = "右键任意慢命令/慢 SQL 行可一键装入查询编辑器并执行 EXPLAIN / 命令内存复杂度剖析";
+            return;
+        }
+        if (idx == 5) {
+            this.monSubActionBar!.SetShown(true);
+            this.btnMonViewTrend!.SetShown(true);
+            this.btnMonViewLocalLog!.SetShown(true);
+            this.btnMonResetServerSlow!.SetShown(false);
+            this.btnMonClearLocalLog!.SetShown(this.monTab5ShowLocalProfiler);
+            this.monSubHintLabel!.SetShown(false);
+
+            this.btnMonViewTrend!.SwitchClass("secondary", !this.monTab5ShowLocalProfiler);
+            this.btnMonViewTrend!.SwitchClass("ghost", this.monTab5ShowLocalProfiler);
+            this.btnMonViewLocalLog!.SwitchClass("secondary", this.monTab5ShowLocalProfiler);
+            this.btnMonViewLocalLog!.SwitchClass("ghost", !this.monTab5ShowLocalProfiler);
+            return;
+        }
+        if (idx == 1 || idx == 2) {
+            this.monSubActionBar!.SetShown(true);
+            this.btnMonViewTrend!.SetShown(false);
+            this.btnMonViewLocalLog!.SetShown(false);
+            this.btnMonClearLocalLog!.SetShown(false);
+            this.btnMonResetServerSlow!.SetShown(false);
+            this.monSubHintLabel!.SetShown(true);
+            this.monSubHintLabel!.Text = idx == 1
+                ? "提示：右键会话行可中断慢查询 (KILL QUERY / pg_cancel_backend) 或断开异常客户端连接"
+                : "提示：右键任意数据表或 Redis 逻辑库 (db0..dbN) 可一键跳转到「数据浏览」或「表结构」";
+            return;
+        }
+        this.monSubActionBar!.SetShown(false);
+    }
+
     void ShowMonitorSubTab(int idx) {
         if (this.monSubTabs == null) { return; }
         this.monSubTabs!.ActiveIndex.Set(idx);
+        this.SyncMonitorSubActionBar(idx);
         this.MountCurrentMonitorGrid(idx);
         this.app!.RequestRedraw();
     }
 
-    void MountCurrentMonitorGrid(int idx) {
-        if (this.lastPerfSnapshot == null || this.monGridHost == null) { return; }
-        DbResult? target = null;
-        if (idx == 0) { target = this.lastPerfSnapshot!.metricsTable; }
-        else if (idx == 1) { target = this.lastPerfSnapshot!.sessionsTable; }
-        else { target = this.lastPerfSnapshot!.slowLogTable; }
+    DbResult? ResolveMonitorRawTableForTab(int idx) {
+        if (this.lastPerfSnapshot == null) { return null; }
+        PerfSnapshot s = this.lastPerfSnapshot!;
+        if (idx == 0) { return s.metricsTable; }
+        if (idx == 1) { return s.sessionsTable; }
+        if (idx == 2) { return s.storageTable; }
+        if (idx == 3) { return s.hotspotTable; }
+        if (idx == 4) { return s.serverSlowTable; }
+        return this.monTab5ShowLocalProfiler ? s.slowLogTable : s.trendTable;
+    }
 
-        if (target == null) {
+    void MountCurrentMonitorGrid(int idx) {
+        if (this.monGridHost == null) { return; }
+        DbResult? rawTarget = this.ResolveMonitorRawTableForTab(idx);
+        if (rawTarget == null) {
             this.ClearHost(this.monGridHost!);
             return;
         }
+        string kw = this.monFilterInput != null ? this.monFilterInput!.GetText() : "";
+        DbResult target = PerfMonitor.FilterResultTable(rawTarget, kw);
 
-        if (idx != 2) {
-            this.MountGrid(this.monGridHost!, target, false);
-            return;
-        }
-
-        // 本地查询剖析日志：挂载定制右键菜单，支持一键装入查询编辑器并立即 EXPLAIN 诊断慢 SQL
         this.ClearHost(this.monGridHost!);
         List<DataColumn> cols = DbResultRowSource.BuildColumns(target, false);
         DbResultRowSource src = new DbResultRowSource(target);
@@ -193,32 +553,10 @@ public partial class MainWindow {
         st.showStatusBar = false;
         st.ScaleDefaultWidths = true;
 
-        DbResult slowRes = target;
+        int tabSnap = idx;
+        DbResult tblSnap = target;
         DataTable.SetContextMenuFunc(st, (DataTableState s, List<DataColumn> cList, DataSource ds, int row, int col) => {
-            List<TableContextMenuItem> items = new List<TableContextMenuItem>();
-            if (slowRes == null || row < 0 || row >= slowRes.RowCount()) { return items; }
-            int sqlCol = slowRes.ColumnCount() - 1;
-            string sqlText = sqlCol >= 0 ? slowRes.GetString(row, sqlCol) : "";
-            if (sqlText.Length > 0) {
-                items.Add(TableContextMenuItem.Item("在查询页打开并 EXPLAIN 分析", "activity", (s1, d1, r1, c1) => {
-                    this.ShowWorkspaceTab(2);
-                    this.AddNewQueryTab(sqlText);
-                    this.ExplainEditorQuery();
-                }));
-                items.Add(TableContextMenuItem.Item("装入查询编辑器", "terminal", (s1, d1, r1, c1) => {
-                    this.ShowWorkspaceTab(2);
-                    this.AddNewQueryTab(sqlText);
-                }));
-                items.Add(TableContextMenuItem.Item("复制此 SQL 语句", "copy", (s1, d1, r1, c1) => {
-                    NativeClipboard.SetText(sqlText);
-                    Toast.Show(this.app, "已复制剖析 SQL");
-                }));
-            }
-            items.Add(TableContextMenuItem.Item("复制整表为 Markdown", "code", (s1, d1, r1, c1) => {
-                NativeClipboard.SetText(DataExporter.ToMarkdownTable(slowRes));
-                Toast.Show(this.app, "已复制 Markdown 表格");
-            }));
-            return items;
+            return this.BuildMonitorContextMenu(tabSnap, tblSnap, row, col);
         });
 
         DataTableControl tbl = new DataTableControl(cols, src, st);
@@ -228,61 +566,352 @@ public partial class MainWindow {
         this.monGridHost!.Add(tbl);
     }
 
-    Label AddKpiCard(Control gridHost, string title) {
-        Card card = new Card();
-        card.AddClass("db-kpi-card");
-        Label t = new Label(title);
-        t.AddClass("db-eyebrow");
-        Label v = new Label("-");
-        v.AddClass("db-kpi-val");
-        card.Add(t);
-        card.Add(v);
-        gridHost.Add(card);
-        return v;
+    List<TableContextMenuItem> BuildMonitorContextMenu(int subTabIdx, DbResult res, int row, int col) {
+        List<TableContextMenuItem> items = new List<TableContextMenuItem>();
+        if (res == null || row < 0 || row >= res.RowCount() || res.ColumnCount() <= 0) {
+            return items;
+        }
+        DbSession? sess = this.ResolveMonitorTargetSession();
+        int kind = sess != null ? sess!.profile.engine : 0;
+        bool canMutate = (sess != null && sess!.IsConnected() && !sess!.profile.readOnly);
+        string connId = sess != null ? sess!.profile.id : "";
+
+        string firstCol = res.GetString(row, 0).Trim();
+        int lastColIdx = res.ColumnCount() - 1;
+        string lastCol = lastColIdx >= 0 ? res.GetString(row, lastColIdx).Trim() : "";
+
+        // Tab 1: 活跃会话与锁 — 远程中断慢查询 / 断开客户端 / 装入当前在途 SQL
+        if (subTabIdx == 1 && sess != null) {
+            if (EngineKind.IsRedis(kind)) {
+                string rDbStr = res.ColumnCount() > 4 ? res.GetString(row, 4).Trim() : "";
+                if (rDbStr.StartsWith("db")) {
+                    int rDbIdx = DbSession.ParseRedisDbIndex(rDbStr);
+                    items.Add(TableContextMenuItem.Item("在数据浏览打开 " + rDbStr, "table", (s1, d1, r1, c1) => {
+                        this.OpenOrActivateRedisDbTab(connId, rDbIdx);
+                    }));
+                }
+                if (canMutate && firstCol.Length > 0 && firstCol != "-") {
+                    items.Add(TableContextMenuItem.Danger("断开此客户端连接 (CLIENT KILL ID " + firstCol + ")...", "trash", (s1, d1, r1, c1) => {
+                        this.PromptKillMonitorSession(connId, firstCol, false);
+                    }));
+                }
+            } else if (EngineKind.IsMySqlFamily(kind) || EngineKind.IsPgFamily(kind)
+                       || kind == EngineKind.SqlServer || kind == EngineKind.Firebird || kind == EngineKind.TDengine) {
+                if (lastCol.Length > 0 && lastCol != "NULL" && !lastCol.StartsWith("SHOW FULL PROCESSLIST")) {
+                    items.Add(TableContextMenuItem.Item("在查询页打开并 EXPLAIN 分析", "activity", (s1, d1, r1, c1) => {
+                        this.ActivateConnectionSilent(connId);
+                        this.ShowWorkspaceTab(2);
+                        this.AddNewQueryTab(lastCol);
+                        this.ExplainEditorQuery();
+                    }));
+                    items.Add(TableContextMenuItem.Item("装入查询编辑器", "terminal", (s1, d1, r1, c1) => {
+                        this.ActivateConnectionSilent(connId);
+                        this.ShowWorkspaceTab(2);
+                        this.AddNewQueryTab(lastCol);
+                    }));
+                }
+                if (canMutate && firstCol.Length > 0) {
+                    if (kind != EngineKind.SqlServer) {
+                        items.Add(TableContextMenuItem.Item("仅中断当前查询 (保留连接 #" + firstCol + ")...", "x", (s1, d1, r1, c1) => {
+                            this.PromptKillMonitorSession(connId, firstCol, true);
+                        }));
+                    }
+                    items.Add(TableContextMenuItem.Danger("强制断开会话连接 (#" + firstCol + ")...", "trash", (s1, d1, r1, c1) => {
+                        this.PromptKillMonitorSession(connId, firstCol, false);
+                    }));
+                }
+            }
+        }
+
+        // Tab 2: 库表与空间分布 — 一键直达浏览 Redis dbN 或关系表 / 查看表结构
+        if (subTabIdx == 2 && sess != null && firstCol.Length > 0 && !firstCol.StartsWith("(")) {
+            if (EngineKind.IsRedis(kind) && firstCol.StartsWith("db")) {
+                int targetRdb = DbSession.ParseRedisDbIndex(firstCol);
+                items.Add(TableContextMenuItem.Item("在数据浏览打开逻辑库 " + firstCol, "table", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateRedisDbTab(connId, targetRdb);
+                }));
+            } else if (!EngineKind.IsRedis(kind)) {
+                string cleanTbl = firstCol;
+                int dotPos = cleanTbl.LastIndexOf(".");
+                if (dotPos > 0 && dotPos + 1 < cleanTbl.Length) {
+                    string shortCand = cleanTbl.Substring(dotPos + 1, cleanTbl.Length - dotPos - 1);
+                    if (sess!.catalog != null && sess!.catalog.FindObject(cleanTbl) == null && sess!.catalog.FindObject(shortCand) != null) {
+                        cleanTbl = shortCand;
+                    }
+                }
+                bool isView = (res.ColumnCount() > 1 && res.GetString(row, 1).ToUpper() == "VIEW");
+                items.Add(TableContextMenuItem.Item("在数据浏览打开「" + cleanTbl + "」", "table", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateTableTab(connId, cleanTbl, isView, 0);
+                }));
+                items.Add(TableContextMenuItem.Item("查看表结构与索引「" + cleanTbl + "」", "sidebar", (s1, d1, r1, c1) => {
+                    this.OpenOrActivateTableTab(connId, cleanTbl, isView, 1);
+                }));
+                string qTbl = Dialect.QuoteIdentifier(sess!.ProviderId(), cleanTbl);
+                items.Add(TableContextMenuItem.Item("在查询页生成 SELECT", "terminal", (s1, d1, r1, c1) => {
+                    this.ActivateConnectionSilent(connId);
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab("SELECT * FROM " + qTbl + " LIMIT 100;");
+                }));
+            }
+        }
+
+        // Tab 4 (服务端慢查询) 或 Tab 5 (本地剖析日志)：一键打开并 EXPLAIN / Redis 剖析
+        if ((subTabIdx == 4 || (subTabIdx == 5 && this.monTab5ShowLocalProfiler)) && lastCol.Length > 0) {
+            items.Add(TableContextMenuItem.Item("在查询页打开并 EXPLAIN / 剖析", "activity", (s1, d1, r1, c1) => {
+                if (connId.Length > 0) { this.ActivateConnectionSilent(connId); }
+                this.ShowWorkspaceTab(2);
+                this.AddNewQueryTab(lastCol);
+                this.ExplainEditorQuery();
+            }));
+            items.Add(TableContextMenuItem.Item("装入查询编辑器", "terminal", (s1, d1, r1, c1) => {
+                if (connId.Length > 0) { this.ActivateConnectionSilent(connId); }
+                this.ShowWorkspaceTab(2);
+                this.AddNewQueryTab(lastCol);
+            }));
+            items.Add(TableContextMenuItem.Item("复制此 SQL / 命令", "copy", (s1, d1, r1, c1) => {
+                NativeClipboard.SetText(lastCol);
+                Toast.Show(this.app, "已复制语句");
+            }));
+        }
+
+        // 通用复制与导出动作
+        List<TableContextMenuItem> baseMenu = this.BuildReadOnlyGridContextMenu(res, row, col);
+        for (int i = 0; i < baseMenu.Count; i = i + 1) {
+            items.Add(baseMenu[i]);
+        }
+        return items;
     }
 
-    void RefreshPerfMonitor() {
+    void PromptKillMonitorSession(string connId, string sessionId, bool queryOnly) {
+        DbSession? sess = this.sessionMgr.GetById(connId);
+        if (sess == null || !sess!.IsConnected()) { return; }
+        string actionTitle = queryOnly ? "确认中断后端正在执行的查询" : "确认强制断开后端数据库会话";
+        string desc = queryOnly
+            ? ("即将向「" + sess!.profile.name + "」发送查询中断指令（目标会话 ID: " + sessionId + "，保留连接不强断）。")
+            : ("即将强制断开「" + sess!.profile.name + "」上的后端会话 ID: " + sessionId + "（该会话未提交事务将被服务端回滚）。");
+        DbSession sessSnap = sess!;
+        string sidSnap = sessionId;
+        bool qOnlySnap = queryOnly;
+        this.ConfirmDanger(actionTitle, desc, queryOnly ? "中断查询" : "强制断开", () => {
+            QueryOutcome? outKill = null;
+            this.workQueue.Submit(this.app!, () => {
+                outKill = sessSnap.KillBackendSessionSync(sidSnap, qOnlySnap);
+            }, (Exception? ex) => {
+                if (ex != null || outKill == null || !outKill!.ok) {
+                    string err = ex != null ? ex.Message : (outKill != null ? outKill!.error : "操作失败");
+                    Toast.Show(this.app, "操作失败: " + err);
+                    return;
+                }
+                Toast.Show(this.app, "已执行: " + outKill!.sql);
+                this.RefreshPerfMonitor();
+            });
+        });
+    }
+
+    void PromptResetServerSlowLog() {
+        DbSession? sess = this.ResolveMonitorTargetSession();
+        if (sess == null || !sess!.IsConnected()) { return; }
+        if (sess!.profile.readOnly) {
+            Toast.Show(this.app, "当前连接处于只读保护模式，无法重置服务端慢日志");
+            return;
+        }
+        DbSession sessSnap = sess!;
+        this.ConfirmDanger(
+            "确认清空服务端慢查询日志",
+            "即将清空「" + sessSnap.profile.name + "」的服务端慢查询统计记录（如 Redis SLOWLOG RESET / performance_schema 摘要）。",
+            "确认清空",
+            () => {
+                QueryOutcome? outReset = null;
+                this.workQueue.Submit(this.app!, () => {
+                    outReset = sessSnap.ResetServerSlowLogSync();
+                }, (Exception? ex) => {
+                    if (ex != null || outReset == null || !outReset!.ok) {
+                        string err = ex != null ? ex.Message : (outReset != null ? outReset!.error : "重置失败");
+                        Toast.Show(this.app, "重置失败: " + err);
+                        return;
+                    }
+                    Toast.Show(this.app, "已清空服务端慢查询记录 (" + outReset!.sql + ")");
+                    this.RefreshPerfMonitor();
+                });
+            });
+    }
+
+    void ExportMonitorDiagnosticReport() {
+        if (this.lastPerfSnapshot == null) {
+            Toast.Show(this.app, "请先采集一次性能指标");
+            return;
+        }
+        PerfSnapshot snap = this.lastPerfSnapshot!;
+        List<PerfSamplePoint> hist = this.perfMonitor.GetHistorySnapshot(snap.connId);
+        string reportMd = PerfMonitor.ExportDiagnosticReportMarkdown(snap, hist);
+        if (reportMd.Length == 0) { return; }
+
+        NativeClipboard.SetText(reportMd);
+        if (!this.CanUseNativeFileDialog()) {
+            Toast.Show(this.app, "巡检报告已复制到剪贴板 (Markdown)");
+            this.SetStatus("已复制 Markdown 数据库性能巡检报告到剪贴板");
+            return;
+        }
+
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "导出数据库性能巡检报告 (Markdown)";
+        opts.DefaultName = "perf_report_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".md";
+        opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+        FileDialogFilter fMd = new FileDialogFilter("Markdown 巡检报告 (*.md)");
+        fMd.Add("md");
+        opts.Filters.Add(fMd);
+
+        FileDialog.SaveFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled || !r.Ok || r.Path == null) {
+                Toast.Show(this.app, "已取消落盘（报告内容已同步复制到剪贴板）");
+                return;
+            }
+            string chosen = r.Path;
+            this.workQueue.Submit(this.app!, () => {
+                ConnectionStore.AtomicWriteAllText(chosen, reportMd);
+            }, (Exception? ex) => {
+                if (ex != null) {
+                    Toast.Show(this.app, "保存报告失败: " + ex.Message);
+                    return;
+                }
+                Toast.Show(this.app, "已导出巡检报告并复制到剪贴板");
+                this.SetStatus("已导出性能巡检报告 -> " + chosen);
+                this.app!.RequestRedraw();
+            });
+        });
+    }
+
+    static void SyncKpiProgressBar(Progress? bar, int pct, int warnAt, int critAt, bool invertLowIsBad) {
+        if (bar == null) { return; }
+        if (pct < 0) {
+            bar!.SetShown(false);
+            return;
+        }
+        int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+        int pt = 3; // success
+        if (invertLowIsBad) {
+            if (clamped < critAt) { pt = 5; }
+            else if (clamped < warnAt) { pt = 4; }
+        } else {
+            if (clamped >= critAt) { pt = 5; }
+            else if (clamped >= warnAt) { pt = 4; }
+        }
+        bar!.ptype = pt;
+        bar!.SetPercent(clamped);
+        bar!.SetShown(true);
+    }
+
+    void ApplyPerfSnapshotToUi(PerfSnapshot snap) {
+        this.lastPerfSnapshot = snap;
+
+        // 1. 顶部健康徽标与状态摘要
+        string badgeTxt = snap.HealthBadgeText();
+        if (snap.advisories.Count > 0) {
+            badgeTxt = badgeTxt + " (" + Convert.ToString(snap.advisories.Count) + ")";
+        }
+        this.monHealthBadge!.Text = badgeTxt;
+        this.monHealthBadge!.ClassName = snap.healthLevel >= PerfSnapshot.HealthCrit
+            ? "db-env-prod"
+            : (snap.healthLevel == PerfSnapshot.HealthWarn ? "db-badge-ro" : "db-badge-ok");
+
+        string engineTitle = (snap.serverVersion != null && snap.serverVersion.Length > 0)
+            ? snap.serverVersion
+            : (snap.engineLabel != null ? snap.engineLabel : "");
+        string sumText = snap.statusSummary != null ? snap.statusSummary : "";
+        this.monSummaryLabel!.Text = (engineTitle.Length > 0 && sumText.Length > 0)
+            ? (engineTitle + " · " + sumText)
+            : (engineTitle + sumText);
+
+        // 2. 确定性健康审计告警横幅
+        if (snap.advisories != null && snap.advisories.Count > 0) {
+            StringBuilder advSb = new StringBuilder();
+            int showMax = snap.advisories.Count > 3 ? 3 : snap.advisories.Count;
+            for (int i = 0; i < showMax; i = i + 1) {
+                if (i > 0) { advSb.Append("  |  "); }
+                advSb.Append("• " + snap.advisories[i]);
+            }
+            if (snap.advisories.Count > showMax) {
+                advSb.Append("  (另有 " + Convert.ToString(snap.advisories.Count - showMax) + " 项见巡检报告)");
+            }
+            this.monAdvisoryBar!.ClassName = snap.healthLevel >= PerfSnapshot.HealthCrit
+                ? "db-advisory-crit"
+                : "db-advisory-warn";
+            this.monAdvisoryLabel!.Text = advSb.ToString();
+            this.monAdvisoryBar!.SetShown(true);
+        } else {
+            this.monAdvisoryBar!.SetShown(false);
+        }
+
+        // 3. 6 大 KPI 主数值、副标题、进度条与 SVG 实时趋势线
+        this.kpiConnsVal!.Text = snap.maxConnections > 0
+            ? (Convert.ToString(snap.activeConnections) + " / " + Convert.ToString(snap.maxConnections))
+            : Convert.ToString(snap.activeConnections);
+        this.kpiConnsSub!.Text = snap.kpiConnsSub;
+        MainWindow.SyncKpiProgressBar(this.kpiConnsProg, snap.connUsagePct, 75, 90, false);
+
+        this.kpiMemVal!.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
+        this.kpiMemSub!.Text = snap.kpiMemSub;
+        MainWindow.SyncKpiProgressBar(this.kpiMemProg, snap.memUsagePct, 80, 92, false);
+
+        this.kpiHitVal!.Text = snap.CacheHitText();
+        this.kpiHitSub!.Text = snap.kpiHitSub;
+        int hitPctInt = snap.cacheHitRatePct >= 0.0 ? (int)(snap.cacheHitRatePct + 0.5) : -1;
+        MainWindow.SyncKpiProgressBar(this.kpiHitProg, hitPctInt, 90, 80, true);
+
+        this.kpiTpsVal!.Text = (snap.throughputText != null && snap.throughputText.Length > 0) ? snap.throughputText : "-";
+        this.kpiTpsSub!.Text = snap.kpiTpsSub;
+
+        long avgTenths = (long)(snap.avgLatencyMs * 10.0 + 0.5);
+        string avgStr = Convert.ToString(avgTenths / 10L) + "." + Convert.ToString(avgTenths % 10L) + "ms";
+        this.kpiLatencyVal!.Text = avgStr + " / P95 " + Convert.ToString(snap.p95LatencyMs) + "ms";
+        this.kpiLatencySub!.Text = snap.kpiLatencySub;
+
+        this.kpiSlowVal!.Text = Convert.ToString(snap.serverSlowCount) + " / " + Convert.ToString(snap.slowQueryCount);
+        this.kpiSlowSub!.Text = snap.kpiSlowSub;
+
+        List<PerfSamplePoint> hist = this.perfMonitor.GetHistorySnapshot(snap.connId);
+        List<double> opsVals = new List<double>();
+        List<double> rttVals = new List<double>();
+        for (int i = 0; i < hist.Count; i = i + 1) {
+            opsVals.Add(hist[i].opsPerSec);
+            rttVals.Add((double)hist[i].pingRttMs);
+        }
+        if (this.kpiTpsSpark != null) {
+            this.kpiTpsSpark!.SetSrc(PerfMonitor.BuildSparklineSvgUri(opsVals, "#3B82F6"));
+        }
+        if (this.kpiRttSpark != null) {
+            this.kpiRttSpark!.SetSrc(PerfMonitor.BuildSparklineSvgUri(rttVals, "#10B981"));
+        }
+
+        int activeSub = this.monSubTabs != null ? this.monSubTabs!.Active() : 0;
+        this.SyncMonitorSubActionBar(activeSub);
+        this.MountCurrentMonitorGrid(activeSub);
+    }
+
+    public void RefreshPerfMonitor() {
         if (this.monRefreshing) { return; }
-        DbSession? sess = this.sessionMgr.GetActive();
+        this.RefreshMonitorConnSelector();
+        DbSession? sess = this.ResolveMonitorTargetSession();
         this.monRefreshing = true;
-        this.btnMonRefresh!.Disabled.Set(true);
-        this.monSummaryLabel!.Text = "正在采集实时性能快照...";
-        this.app!.RequestRedraw();
+        if (this.btnMonRefresh != null) { this.btnMonRefresh!.Disabled.Set(true); }
+        if (this.monSummaryLabel != null) { this.monSummaryLabel!.Text = "正在采集实时性能与诊断快照..."; }
+        if (this.app != null) { this.app!.RequestRedraw(); }
 
         PerfSnapshot? snap = null;
         this.workQueue.Submit(this.app!, () => {
             snap = this.perfMonitor.CollectSync(sess!);
-        }, (Exception ex) => {
+        }, (Exception? ex) => {
             this.monRefreshing = false;
-            this.btnMonRefresh!.Disabled.Set(false);
+            if (this.btnMonRefresh != null) { this.btnMonRefresh!.Disabled.Set(false); }
             if (ex != null) {
-                this.monSummaryLabel!.Text = "采集失败: " + ex.Message;
-                this.app!.RequestRedraw();
+                if (this.monSummaryLabel != null) { this.monSummaryLabel!.Text = "采集失败: " + ex.Message; }
+                if (this.app != null) { this.app!.RequestRedraw(); }
                 return;
             }
             if (snap == null) { return; }
-            this.lastPerfSnapshot = snap;
-            string engineTitle = (snap.serverVersion != null && snap.serverVersion.Length > 0)
-                ? snap.serverVersion
-                : (snap.engineLabel != null ? snap.engineLabel : "");
-            string sumText = snap.statusSummary != null ? snap.statusSummary : "";
-            this.monSummaryLabel!.Text = (engineTitle.Length > 0 && sumText.Length > 0)
-                ? (engineTitle + " · " + sumText)
-                : (engineTitle + sumText);
-            this.kpiConnsVal!.Text = Convert.ToString(snap.activeConnections);
-            this.kpiMemVal!.Text = (snap.memoryOrSize != null && snap.memoryOrSize.Length > 0) ? snap.memoryOrSize : "-";
-            this.kpiHitVal!.Text = snap.CacheHitText();
-            this.kpiTpsVal!.Text = (snap.throughputText != null && snap.throughputText.Length > 0) ? snap.throughputText : "-";
-
-            long avgTenths = (long)(snap.avgLatencyMs * 10.0 + 0.5);
-            string avgStr = Convert.ToString(avgTenths / 10L) + "." + Convert.ToString(avgTenths % 10L) + "ms";
-            this.kpiLatencyVal!.Text = avgStr + " / " + Convert.ToString(snap.p95LatencyMs) + "ms";
-            this.kpiSlowVal!.Text = Convert.ToString(snap.slowQueryCount) + " / " + Convert.ToString(snap.totalQueriesLocal);
-
-            int activeSub = this.monSubTabs != null ? this.monSubTabs!.Active() : 0;
-            this.MountCurrentMonitorGrid(activeSub);
-            this.SetStatus("性能采集完成 · " + (snap.statusSummary != null ? snap.statusSummary : ""));
-            this.app!.RequestRedraw();
+            this.ApplyPerfSnapshotToUi(snap!);
+            this.SetStatus("性能采集完成 · " + (snap!.statusSummary != null ? snap!.statusSummary : ""));
+            if (this.app != null) { this.app!.RequestRedraw(); }
         });
     }
 }

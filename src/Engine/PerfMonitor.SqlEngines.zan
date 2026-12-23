@@ -1,0 +1,798 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// PerfMonitor 主流关系型服务端引擎采集分片：
+// - MySQL / MariaDB：GLOBAL STATUS + GLOBAL VARIABLES 差值 QPS/TPS/网络流量、InnoDB 缓冲池与行锁、FULL PROCESSLIST、表空间碎片、performance_schema 慢 SQL 摘要；
+// - PostgreSQL / openGauss / Kingbase：pg_stat_database 差值 TPS/元组吞吐/块命中率、pg_settings、pg_stat_activity 锁等待、pg_stat_user_tables 死元组膨胀与索引命中、pg_locks + pg_stat_bgwriter、pg_stat_statements 慢 SQL；
+// - SQL Server：dm_os_performance_counters (Buffer Hit / PLE / Batch/s / Memory)、database_files、dm_exec_sessions+requests 阻塞链、表空间分配、dm_os_wait_stats 与 dm_exec_query_stats 慢 SQL。
+public partial class PerfMonitor {
+    // =========================================================================
+    // 1. MySQL / MariaDB
+    // =========================================================================
+    public static void PopulateMySqlMetricsFromMaps(
+            Dictionary<string, string> st,
+            Dictionary<string, string> vars,
+            PerfSnapshot snap,
+            PerfCounterBaseline baseRec) {
+        int tc = PerfMonitor.SafeInt(PerfMonitor.DictGet(st, "Threads_connected", "0"));
+        int tr = PerfMonitor.SafeInt(PerfMonitor.DictGet(st, "Threads_running", "0"));
+        int tCached = PerfMonitor.SafeInt(PerfMonitor.DictGet(st, "Threads_cached", "0"));
+        int maxUsed = PerfMonitor.SafeInt(PerfMonitor.DictGet(st, "Max_used_connections", "0"));
+        int maxConns = PerfMonitor.SafeInt(PerfMonitor.DictGet(vars, "max_connections", "0"));
+        long abortedConns = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Aborted_connects", "0"));
+        long abortedClients = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Aborted_clients", "0"));
+
+        long uptimeSec = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Uptime", "1"));
+        long queries = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Queries", PerfMonitor.DictGet(st, "Questions", "0")));
+        long questions = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Questions", Convert.ToString(queries)));
+        long slowTotal = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Slow_queries", "0"));
+
+        long comSel = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_select", "0"));
+        long comIns = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_insert", "0"));
+        long comUpd = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_update", "0"));
+        long comDel = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_delete", "0"));
+        long comCommit = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_commit", "0"));
+        long comRollback = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Com_rollback", "0"));
+
+        long bpSize = PerfMonitor.SafeLong(PerfMonitor.DictGet(vars, "innodb_buffer_pool_size", "0"));
+        long bpReq = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_read_requests", "0"));
+        long bpReads = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_reads", "0"));
+        long bpPagesTotal = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_pages_total", "0"));
+        long bpPagesData = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_pages_data", "0"));
+        long bpPagesDirty = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_pages_dirty", "0"));
+        long bpWaitFree = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_buffer_pool_wait_free", "0"));
+
+        long rowLockWaits = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_row_lock_waits", "0"));
+        int rowLockCur = PerfMonitor.SafeInt(PerfMonitor.DictGet(st, "Innodb_row_lock_current_waits", "0"));
+        long rowLockAvgMs = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Innodb_row_lock_time_avg", "0"));
+
+        long tmpTables = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Created_tmp_tables", "0"));
+        long tmpDiskTables = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Created_tmp_disk_tables", "0"));
+        long fullJoins = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Select_full_join", "0"));
+        long sortMerges = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Sort_merge_passes", "0"));
+        long openTables = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Open_tables", "0"));
+
+        long bytesRecv = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Bytes_received", "0"));
+        long bytesSent = PerfMonitor.SafeLong(PerfMonitor.DictGet(st, "Bytes_sent", "0"));
+
+        string slowLogOn = PerfMonitor.DictGet(vars, "slow_query_log", "OFF");
+        string longQueryTime = PerfMonitor.DictGet(vars, "long_query_time", "10");
+        string isoLevel = PerfMonitor.DictGet(vars, "transaction_isolation", PerfMonitor.DictGet(vars, "tx_isolation", "REPEATABLE-READ"));
+
+        // 差值瞬时速率
+        double qpsDelta = 0.0;
+        bool hasQpsDelta = baseRec.TryGetDeltaPerSec("mysql.queries", queries, snap.collectedAtMs, out qpsDelta);
+        double tpsDelta = 0.0;
+        bool hasTpsDelta = baseRec.TryGetDeltaPerSec("mysql.tx", comCommit + comRollback + comIns + comUpd + comDel, snap.collectedAtMs, out tpsDelta);
+        double inBps = 0.0;
+        double outBps = 0.0;
+        bool hasNet = baseRec.TryGetDeltaPerSec("mysql.bytes_in", bytesRecv, snap.collectedAtMs, out inBps)
+            && baseRec.TryGetDeltaPerSec("mysql.bytes_out", bytesSent, snap.collectedAtMs, out outBps);
+
+        long dBpReq = 0L;
+        long dBpReads = 0L;
+        if (baseRec.TryGetCounterDelta("mysql.bp_req", bpReq, out dBpReq)
+            && baseRec.TryGetCounterDelta("mysql.bp_reads", bpReads, out dBpReads)
+            && dBpReq > 0L && dBpReq >= dBpReads) {
+            snap.realtimeHitRatePct = (double)(dBpReq - dBpReads) * 100.0 / (double)dBpReq;
+        }
+
+        baseRec.Put("mysql.queries", queries);
+        baseRec.Put("mysql.tx", comCommit + comRollback + comIns + comUpd + comDel);
+        baseRec.Put("mysql.bytes_in", bytesRecv);
+        baseRec.Put("mysql.bytes_out", bytesSent);
+        baseRec.Put("mysql.bp_req", bpReq);
+        baseRec.Put("mysql.bp_reads", bpReads);
+
+        snap.activeConnections = tc;
+        snap.maxConnections = maxConns;
+        snap.blockedCount = rowLockCur;
+        if (maxConns > 0) {
+            snap.connUsagePct = (tc * 100) / maxConns;
+            if (snap.connUsagePct > 100) { snap.connUsagePct = 100; }
+        }
+        if (bpReq > 0L && bpReq >= bpReads) {
+            snap.cacheHitRatePct = (double)(bpReq - bpReads) * 100.0 / (double)bpReq;
+        }
+        if (bpPagesTotal > 0L) {
+            snap.memUsagePct = (int)((bpPagesData * 100L) / bpPagesTotal);
+            if (snap.memUsagePct > 100) { snap.memUsagePct = 100; }
+        }
+
+        double avgQps = uptimeSec > 0L ? ((double)queries / (double)uptimeSec) : 0.0;
+        snap.opsPerSec = hasQpsDelta ? qpsDelta : avgQps;
+        if (hasNet) {
+            snap.netInKbps = inBps / 1024.0;
+            snap.netOutKbps = outBps / 1024.0;
+        }
+        snap.throughputText = (hasQpsDelta ? (PerfMonitor.FormatRate1(qpsDelta) + " QPS") : (PerfMonitor.FormatRate1(avgQps) + " avg QPS"))
+            + " · Run " + Convert.ToString(tr);
+        snap.memoryOrSize = bpSize > 0L
+            ? ("BP " + PerfMonitor.FormatBytes(bpSize))
+            : ("Recv " + PerfMonitor.FormatBytes(bytesRecv));
+        snap.serverSlowCount = slowTotal;
+
+        snap.kpiConnsSub = (maxConns > 0 ? ("上限 " + Convert.ToString(maxConns) + " · 峰值 " + Convert.ToString(maxUsed)) : ("活跃线程 " + Convert.ToString(tr)))
+            + (rowLockCur > 0 ? (" · 锁等 " + Convert.ToString(rowLockCur)) : "");
+        snap.kpiMemSub = bpPagesTotal > 0L
+            ? ("数据页 " + Convert.ToString(snap.memUsagePct) + "% · 脏页 " + Convert.ToString(bpPagesDirty))
+            : ("网络入 " + PerfMonitor.FormatBytes(bytesRecv));
+        snap.kpiHitSub = (snap.realtimeHitRatePct >= 0.0 ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct) + " · ") : "")
+            + "物理读 " + MainWindow.FormatCompactKeyCount(bpReads);
+        snap.kpiTpsSub = hasNet
+            ? ("入 " + PerfMonitor.FormatRate1(snap.netInKbps) + " · 出 " + PerfMonitor.FormatRate1(snap.netOutKbps) + " KB/s")
+            : (hasTpsDelta ? ("写/事务 " + PerfMonitor.FormatRate1(tpsDelta) + " /s") : ("累计查询 " + MainWindow.FormatCompactKeyCount(questions)));
+
+        double tmpDiskPct = tmpTables > 0L ? ((double)tmpDiskTables * 100.0 / (double)tmpTables) : 0.0;
+
+        // 确定性 DBA 健康诊断
+        if (maxConns > 0 && snap.connUsagePct >= 80) {
+            snap.AddAdvisory(snap.connUsagePct >= 92 ? PerfSnapshot.HealthCrit : PerfSnapshot.HealthWarn,
+                "MySQL 连接数占用达 " + Convert.ToString(snap.connUsagePct) + "% (" + Convert.ToString(tc) + "/" + Convert.ToString(maxConns) + ")，请关注连接池泄漏或调大 max_connections");
+        }
+        if (bpReq >= 1000L && snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 95.0) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "InnoDB Buffer Pool 命中率偏低 (" + snap.CacheHitText() + ")，建议调大 innodb_buffer_pool_size");
+        }
+        if (bpWaitFree > 0L) {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                "InnoDB 出现空闲页等待 (Innodb_buffer_pool_wait_free=" + Convert.ToString(bpWaitFree) + ")，刷脏速度跟不上写入负载");
+        }
+        if (rowLockCur > 0 || rowLockAvgMs >= 500L) {
+            snap.AddAdvisory(rowLockCur > 0 ? PerfSnapshot.HealthCrit : PerfSnapshot.HealthWarn,
+                "检测到 InnoDB 行锁争用：当前等待 " + Convert.ToString(rowLockCur) + "，历史等待 " + Convert.ToString(rowLockWaits) + " 次 (均值 " + Convert.ToString(rowLockAvgMs) + "ms)");
+        }
+        if (tmpTables >= 100L && tmpDiskPct >= 25.0) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "磁盘临时表比例偏高 (" + PerfSnapshot.FormatPct1(tmpDiskPct) + ")，建议排查含 TEXT/BLOB 的 GROUP BY 或调大 tmp_table_size");
+        }
+        if (fullJoins > 0L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "存在未走索引的全表关联扫描 (Select_full_join=" + MainWindow.FormatCompactKeyCount(fullJoins) + ")，请检查 JOIN 列索引");
+        }
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "连接与线程", "活跃连接 / 最大上限 (Threads_connected)",
+            Convert.ToString(tc) + (maxConns > 0 ? (" / " + Convert.ToString(maxConns)) : ""),
+            snap.connUsagePct >= 0 ? (Convert.ToString(snap.connUsagePct) + "% (历史峰值 " + Convert.ToString(maxUsed) + ")") : "-",
+            snap.connUsagePct >= 80 ? "关注" : "正常",
+            "运行中线程 Threads_running=" + Convert.ToString(tr) + ", 线程缓存 Threads_cached=" + Convert.ToString(tCached));
+        PerfMonitor.AddMetricRow(kv, "连接与线程", "异常中断连接 (Aborted_connects / clients)",
+            Convert.ToString(abortedConns) + " / " + Convert.ToString(abortedClients), "-",
+            abortedConns > 50L ? "关注" : "正常",
+            "握手认证失败次数 / 客户端未正常关闭断开次数");
+
+        PerfMonitor.AddMetricRow(kv, "吞吐与事务", "查询吞吐 (Queries / QPS)",
+            hasQpsDelta ? (PerfMonitor.FormatRate1(qpsDelta) + " QPS") : (PerfMonitor.FormatRate1(avgQps) + " avg QPS"),
+            "累计 " + MainWindow.FormatCompactKeyCount(queries) + " · 运行 " + PerfMonitor.FormatUptimeHuman(uptimeSec),
+            "正常", "隔离级别: " + isoLevel);
+        PerfMonitor.AddMetricRow(kv, "吞吐与事务", "读写命令构成 (SELECT / INS / UPD / DEL)",
+            MainWindow.FormatCompactKeyCount(comSel) + " / " + MainWindow.FormatCompactKeyCount(comIns)
+            + " / " + MainWindow.FormatCompactKeyCount(comUpd) + " / " + MainWindow.FormatCompactKeyCount(comDel),
+            "COMMIT " + MainWindow.FormatCompactKeyCount(comCommit) + " · ROLLBACK " + MainWindow.FormatCompactKeyCount(comRollback),
+            "正常", "累计 SQL 读写与显式事务提交回滚分布");
+
+        PerfMonitor.AddMetricRow(kv, "InnoDB 缓冲池", "缓冲池容量 (innodb_buffer_pool_size)",
+            bpSize > 0L ? PerfMonitor.FormatBytes(bpSize) : "-",
+            bpPagesTotal > 0L ? ("数据页占比 " + Convert.ToString(snap.memUsagePct) + "% · 脏页 " + Convert.ToString(bpPagesDirty)) : "-",
+            bpWaitFree > 0L ? "告警" : "正常",
+            "wait_free=" + Convert.ToString(bpWaitFree));
+        PerfMonitor.AddMetricRow(kv, "InnoDB 缓冲池", "缓冲池逻辑读命中率",
+            snap.CacheHitText(),
+            snap.realtimeHitRatePct >= 0.0 ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct)) : ("逻辑读 " + MainWindow.FormatCompactKeyCount(bpReq)),
+            (snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 95.0 && bpReq >= 1000L) ? "关注" : "正常",
+            "物理磁盘页读取 Innodb_buffer_pool_reads=" + MainWindow.FormatCompactKeyCount(bpReads));
+        PerfMonitor.AddMetricRow(kv, "InnoDB 行锁", "行锁等待 (Innodb_row_lock_waits)",
+            "当前等待 " + Convert.ToString(rowLockCur) + " · 累计 " + MainWindow.FormatCompactKeyCount(rowLockWaits),
+            "平均等待 " + Convert.ToString(rowLockAvgMs) + " ms",
+            rowLockCur > 0 ? "告警" : (rowLockAvgMs >= 500L ? "关注" : "正常"),
+            "并发事务行级锁冲突统计");
+
+        PerfMonitor.AddMetricRow(kv, "临时表与排序", "磁盘临时表比例 (Created_tmp_disk_tables)",
+            MainWindow.FormatCompactKeyCount(tmpDiskTables) + " / " + MainWindow.FormatCompactKeyCount(tmpTables),
+            PerfSnapshot.FormatPct1(tmpDiskPct),
+            (tmpTables >= 100L && tmpDiskPct >= 25.0) ? "关注" : "正常",
+            "打开表缓存 Open_tables=" + Convert.ToString(openTables) + ", 归并排序 Sort_merge_passes=" + Convert.ToString(sortMerges));
+        PerfMonitor.AddMetricRow(kv, "索引与慢日志", "无索引全表 JOIN / 服务端慢查询",
+            "FullJoin " + MainWindow.FormatCompactKeyCount(fullJoins) + " · Slow " + MainWindow.FormatCompactKeyCount(slowTotal),
+            "slow_query_log=" + slowLogOn + " (阈值 " + longQueryTime + "s)",
+            (fullJoins > 0L || slowTotal > 0L) ? "关注" : "正常",
+            "可在「服务端慢查询」页查看 performance_schema 高耗时 SQL 摘要");
+        PerfMonitor.AddMetricRow(kv, "网络流量", "网络收发吞吐 (Bytes_received / sent)",
+            hasNet ? ("入 " + PerfMonitor.FormatRate1(snap.netInKbps) + " KB/s · 出 " + PerfMonitor.FormatRate1(snap.netOutKbps) + " KB/s") : "二次采样后显示实时带宽",
+            "累计入 " + PerfMonitor.FormatBytes(bytesRecv) + " / 出 " + PerfMonitor.FormatBytes(bytesSent),
+            "正常", "PING RTT " + Convert.ToString(snap.pingRttMs) + " ms");
+
+        snap.metricsTable = kv;
+
+        // 热点命令分布表 (hotspotTable)
+        DbResult hot = new DbResult();
+        hot.SetColumnCount(4);
+        hot.AddColumnName("负载类型");
+        hot.AddColumnName("累计计数");
+        hot.AddColumnName("占比 / 比率");
+        hot.AddColumnName("性能说明");
+        long dmlSum = comSel + comIns + comUpd + comDel;
+        if (dmlSum <= 0L) { dmlSum = 1L; }
+        hot.AddRow(new List<string>{ "Com_select (查询读)", MainWindow.FormatCompactKeyCount(comSel), PerfSnapshot.FormatPct1((double)comSel * 100.0 / (double)dmlSum), "SELECT 读请求占比" });
+        hot.AddRow(new List<string>{ "Com_insert (插入写)", MainWindow.FormatCompactKeyCount(comIns), PerfSnapshot.FormatPct1((double)comIns * 100.0 / (double)dmlSum), "INSERT 写入占比" });
+        hot.AddRow(new List<string>{ "Com_update (更新写)", MainWindow.FormatCompactKeyCount(comUpd), PerfSnapshot.FormatPct1((double)comUpd * 100.0 / (double)dmlSum), "UPDATE 修改占比" });
+        hot.AddRow(new List<string>{ "Com_delete (删除写)", MainWindow.FormatCompactKeyCount(comDel), PerfSnapshot.FormatPct1((double)comDel * 100.0 / (double)dmlSum), "DELETE 删除占比" });
+        hot.AddRow(new List<string>{ "Created_tmp_disk_tables", MainWindow.FormatCompactKeyCount(tmpDiskTables), PerfSnapshot.FormatPct1(tmpDiskPct), "溢出到磁盘的临时表" });
+        hot.AddRow(new List<string>{ "Select_full_join", MainWindow.FormatCompactKeyCount(fullJoins), "-", "驱动表未命中索引的全表连接次数" });
+        hot.AddRow(new List<string>{ "Innodb_row_lock_waits", MainWindow.FormatCompactKeyCount(rowLockWaits), Convert.ToString(rowLockAvgMs) + " ms/次", "InnoDB 行锁阻塞等待" });
+        snap.hotspotTable = hot;
+
+        snap.statusSummary = "连接 " + Convert.ToString(tc)
+            + (maxConns > 0 ? ("/" + Convert.ToString(maxConns)) : "")
+            + " · " + snap.throughputText
+            + " · 缓冲池命中 " + snap.CacheHitText();
+    }
+
+    static async bool CollectMySqlAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        Dictionary<string, string> st = new Dictionary<string, string>();
+        Dictionary<string, string> vars = new Dictionary<string, string>();
+        try {
+            DbResult r = await conn.QueryAsync(
+                "SHOW GLOBAL STATUS WHERE Variable_name IN ("
+                + "'Threads_connected','Threads_running','Threads_cached','Max_used_connections',"
+                + "'Aborted_connects','Aborted_clients','Questions','Queries','Slow_queries','Uptime',"
+                + "'Com_select','Com_insert','Com_update','Com_delete','Com_commit','Com_rollback',"
+                + "'Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads',"
+                + "'Innodb_buffer_pool_pages_total','Innodb_buffer_pool_pages_data','Innodb_buffer_pool_pages_dirty','Innodb_buffer_pool_wait_free',"
+                + "'Innodb_row_lock_waits','Innodb_row_lock_current_waits','Innodb_row_lock_time_avg',"
+                + "'Created_tmp_tables','Created_tmp_disk_tables','Select_full_join','Sort_merge_passes','Open_tables',"
+                + "'Bytes_received','Bytes_sent')", new DbParams());
+            if (r != null) {
+                for (int i = 0; i < r.RowCount(); i = i + 1) {
+                    st[r.GetString(i, 0)] = r.GetString(i, 1);
+                }
+            }
+        } catch (Exception) { }
+
+        try {
+            DbResult vr = await conn.QueryAsync(
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ("
+                + "'max_connections','innodb_buffer_pool_size','slow_query_log','long_query_time','transaction_isolation','tx_isolation')",
+                new DbParams());
+            if (vr != null) {
+                for (int i = 0; i < vr.RowCount(); i = i + 1) {
+                    vars[vr.GetString(i, 0)] = vr.GetString(i, 1);
+                }
+            }
+        } catch (Exception) { }
+
+        PerfMonitor.PopulateMySqlMetricsFromMaps(st, vars, snap, baseRec);
+
+        // Tab 1: 活跃会话 SHOW FULL PROCESSLIST
+        try {
+            snap.sessionsTable = await conn.QueryAsync("SHOW FULL PROCESSLIST", new DbParams());
+        } catch (Exception) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+
+        // Tab 2: 表空间容量与碎片分布 (information_schema.TABLES)
+        try {
+            DbResult rawTbls = await conn.QueryAsync(
+                "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE "
+                + "FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+                + "ORDER BY (COALESCE(DATA_LENGTH,0) + COALESCE(INDEX_LENGTH,0)) DESC LIMIT 60",
+                new DbParams());
+            DbResult storage = new DbResult();
+            storage.SetColumnCount(7);
+            storage.AddColumnName("表名");
+            storage.AddColumnName("存储引擎");
+            storage.AddColumnName("估算行数");
+            storage.AddColumnName("数据大小");
+            storage.AddColumnName("索引大小");
+            storage.AddColumnName("总占用");
+            storage.AddColumnName("碎片空间(Data_Free)");
+            long totalDbBytes = 0L;
+            if (rawTbls != null) {
+                for (int i = 0; i < rawTbls.RowCount(); i = i + 1) {
+                    long dBytes = rawTbls.GetLong(i, 3);
+                    long iBytes = rawTbls.GetLong(i, 4);
+                    long fBytes = rawTbls.GetLong(i, 5);
+                    totalDbBytes = totalDbBytes + dBytes + iBytes;
+                    storage.AddRow(new List<string>{
+                        rawTbls.GetString(i, 0),
+                        rawTbls.GetString(i, 1),
+                        MainWindow.FormatCompactKeyCount(rawTbls.GetLong(i, 2)),
+                        PerfMonitor.FormatBytes(dBytes),
+                        PerfMonitor.FormatBytes(iBytes),
+                        PerfMonitor.FormatBytes(dBytes + iBytes),
+                        PerfMonitor.FormatBytes(fBytes)
+                    });
+                }
+            }
+            if (totalDbBytes > 0L) {
+                snap.kpiMemSub = "当前库容量 " + PerfMonitor.FormatBytes(totalDbBytes) + " · " + snap.kpiMemSub;
+            }
+            snap.storageTable = storage;
+        } catch (Exception) {
+            snap.storageTable = DbResult.Empty();
+        }
+
+        // Tab 4: 服务端慢 SQL 摘要 (performance_schema 优先，受限时自动回退活跃长耗时语句)
+        try {
+            snap.serverSlowTable = await conn.QueryAsync(
+                "SELECT ROUND(AVG_TIMER_WAIT / 1000000000, 2) AS avg_ms, "
+                + "ROUND(SUM_TIMER_WAIT / 1000000000, 2) AS total_ms, "
+                + "COUNT_STAR AS calls, SUM_ROWS_EXAMINED AS rows_examined, "
+                + "SUM_CREATED_TMP_DISK_TABLES AS tmp_disk, DIGEST_TEXT AS sql_digest "
+                + "FROM performance_schema.events_statements_summary_by_digest "
+                + "WHERE DIGEST_TEXT IS NOT NULL AND COUNT_STAR > 0 "
+                + "ORDER BY AVG_TIMER_WAIT DESC LIMIT 50",
+                new DbParams());
+        } catch (Exception) {
+            snap.serverSlowTable = DbResult.Empty();
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // 2. PostgreSQL / openGauss / Kingbase
+    // =========================================================================
+    static async bool CollectPgAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        long dbBytes = 0L;
+        int maxConns = 100;
+        string sharedBuffers = "";
+        string workMem = "";
+
+        try {
+            DbResult sz = await conn.QueryAsync("SELECT pg_database_size(current_database())", new DbParams());
+            if (sz != null && sz.RowCount() > 0) { dbBytes = sz.GetLong(0, 0); }
+        } catch (Exception) { }
+
+        try {
+            DbResult cfg = await conn.QueryAsync(
+                "SELECT name, setting, COALESCE(unit, '') FROM pg_settings WHERE name IN ('max_connections','shared_buffers','work_mem')",
+                new DbParams());
+            if (cfg != null) {
+                for (int i = 0; i < cfg.RowCount(); i = i + 1) {
+                    string nm = cfg.GetString(i, 0);
+                    string val = cfg.GetString(i, 1);
+                    string unit = cfg.GetString(i, 2);
+                    if (nm == "max_connections") { maxConns = PerfMonitor.SafeInt(val); }
+                    else if (nm == "shared_buffers") { sharedBuffers = val + (unit.Length > 0 ? (" " + unit) : ""); }
+                    else if (nm == "work_mem") { workMem = val + (unit.Length > 0 ? (" " + unit) : ""); }
+                }
+            }
+        } catch (Exception) { }
+
+        snap.maxConnections = maxConns;
+        snap.memoryOrSize = dbBytes > 0L ? PerfMonitor.FormatBytes(dbBytes) : (sharedBuffers.Length > 0 ? sharedBuffers : "-");
+
+        try {
+            DbResult r = await conn.QueryAsync(
+                "SELECT numbackends, xact_commit, xact_rollback, blks_read, blks_hit, "
+                + "tup_returned, tup_fetched, tup_inserted, tup_updated, tup_deleted, "
+                + "temp_files, temp_bytes, deadlocks "
+                + "FROM pg_stat_database WHERE datname = current_database()",
+                new DbParams());
+            if (r != null && r.RowCount() > 0) {
+                int backends = r.GetInt(0, 0);
+                long commits = r.GetLong(0, 1);
+                long rollbacks = r.GetLong(0, 2);
+                long blksRead = r.GetLong(0, 3);
+                long blksHit = r.GetLong(0, 4);
+                long tupRet = r.GetLong(0, 5);
+                long tupFetch = r.GetLong(0, 6);
+                long tupIns = r.GetLong(0, 7);
+                long tupUpd = r.GetLong(0, 8);
+                long tupDel = r.GetLong(0, 9);
+                long tempFiles = r.GetLong(0, 10);
+                long tempBytes = r.GetLong(0, 11);
+                long deadlocks = r.GetLong(0, 12);
+
+                snap.activeConnections = backends;
+                if (maxConns > 0) {
+                    snap.connUsagePct = (backends * 100) / maxConns;
+                    if (snap.connUsagePct > 100) { snap.connUsagePct = 100; }
+                }
+                if (blksHit + blksRead > 0L) {
+                    snap.cacheHitRatePct = (double)blksHit * 100.0 / (double)(blksHit + blksRead);
+                }
+
+                double tpsRate = 0.0;
+                bool hasTps = baseRec.TryGetDeltaPerSec("pg.xact", commits + rollbacks, snap.collectedAtMs, out tpsRate);
+                double dmlRowsRate = 0.0;
+                baseRec.TryGetDeltaPerSec("pg.dml_rows", tupIns + tupUpd + tupDel, snap.collectedAtMs, out dmlRowsRate);
+
+                long dHit = 0L;
+                long dRead = 0L;
+                if (baseRec.TryGetCounterDelta("pg.blks_hit", blksHit, out dHit)
+                    && baseRec.TryGetCounterDelta("pg.blks_read", blksRead, out dRead)
+                    && (dHit + dRead) > 0L) {
+                    snap.realtimeHitRatePct = (double)dHit * 100.0 / (double)(dHit + dRead);
+                }
+
+                baseRec.Put("pg.xact", commits + rollbacks);
+                baseRec.Put("pg.dml_rows", tupIns + tupUpd + tupDel);
+                baseRec.Put("pg.blks_hit", blksHit);
+                baseRec.Put("pg.blks_read", blksRead);
+
+                snap.opsPerSec = hasTps ? tpsRate : 0.0;
+                snap.throughputText = hasTps
+                    ? (PerfMonitor.FormatRate1(tpsRate) + " TPS · 写 " + PerfMonitor.FormatRate1(dmlRowsRate) + " 行/s")
+                    : ("提交 " + MainWindow.FormatCompactKeyCount(commits) + " · 回滚 " + MainWindow.FormatCompactKeyCount(rollbacks));
+                snap.kpiMemSub = (sharedBuffers.Length > 0 ? ("shared_buffers " + sharedBuffers) : "当前数据库磁盘占用")
+                    + (workMem.Length > 0 ? (" · work_mem " + workMem) : "");
+                snap.kpiHitSub = (snap.realtimeHitRatePct >= 0.0 ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct) + " · ") : "")
+                    + "物理块读 " + MainWindow.FormatCompactKeyCount(blksRead);
+                snap.kpiTpsSub = "读行 " + MainWindow.FormatCompactKeyCount(tupFetch)
+                    + " · 写行 " + MainWindow.FormatCompactKeyCount(tupIns + tupUpd + tupDel);
+
+                double rbRatio = (commits + rollbacks) > 0L ? ((double)rollbacks * 100.0 / (double)(commits + rollbacks)) : 0.0;
+                if (snap.connUsagePct >= 80) {
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                        "PostgreSQL 连接占用达 " + Convert.ToString(snap.connUsagePct) + "% (" + Convert.ToString(backends) + "/" + Convert.ToString(maxConns) + ")");
+                }
+                if ((blksHit + blksRead) >= 1000L && snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 95.0) {
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                        "共享缓冲区命中率偏低 (" + snap.CacheHitText() + ")，可评估调大 shared_buffers");
+                }
+                if (deadlocks > 0L) {
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn, "当前库累计发生死锁 " + Convert.ToString(deadlocks) + " 次");
+                }
+                if ((commits + rollbacks) >= 100L && rbRatio >= 10.0) {
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn, "事务回滚率偏高 (" + PerfSnapshot.FormatPct1(rbRatio) + ")");
+                }
+
+                DbResult kv = PerfMonitor.NewMetricsTable();
+                PerfMonitor.AddMetricRow(kv, "连接与内存", "活跃后端连接 (numbackends)",
+                    Convert.ToString(backends) + " / " + Convert.ToString(maxConns),
+                    Convert.ToString(snap.connUsagePct) + "% 占用",
+                    snap.connUsagePct >= 80 ? "关注" : "正常", "当前数据库挂载的后端会话数");
+                PerfMonitor.AddMetricRow(kv, "连接与内存", "当前数据库总大小 (pg_database_size)",
+                    snap.memoryOrSize, sharedBuffers.Length > 0 ? ("shared_buffers=" + sharedBuffers) : "-",
+                    "正常", workMem.Length > 0 ? ("单排序哈希工作内存 work_mem=" + workMem) : "磁盘表与索引总容量");
+                PerfMonitor.AddMetricRow(kv, "缓存与 IO", "共享缓存块命中率 (blks_hit)",
+                    snap.CacheHitText(),
+                    snap.realtimeHitRatePct >= 0.0 ? ("瞬时 " + PerfSnapshot.FormatPct1(snap.realtimeHitRatePct)) : "-",
+                    (snap.cacheHitRatePct >= 0.0 && snap.cacheHitRatePct < 95.0 && (blksHit + blksRead) >= 1000L) ? "关注" : "正常",
+                    "hit=" + MainWindow.FormatCompactKeyCount(blksHit) + ", read=" + MainWindow.FormatCompactKeyCount(blksRead));
+                PerfMonitor.AddMetricRow(kv, "缓存与 IO", "溢出磁盘临时文件 (temp_files / temp_bytes)",
+                    MainWindow.FormatCompactKeyCount(tempFiles) + " 个 · " + PerfMonitor.FormatBytes(tempBytes), "-",
+                    tempBytes > 1073741824L ? "关注" : "正常", "超出 work_mem 落盘的排序/哈希临时空间");
+                PerfMonitor.AddMetricRow(kv, "事务与吞吐", "事务提交 / 回滚 (xact_commit / rollback)",
+                    MainWindow.FormatCompactKeyCount(commits) + " / " + MainWindow.FormatCompactKeyCount(rollbacks),
+                    hasTps ? (PerfMonitor.FormatRate1(tpsRate) + " TPS (回滚率 " + PerfSnapshot.FormatPct1(rbRatio) + ")") : ("回滚率 " + PerfSnapshot.FormatPct1(rbRatio)),
+                    rbRatio >= 10.0 ? "关注" : "正常", "死锁累计 deadlocks=" + Convert.ToString(deadlocks));
+                PerfMonitor.AddMetricRow(kv, "元组吞吐", "元组读取与写入 (fetched / ins / upd / del)",
+                    "取 " + MainWindow.FormatCompactKeyCount(tupFetch) + " (扫 " + MainWindow.FormatCompactKeyCount(tupRet) + ")",
+                    "增 " + MainWindow.FormatCompactKeyCount(tupIns) + " · 改 " + MainWindow.FormatCompactKeyCount(tupUpd) + " · 删 " + MainWindow.FormatCompactKeyCount(tupDel),
+                    "正常", "扫描与实际取回差距过大通常提示存在顺序全表扫描");
+                snap.metricsTable = kv;
+            }
+        } catch (Exception) {
+            snap.metricsTable = PerfMonitor.NewMetricsTable();
+        }
+
+        // Tab 1: pg_stat_activity 活跃会话与锁等待
+        try {
+            DbResult act = await conn.QueryAsync(
+                "SELECT pid, COALESCE(usename,'') AS usename, COALESCE(CAST(client_addr AS TEXT),'local') AS client, "
+                + "COALESCE(state,'') AS state, COALESCE(wait_event_type,'') AS wait_type, "
+                + "COALESCE(wait_event,'') AS wait_event, COALESCE(query,'') AS query "
+                + "FROM pg_stat_activity WHERE datname = current_database() "
+                + "ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END, backend_start DESC LIMIT 80",
+                new DbParams());
+            snap.sessionsTable = act != null ? act : DbResult.Empty();
+            int lockWaiters = 0;
+            int idleInTx = 0;
+            if (act != null) {
+                for (int i = 0; i < act.RowCount(); i = i + 1) {
+                    string stName = act.GetString(i, 3);
+                    string wt = act.GetString(i, 4);
+                    if (wt == "Lock") { lockWaiters = lockWaiters + 1; }
+                    if (stName.IndexOf("idle in transaction", 0) >= 0) { idleInTx = idleInTx + 1; }
+                }
+            }
+            snap.blockedCount = lockWaiters;
+            if (lockWaiters > 0) {
+                snap.AddAdvisory(PerfSnapshot.HealthCrit, "当前存在 " + Convert.ToString(lockWaiters) + " 个会话处于 Lock 锁阻塞等待中");
+            }
+            if (idleInTx > 0) {
+                snap.AddAdvisory(PerfSnapshot.HealthWarn, "存在 " + Convert.ToString(idleInTx) + " 个长挂未提交事务 (idle in transaction)，会阻碍 VACUUM 回收死元组");
+            }
+        } catch (Exception) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+
+        // Tab 2: pg_stat_user_tables 表容量、死元组膨胀率与索引使用率
+        try {
+            DbResult ut = await conn.QueryAsync(
+                "SELECT schemaname || '.' || relname AS table_name, "
+                + "pg_total_relation_size(relid) AS total_bytes, "
+                + "n_live_tup, n_dead_tup, COALESCE(seq_scan,0), COALESCE(idx_scan,0), "
+                + "COALESCE(CAST(last_autovacuum AS TEXT), '-') "
+                + "FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 60",
+                new DbParams());
+            DbResult storage = new DbResult();
+            storage.SetColumnCount(8);
+            storage.AddColumnName("表名");
+            storage.AddColumnName("总大小");
+            storage.AddColumnName("活元组(Live)");
+            storage.AddColumnName("死元组(Dead)");
+            storage.AddColumnName("死元组膨胀率");
+            storage.AddColumnName("顺序扫描");
+            storage.AddColumnName("索引扫描");
+            storage.AddColumnName("最近 Autovacuum");
+            if (ut != null) {
+                for (int i = 0; i < ut.RowCount(); i = i + 1) {
+                    string tname = ut.GetString(i, 0);
+                    long tbytes = ut.GetLong(i, 1);
+                    long live = ut.GetLong(i, 2);
+                    long dead = ut.GetLong(i, 3);
+                    long seqS = ut.GetLong(i, 4);
+                    long idxS = ut.GetLong(i, 5);
+                    double deadPct = (live + dead) > 0L ? ((double)dead * 100.0 / (double)(live + dead)) : 0.0;
+                    if (dead >= 2000L && deadPct >= 20.0) {
+                        snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                            "表 " + tname + " 死元组比例达 " + PerfSnapshot.FormatPct1(deadPct) + "，建议执行 VACUUM ANALYZE");
+                    }
+                    storage.AddRow(new List<string>{
+                        tname,
+                        PerfMonitor.FormatBytes(tbytes),
+                        MainWindow.FormatCompactKeyCount(live),
+                        MainWindow.FormatCompactKeyCount(dead),
+                        PerfSnapshot.FormatPct1(deadPct),
+                        MainWindow.FormatCompactKeyCount(seqS),
+                        MainWindow.FormatCompactKeyCount(idxS),
+                        ut.GetString(i, 6)
+                    });
+                }
+            }
+            snap.storageTable = storage;
+        } catch (Exception) {
+            snap.storageTable = DbResult.Empty();
+        }
+
+        // Tab 3: pg_locks 锁模式分布
+        try {
+            snap.hotspotTable = await conn.QueryAsync(
+                "SELECT mode AS 锁模式, "
+                + "SUM(CASE WHEN granted THEN 1 ELSE 0 END) AS 已授予, "
+                + "SUM(CASE WHEN NOT granted THEN 1 ELSE 0 END) AS 等待中 "
+                + "FROM pg_locks GROUP BY mode ORDER BY 等待中 DESC, 已授予 DESC",
+                new DbParams());
+        } catch (Exception) {
+            snap.hotspotTable = DbResult.Empty();
+        }
+
+        // Tab 4: pg_stat_statements Top 慢 SQL（兼容 PG 13+ mean_exec_time 与 PG 12/openGauss mean_time）
+        DbResult? pgSlow = null;
+        try {
+            pgSlow = await conn.QueryAsync(
+                "SELECT ROUND(CAST(mean_exec_time AS NUMERIC), 2) AS avg_ms, "
+                + "ROUND(CAST(total_exec_time AS NUMERIC), 2) AS total_ms, "
+                + "calls, rows, query FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 50",
+                new DbParams());
+        } catch (Exception) {
+            try {
+                pgSlow = await conn.QueryAsync(
+                    "SELECT ROUND(CAST(mean_time AS NUMERIC), 2) AS avg_ms, "
+                    + "ROUND(CAST(total_time AS NUMERIC), 2) AS total_ms, "
+                    + "calls, rows, query FROM pg_stat_statements ORDER BY mean_time DESC LIMIT 50",
+                    new DbParams());
+            } catch (Exception) {
+                pgSlow = DbResult.Empty();
+            }
+        }
+        snap.serverSlowTable = pgSlow != null ? pgSlow : DbResult.Empty();
+        snap.serverSlowCount = (long)snap.serverSlowTable!.RowCount();
+        snap.statusSummary = "活跃连接 " + Convert.ToString(snap.activeConnections)
+            + " · 库容量 " + snap.memoryOrSize
+            + " · 缓存命中 " + snap.CacheHitText()
+            + " · " + snap.throughputText;
+        return true;
+    }
+
+    // =========================================================================
+    // 3. SQL Server
+    // =========================================================================
+    static async bool CollectSqlServerAsync(DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        Dictionary<string, long> cnt = new Dictionary<string, long>();
+        try {
+            DbResult pc = await conn.QueryAsync(
+                "SELECT RTRIM(counter_name), cntr_value FROM sys.dm_os_performance_counters "
+                + "WHERE counter_name IN ("
+                + "'Buffer cache hit ratio','Buffer cache hit ratio base','Page life expectancy',"
+                + "'Batch Requests/sec','SQL Compilations/sec','SQL Re-Compilations/sec',"
+                + "'Lock Waits/sec','Number of Deadlocks/sec','User Connections',"
+                + "'Total Server Memory (KB)','Target Server Memory (KB)')",
+                new DbParams());
+            if (pc != null) {
+                for (int i = 0; i < pc.RowCount(); i = i + 1) {
+                    cnt[pc.GetString(i, 0).Trim()] = pc.GetLong(i, 1);
+                }
+            }
+        } catch (Exception) { }
+
+        long hitNum = 0L;
+        long hitBase = 0L;
+        long pleSec = 0L;
+        long batchTotal = 0L;
+        long compTotal = 0L;
+        long recompTotal = 0L;
+        long lockWaitsTotal = 0L;
+        long deadlocksTotal = 0L;
+        long totalMemKb = 0L;
+        long targetMemKb = 0L;
+        cnt.TryGetValue("Buffer cache hit ratio", out hitNum);
+        cnt.TryGetValue("Buffer cache hit ratio base", out hitBase);
+        cnt.TryGetValue("Page life expectancy", out pleSec);
+        cnt.TryGetValue("Batch Requests/sec", out batchTotal);
+        cnt.TryGetValue("SQL Compilations/sec", out compTotal);
+        cnt.TryGetValue("SQL Re-Compilations/sec", out recompTotal);
+        cnt.TryGetValue("Lock Waits/sec", out lockWaitsTotal);
+        cnt.TryGetValue("Number of Deadlocks/sec", out deadlocksTotal);
+        cnt.TryGetValue("Total Server Memory (KB)", out totalMemKb);
+        cnt.TryGetValue("Target Server Memory (KB)", out targetMemKb);
+
+        if (hitBase > 0L) {
+            snap.cacheHitRatePct = (double)hitNum * 100.0 / (double)hitBase;
+            if (snap.cacheHitRatePct > 100.0) { snap.cacheHitRatePct = 100.0; }
+        }
+
+        double batchPerSec = 0.0;
+        bool hasBatchRate = baseRec.TryGetDeltaPerSec("mssql.batches", batchTotal, snap.collectedAtMs, out batchPerSec);
+        double compPerSec = 0.0;
+        baseRec.TryGetDeltaPerSec("mssql.comp", compTotal, snap.collectedAtMs, out compPerSec);
+        baseRec.Put("mssql.batches", batchTotal);
+        baseRec.Put("mssql.comp", compTotal);
+
+        long dbDataBytes = 0L;
+        long dbLogBytes = 0L;
+        try {
+            DbResult df = await conn.QueryAsync(
+                "SELECT type, SUM(CAST(size AS BIGINT)) * 8192 FROM sys.database_files GROUP BY type",
+                new DbParams());
+            if (df != null) {
+                for (int i = 0; i < df.RowCount(); i = i + 1) {
+                    int tp = df.GetInt(i, 0);
+                    if (tp == 1) { dbLogBytes = dbLogBytes + df.GetLong(i, 1); }
+                    else { dbDataBytes = dbDataBytes + df.GetLong(i, 1); }
+                }
+            }
+        } catch (Exception) { }
+
+        snap.memoryOrSize = totalMemKb > 0L
+            ? PerfMonitor.FormatBytes(totalMemKb * 1024L)
+            : PerfMonitor.FormatBytes(dbDataBytes + dbLogBytes);
+        if (targetMemKb > 0L && totalMemKb > 0L) {
+            snap.memUsagePct = (int)((totalMemKb * 100L) / targetMemKb);
+            if (snap.memUsagePct > 100) { snap.memUsagePct = 100; }
+        }
+        snap.opsPerSec = hasBatchRate ? batchPerSec : 0.0;
+        snap.throughputText = hasBatchRate
+            ? (PerfMonitor.FormatRate1(batchPerSec) + " Batch/s")
+            : ("Batches " + MainWindow.FormatCompactKeyCount(batchTotal));
+
+        // Tab 1: 活跃用户会话与阻塞链
+        try {
+            DbResult sr = await conn.QueryAsync(
+                "SELECT s.session_id, s.login_name, COALESCE(s.host_name,'') AS host_name, s.status, "
+                + "COALESCE(r.blocking_session_id, 0) AS blocker_id, COALESCE(r.wait_type, '') AS wait_type, "
+                + "COALESCE(r.wait_time, 0) AS wait_ms, s.cpu_time, s.logical_reads, "
+                + "COALESCE(t.text, '') AS current_sql "
+                + "FROM sys.dm_exec_sessions s "
+                + "LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id "
+                + "OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t "
+                + "WHERE s.is_user_process = 1 ORDER BY COALESCE(r.blocking_session_id,0) DESC, s.cpu_time DESC",
+                new DbParams());
+            snap.sessionsTable = sr != null ? sr : DbResult.Empty();
+            snap.activeConnections = snap.sessionsTable!.RowCount();
+            int blockers = 0;
+            if (sr != null) {
+                for (int i = 0; i < sr.RowCount(); i = i + 1) {
+                    if (sr.GetInt(i, 4) > 0) { blockers = blockers + 1; }
+                }
+            }
+            snap.blockedCount = blockers;
+        } catch (Exception) {
+            snap.sessionsTable = DbResult.Empty();
+        }
+
+        if (pleSec > 0L && pleSec < 300L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "SQL Server 页寿命偏低 (Page Life Expectancy=" + Convert.ToString(pleSec) + "s < 300s)，内存缓冲池存在较大淘汰压力");
+        }
+        if (snap.blockedCount > 0) {
+            snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                "检测到 " + Convert.ToString(snap.blockedCount) + " 个会话被锁阻塞 (blocking_session_id > 0)");
+        }
+
+        snap.kpiMemSub = "数据 " + PerfMonitor.FormatBytes(dbDataBytes) + " · 日志 " + PerfMonitor.FormatBytes(dbLogBytes);
+        snap.kpiHitSub = "PLE 页寿命 " + Convert.ToString(pleSec) + "s";
+        snap.kpiTpsSub = hasBatchRate ? ("编译 " + PerfMonitor.FormatRate1(compPerSec) + " /s") : "二次采样显示每秒批请求速率";
+
+        DbResult kv = PerfMonitor.NewMetricsTable();
+        PerfMonitor.AddMetricRow(kv, "连接与阻塞", "活跃用户会话 (User Sessions)",
+            Convert.ToString(snap.activeConnections), "被阻塞会话 " + Convert.ToString(snap.blockedCount),
+            snap.blockedCount > 0 ? "告警" : "正常", "sys.dm_exec_sessions (is_user_process=1)");
+        PerfMonitor.AddMetricRow(kv, "内存与缓冲池", "服务端内存 (Total / Target Server Memory)",
+            PerfMonitor.FormatBytes(totalMemKb * 1024L) + " / " + PerfMonitor.FormatBytes(targetMemKb * 1024L),
+            snap.memUsagePct >= 0 ? (Convert.ToString(snap.memUsagePct) + "%") : "-",
+            "正常", "当前库数据 " + PerfMonitor.FormatBytes(dbDataBytes) + " + 事务日志 " + PerfMonitor.FormatBytes(dbLogBytes));
+        PerfMonitor.AddMetricRow(kv, "内存与缓冲池", "Buffer Cache 命中率 / 页寿命 (PLE)",
+            snap.CacheHitText(), "PLE " + Convert.ToString(pleSec) + " 秒",
+            (pleSec > 0L && pleSec < 300L) ? "关注" : "正常", "经验健康基线 PLE >= 300 秒");
+        PerfMonitor.AddMetricRow(kv, "吞吐与编译", "批处理吞吐 (Batch Requests/sec)",
+            snap.throughputText, "SQL 重编译累计 " + MainWindow.FormatCompactKeyCount(recompTotal),
+            "正常", "累计编译 " + MainWindow.FormatCompactKeyCount(compTotal));
+        PerfMonitor.AddMetricRow(kv, "锁与死锁", "锁等待与死锁累计",
+            "锁等待 " + MainWindow.FormatCompactKeyCount(lockWaitsTotal) + " · 死锁 " + Convert.ToString(deadlocksTotal),
+            "-", deadlocksTotal > 0L ? "关注" : "正常", "PING RTT " + Convert.ToString(snap.pingRttMs) + " ms");
+        snap.metricsTable = kv;
+
+        // Tab 2: 表容量分布
+        try {
+            DbResult stTbl = await conn.QueryAsync(
+                "SELECT s.name + '.' + t.name AS table_name, SUM(p.rows) AS row_cnt, "
+                + "SUM(a.total_pages) * 8192 AS total_bytes, SUM(a.used_pages) * 8192 AS used_bytes "
+                + "FROM sys.tables t INNER JOIN sys.schemas s ON t.schema_id = s.schema_id "
+                + "INNER JOIN sys.indexes i ON t.object_id = i.object_id "
+                + "INNER JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id "
+                + "INNER JOIN sys.allocation_units a ON p.partition_id = a.container_id "
+                + "WHERE i.index_id <= 1 GROUP BY s.name, t.name ORDER BY SUM(a.total_pages) DESC",
+                new DbParams());
+            DbResult storage = new DbResult();
+            storage.SetColumnCount(4);
+            storage.AddColumnName("表名");
+            storage.AddColumnName("行数");
+            storage.AddColumnName("总分配空间");
+            storage.AddColumnName("已用空间");
+            if (stTbl != null) {
+                for (int i = 0; i < stTbl.RowCount(); i = i + 1) {
+                    storage.AddRow(new List<string>{
+                        stTbl.GetString(i, 0),
+                        MainWindow.FormatCompactKeyCount(stTbl.GetLong(i, 1)),
+                        PerfMonitor.FormatBytes(stTbl.GetLong(i, 2)),
+                        PerfMonitor.FormatBytes(stTbl.GetLong(i, 3))
+                    });
+                }
+            }
+            snap.storageTable = storage;
+        } catch (Exception) {
+            snap.storageTable = DbResult.Empty();
+        }
+
+        // Tab 3: Top 等待事件统计 (sys.dm_os_wait_stats)
+        try {
+            snap.hotspotTable = await conn.QueryAsync(
+                "SELECT TOP 35 wait_type, waiting_tasks_count, wait_time_ms, signal_wait_time_ms "
+                + "FROM sys.dm_os_wait_stats WHERE waiting_tasks_count > 0 AND wait_type NOT LIKE '%SLEEP%' "
+                + "AND wait_type NOT LIKE 'XE_%' AND wait_type NOT LIKE 'BROKER_%' "
+                + "ORDER BY wait_time_ms DESC",
+                new DbParams());
+        } catch (Exception) {
+            snap.hotspotTable = DbResult.Empty();
+        }
+
+        // Tab 4: Top 高耗时 SQL (sys.dm_exec_query_stats)
+        try {
+            snap.serverSlowTable = await conn.QueryAsync(
+                "SELECT TOP 50 (qs.total_elapsed_time / qs.execution_count) / 1000 AS avg_ms, "
+                + "qs.total_elapsed_time / 1000 AS total_ms, qs.execution_count AS calls, "
+                + "(qs.total_worker_time / qs.execution_count) / 1000 AS avg_cpu_ms, "
+                + "qs.total_logical_reads / qs.execution_count AS avg_reads, st.text AS sql_text "
+                + "FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) st "
+                + "WHERE qs.execution_count > 0 ORDER BY (qs.total_elapsed_time / qs.execution_count) DESC",
+                new DbParams());
+            snap.serverSlowCount = (long)snap.serverSlowTable!.RowCount();
+        } catch (Exception) {
+            snap.serverSlowTable = DbResult.Empty();
+        }
+
+        snap.statusSummary = "会话 " + Convert.ToString(snap.activeConnections)
+            + " · 内存 " + snap.memoryOrSize
+            + " · 命中率 " + snap.CacheHitText()
+            + " · " + snap.throughputText;
+        return true;
+    }
+}

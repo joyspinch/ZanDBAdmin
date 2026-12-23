@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// 跨 11 引擎全维度性能监测、差值速率基线、确定性健康审计、透明 SVG 趋势线与巡检报告回归自检套件。
+public class SmokePerfMonitorVerify {
+    public static async bool RunAllAsync(string tmpDir) {
+        if (!SmokePerfMonitorVerify.VerifyRedisFullTelemetryParsers()) {
+            return false;
+        }
+        if (!SmokePerfMonitorVerify.VerifyMySqlAndFirebirdDeltaAdvisories()) {
+            return false;
+        }
+        if (!(await SmokePerfMonitorVerify.VerifyLiveSqliteAuditAndReportAsync(tmpDir))) {
+            return false;
+        }
+        return true;
+    }
+
+    static RedisReply MakeBulk(string s) {
+        RedisReply r = new RedisReply();
+        r.kind = RedisReply.BULK;
+        r.str = s;
+        r.len = s.Length;
+        return r;
+    }
+
+    static RedisReply MakeInt(long v) {
+        RedisReply r = new RedisReply();
+        r.kind = RedisReply.INT;
+        r.integer64 = v;
+        return r;
+    }
+
+    static bool VerifyRedisFullTelemetryParsers() {
+        string rawInfo =
+            "# Server\r\nredis_version:7.2.5\r\nuptime_in_seconds:172800\r\n"
+            + "# Clients\r\nconnected_clients:48\r\nmaxclients:10000\r\nblocked_clients:2\r\nrejected_connections:0\r\n"
+            + "# Memory\r\nused_memory:67108864\r\nused_memory_human:64.00M\r\nused_memory_rss:114085068\r\nused_memory_rss_human:108.80M\r\n"
+            + "mem_fragmentation_ratio:1.70\r\nmaxmemory:134217728\r\nmaxmemory_human:128.00M\r\nmaxmemory_policy:allkeys-lru\r\n"
+            + "# Stats\r\ninstantaneous_ops_per_sec:6420\r\ntotal_commands_processed:9500000\r\nkeyspace_hits:980000\r\nkeyspace_misses:20000\r\nevicted_keys:35\r\n"
+            + "instantaneous_input_kbps:128.5\r\ninstantaneous_output_kbps:512.4\r\n"
+            + "# Commandstats\r\ncmdstat_get:calls=800000,usec=1600000,usec_per_call=2.00,rejected_calls=0,failed_calls=0\r\n"
+            + "cmdstat_hgetall:calls=1200,usec=4800000,usec_per_call=4000.00,rejected_calls=0,failed_calls=1\r\n"
+            + "# Keyspace\r\ndb0:keys=1048576,expires=82400,avg_ttl=36000000\r\ndb2:keys=5000,expires=5000,avg_ttl=9000000\r\n";
+
+        Dictionary<string, string> info = PerfMonitor.ParseRedisInfoDict(rawInfo);
+
+        int blockedCli = 0;
+        long maxOmem = 0L;
+        string rawClients =
+            "id=101 addr=10.0.0.5:51234 laddr=10.0.0.1:6379 fd=12 name=order-worker age=3600 idle=0 flags=b db=2 sub=0 psub=0 multi=-1 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=1024 rbp=1024 obl=0 oll=0 omem=2048 tot-mem=24576 events=r cmd=blpop user=default\n"
+            + "id=102 addr=10.0.0.9:51999 fd=14 name=api-gw age=900 idle=3 flags=N db=0 omem=0 cmd=get user=default\n";
+        DbResult cliTbl = PerfMonitor.BuildRedisClientListTable(rawClients, out blockedCli, out maxOmem);
+        if (cliTbl.RowCount() != 2 || blockedCli != 1 || maxOmem != 2048L
+            || cliTbl.GetString(0, 0) != "101" || cliTbl.GetString(0, 4) != "db2" || cliTbl.GetString(0, 9) != "blpop") {
+            Console.WriteLine("FAIL: BuildRedisClientListTable parsing failed");
+            return false;
+        }
+
+        long totalKeys = 0L;
+        long totalExp = 0L;
+        int popDbs = 0;
+        DbResult ksTbl = PerfMonitor.BuildRedisKeyspaceStorageTable(info, 16, out totalKeys, out totalExp, out popDbs);
+        if (totalKeys != 1053576L || totalExp != 87400L || popDbs != 2 || ksTbl.RowCount() != 16
+            || ksTbl.GetString(0, 0) != "db0" || ksTbl.GetString(0, 1) != "1,048,576") {
+            Console.WriteLine("FAIL: BuildRedisKeyspaceStorageTable multi-DB stats mismatch");
+            return false;
+        }
+
+        string topCmd = "";
+        DbResult cmdTbl = PerfMonitor.BuildRedisCommandStatsTable(info, out topCmd);
+        if (cmdTbl.RowCount() != 2 || cmdTbl.GetString(0, 0) != "HGETALL" || topCmd.IndexOf("HGETALL", 0) < 0
+            || cmdTbl.GetString(0, 6).IndexOf("O(N)", 0) < 0) {
+            Console.WriteLine("FAIL: BuildRedisCommandStatsTable hotspot ordering or complexity hint failed");
+            return false;
+        }
+
+        RedisReply slowRoot = new RedisReply();
+        slowRoot.kind = RedisReply.ARRAY;
+        RedisReply entry1 = new RedisReply();
+        entry1.kind = RedisReply.ARRAY;
+        RedisReply args1 = new RedisReply();
+        args1.kind = RedisReply.ARRAY;
+        args1.items = new List<RedisReply>{
+            SmokePerfMonitorVerify.MakeBulk("HGETALL"),
+            SmokePerfMonitorVerify.MakeBulk("user:big:hash")
+        };
+        entry1.items = new List<RedisReply>{
+            SmokePerfMonitorVerify.MakeInt(88L),
+            SmokePerfMonitorVerify.MakeInt(1735000000L),
+            SmokePerfMonitorVerify.MakeInt(15420L),
+            args1,
+            SmokePerfMonitorVerify.MakeBulk("10.0.0.8:40111"),
+            SmokePerfMonitorVerify.MakeBulk("analytics-svc")
+        };
+        slowRoot.items = new List<RedisReply>{ entry1 };
+
+        DbResult slowTbl = PerfMonitor.BuildRedisSlowLogTable(slowRoot);
+        if (slowTbl.RowCount() != 1 || slowTbl.GetString(0, 0) != "88"
+            || slowTbl.GetString(0, 2) != "15.42" || slowTbl.GetString(0, 5) != "HGETALL user:big:hash") {
+            Console.WriteLine("FAIL: BuildRedisSlowLogTable failed");
+            return false;
+        }
+        return true;
+    }
+
+    static bool VerifyMySqlAndFirebirdDeltaAdvisories() {
+        PerfCounterBaseline baseRec = new PerfCounterBaseline();
+
+        // Tick 1 (t = 10,000 ms)
+        Dictionary<string, string> st1 = new Dictionary<string, string>();
+        st1["Threads_connected"] = "40";
+        st1["Threads_running"] = "3";
+        st1["Uptime"] = "1000";
+        st1["Queries"] = "10000";
+        st1["Innodb_buffer_pool_read_requests"] = "50000";
+        st1["Innodb_buffer_pool_reads"] = "500";
+        st1["Bytes_received"] = "1048576";
+        st1["Bytes_sent"] = "2097152";
+        Dictionary<string, string> vars = new Dictionary<string, string>();
+        vars["max_connections"] = "200";
+        vars["innodb_buffer_pool_size"] = "536870912";
+
+        PerfSnapshot s1 = new PerfSnapshot();
+        s1.collectedAtMs = 10000L;
+        PerfMonitor.PopulateMySqlMetricsFromMaps(st1, vars, s1, baseRec);
+        baseRec.collectedAtMs = s1.collectedAtMs;
+
+        // Tick 2 (t = 12,000 ms -> +2s, +840 Queries = 420.0 QPS, +10000 BP req / +50 reads = 99.5% realtime hit, 170/200 conns = 85% warn, 2 row lock waits = crit)
+        Dictionary<string, string> st2 = new Dictionary<string, string>();
+        st2["Threads_connected"] = "170";
+        st2["Threads_running"] = "12";
+        st2["Uptime"] = "1002";
+        st2["Queries"] = "10840";
+        st2["Innodb_buffer_pool_read_requests"] = "60000";
+        st2["Innodb_buffer_pool_reads"] = "550";
+        st2["Innodb_row_lock_current_waits"] = "2";
+        st2["Innodb_row_lock_waits"] = "9";
+        st2["Innodb_row_lock_time_avg"] = "620";
+        st2["Bytes_received"] = "1253376";
+        st2["Bytes_sent"] = "2506752";
+
+        PerfSnapshot s2 = new PerfSnapshot();
+        s2.collectedAtMs = 12000L;
+        PerfMonitor.PopulateMySqlMetricsFromMaps(st2, vars, s2, baseRec);
+        if (s2.connUsagePct != 85 || s2.opsPerSec < 419.5 || s2.opsPerSec > 420.5
+            || s2.realtimeHitRatePct < 99.4 || s2.healthLevel != PerfSnapshot.HealthCrit
+            || s2.advisories.Count < 2 || s2.metricsTable == null || s2.metricsTable!.RowCount() < 8) {
+            Console.WriteLine("FAIL: PopulateMySqlMetricsFromMaps delta QPS/hit-rate or health advisory failed");
+            return false;
+        }
+
+        // Firebird MON$ 页命中率与 OAT-OIT 事务差告警校验
+        PerfSnapshot fb = new PerfSnapshot();
+        PerfMonitor.PopulateFirebirdMetricsFromStats(
+            8192L, 1024L, 1000L, 35000L, 35010L, 1,
+            20000L, 400L, 1500L, 1800L,
+            500L, 45000L, 1200L, 300L, 50L, fb);
+        if (fb.memoryOrSize != "8.0 MB" || fb.CacheHitText() != "98.0%"
+            || fb.healthLevel < PerfSnapshot.HealthWarn || fb.advisories.Count == 0) {
+            Console.WriteLine("FAIL: PopulateFirebirdMetricsFromStats cache hit or OAT-OIT sweep advisory failed");
+            return false;
+        }
+        return true;
+    }
+
+    static async bool VerifyLiveSqliteAuditAndReportAsync(string tmpDir) {
+        ConnectionProfile prof = new ConnectionProfile();
+        prof.id = "smoke-perf-sqlite";
+        prof.name = "监控审计回归库";
+        prof.engine = EngineKind.SQLite;
+        prof.filePath = tmpDir + "/perf_audit.db";
+
+        SessionManager mgr = new SessionManager();
+        DbSession? sOpt = await mgr.OpenAndActivateAsync(prof);
+        if (sOpt == null || !sOpt!.IsConnected()) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: perf_audit sqlite open failed");
+            return false;
+        }
+        DbSession sess = sOpt!;
+        await sess.RunCommandAsync("CREATE TABLE parent_accounts (id INTEGER PRIMARY KEY, name TEXT);");
+        await sess.RunCommandAsync("CREATE TABLE child_events (id INTEGER PRIMARY KEY, account_id INTEGER REFERENCES parent_accounts(id), payload TEXT);");
+        await sess.RunCommandAsync("CREATE TABLE raw_keyless_audit (ts TEXT, detail TEXT);");
+        await SchemaIntrospector.RefreshCatalogAsync(sess);
+
+        PerfMonitor mon = new PerfMonitor();
+        mon.Record("SQLite", "SELECT * FROM child_events WHERE account_id = 7", 135L, 1, true);
+        PerfSnapshot snap1 = await mon.CollectAsync(sess);
+        PerfSnapshot snap2 = await mon.CollectAsync(sess);
+        List<PerfSamplePoint> hist = mon.GetHistorySnapshot(prof.id);
+
+        if (snap2.metricsTable == null || snap2.metricsTable!.RowCount() < 7
+            || snap2.storageTable == null || snap2.storageTable!.RowCount() != 3
+            || snap2.hotspotTable == null || snap2.hotspotTable!.RowCount() < 2
+            || snap2.trendTable == null || snap2.trendTable!.RowCount() != 2
+            || hist.Count != 2 || snap2.advisories.Count == 0) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: SQLite multi-tick PerfMonitor tables or schema health audit incomplete");
+            return false;
+        }
+
+        // 验证内存实时过滤不污染原表
+        DbResult filtered = PerfMonitor.FilterResultTable(snap2.hotspotTable, "缺少主键");
+        if (filtered.RowCount() != 1 || snap2.hotspotTable!.RowCount() < 2) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: PerfMonitor.FilterResultTable regression");
+            return false;
+        }
+
+        // 验证透明矢量 SVG Sparkline 严格满足 nanosvg 规范（含 <polygon>/<polyline>，无 <text>）
+        string svgUri = PerfMonitor.BuildSparklineSvgUri(new List<double>{ 120.0, 340.0, 280.0, 510.0 }, "#3B82F6");
+        if (!svgUri.StartsWith("data:image/svg+xml;utf8,<svg")
+            || svgUri.IndexOf("<polyline", 0) < 0 || svgUri.IndexOf("<polygon", 0) < 0
+            || svgUri.IndexOf("<text", 0) >= 0) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: BuildSparklineSvgUri violated nanosvg geometry contract");
+            return false;
+        }
+
+        string mdReport = PerfMonitor.ExportDiagnosticReportMarkdown(snap2, hist);
+        if (mdReport.IndexOf("# ZanDBAdmin 数据库性能巡检报告", 0) < 0
+            || mdReport.IndexOf("## 确定性健康审计发现", 0) < 0
+            || mdReport.IndexOf("## 核心运行指标", 0) < 0
+            || mdReport.IndexOf("## 最近采样趋势", 0) < 0) {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: ExportDiagnosticReportMarkdown missing required sections");
+            return false;
+        }
+
+        mgr.CloseAll();
+        return true;
+    }
+}

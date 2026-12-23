@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Zan.Data;
+using Zan.Data.Redis;
 using Zan.Data.Sqlite;
 using Zan.Data.MySql;
 using Zan.Data.Postgres;
@@ -290,14 +291,24 @@ public partial class DbSession {
             return QueryOutcome.Fail(cmd, "当前连接为只读模式，已拦截写操作", DateTime.GetCurrentUnixMilliseconds() - t0);
         }
 
+        QueryTabSlot prelimSlot = this.FindOrCreateSlotRecord(tabId);
+        prelimSlot.cancelRequested = false;
+
         QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        if (slot.cancelRequested) {
+            slot.isRunning = false;
+            return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
         if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
             return QueryOutcome.Fail(cmd, "无法建立独立查询连接", DateTime.GetCurrentUnixMilliseconds() - t0);
         }
 
-        slot.cancelRequested = false;
         slot.isRunning = true;
         try {
+            if (slot.cancelRequested) {
+                slot.isRunning = false;
+                return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
             if (DbSession.ExpectsResultSet(cmd)) {
                 DbResult res = await slot.sqlConn!.QueryAsync(cmd);
                 slot.isRunning = false;
@@ -308,6 +319,9 @@ public partial class DbSession {
             }
             int affected = await slot.sqlConn!.ExecuteAsync(cmd);
             slot.isRunning = false;
+            if (slot.cancelRequested) {
+                return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
             return QueryOutcome.Exec(cmd, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             slot.isRunning = false;
@@ -411,13 +425,7 @@ public partial class DbSession {
     // - 其余驱动：安全关闭该槽位独立 socket 连接以唤醒阻塞读取，下次执行自动透明重开。
     public async bool CancelTabQueryAsync(string tabId) {
         string key = (tabId != null && tabId.Length > 0) ? tabId : "default";
-        QueryTabSlot? slot = null;
-        lock (this.tabSlotsLock) {
-            if (this.tabSlots.ContainsKey(key)) {
-                slot = this.tabSlots[key];
-            }
-        }
-        if (slot == null) { return false; }
+        QueryTabSlot slot = this.FindOrCreateSlotRecord(key);
         slot.cancelRequested = true;
         if (!slot.isRunning || slot.sqlConn == null) {
             return true;
@@ -471,5 +479,148 @@ public partial class DbSession {
 
     public bool CancelTabQuerySync(string tabId) {
         return await this.CancelTabQueryAsync(tabId);
+    }
+
+    // 获取性能监测器专用的长驻独立 SQL 连接槽位（与主浏览连接及查询标签页事务严格物理隔离，会话关闭时随 CloseAllTabSlots 自动回收）。
+    public async IDbConnection? AcquireMonitorSqlConnectionAsync() {
+        if (!this.connected || EngineKind.IsRedis(this.profile.engine)) {
+            return null;
+        }
+        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync("__perf_monitor__");
+        if (slot.sqlConn != null && slot.sqlConn!.IsConnected()) {
+            return slot.sqlConn;
+        }
+        return this.sqlConn;
+    }
+
+    static string SanitizeNumericSessionId(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s.Length > 24) { return ""; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return ""; }
+        }
+        return s;
+    }
+
+    // 从性能监测面板安全终止指定后端会话或仅中断其正在运行的查询。
+    public async QueryOutcome KillBackendSessionAsync(string rawSessionId, bool queryOnly) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected()) {
+            return QueryOutcome.Fail("KILL", "当前数据库未连接", 0L);
+        }
+        if (this.profile.readOnly) {
+            return QueryOutcome.Fail("KILL", "当前连接处于只读保护模式，已拦截终止会话操作", 0L);
+        }
+        int kind = this.profile.engine;
+        if (EngineKind.IsRedis(kind)) {
+            string rid = DbSession.SanitizeNumericSessionId(rawSessionId);
+            if (rid.Length == 0) {
+                return QueryOutcome.Fail("CLIENT KILL", "无效的 Redis 客户端 ID", 0L);
+            }
+            List<string> args = new List<string>{ "CLIENT", "KILL", "ID", rid };
+            RedisReply? rep = await this.ExecRedisInDbAsync(this.profile.redisDb, args);
+            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+            if (rep == null || rep!.IsError()) {
+                return QueryOutcome.Fail("CLIENT KILL ID " + rid, rep != null ? rep!.AsString() : "Redis 未响应", dt);
+            }
+            return QueryOutcome.Exec("CLIENT KILL ID " + rid, (int)rep!.integer64, dt);
+        }
+
+        string sid = DbSession.SanitizeNumericSessionId(rawSessionId);
+        if (sid.Length == 0) {
+            return QueryOutcome.Fail("KILL", "无效的后端会话 ID: " + (rawSessionId != null ? rawSessionId : ""), 0L);
+        }
+
+        IDbConnection? conn = await this.AcquireMonitorSqlConnectionAsync();
+        if (conn == null || !conn!.IsConnected()) {
+            return QueryOutcome.Fail("KILL", "监控控制连接不可用", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+
+        string sql = "";
+        try {
+            if (EngineKind.IsMySqlFamily(kind)) {
+                sql = (queryOnly ? "KILL QUERY " : "KILL ") + sid;
+                await conn!.ExecuteAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (EngineKind.IsPgFamily(kind)) {
+                sql = queryOnly
+                    ? ("SELECT pg_cancel_backend(" + sid + ")")
+                    : ("SELECT pg_terminate_backend(" + sid + ")");
+                await conn!.QueryAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (kind == EngineKind.SqlServer) {
+                sql = "KILL " + sid;
+                await conn!.ExecuteAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (kind == EngineKind.Firebird) {
+                sql = queryOnly
+                    ? ("DELETE FROM MON$STATEMENTS WHERE MON$ATTACHMENT_ID = " + sid)
+                    : ("DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = " + sid);
+                int aff = await conn!.ExecuteAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, aff, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (kind == EngineKind.TDengine) {
+                sql = (queryOnly ? "KILL QUERY " : "KILL CONNECTION ") + sid;
+                await conn!.ExecuteAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            return QueryOutcome.Fail("KILL", "当前数据库引擎不支持远程终止外部会话", DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public QueryOutcome KillBackendSessionSync(string rawSessionId, bool queryOnly) {
+        return await this.KillBackendSessionAsync(rawSessionId, queryOnly);
+    }
+
+    // 重置服务端慢查询统计日志（Redis SLOWLOG RESET / MySQL performance_schema / PG pg_stat_statements_reset）。
+    public async QueryOutcome ResetServerSlowLogAsync() {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected()) {
+            return QueryOutcome.Fail("RESET SLOWLOG", "当前数据库未连接", 0L);
+        }
+        if (this.profile.readOnly) {
+            return QueryOutcome.Fail("RESET SLOWLOG", "当前连接处于只读保护模式，已拦截重置慢日志操作", 0L);
+        }
+        int kind = this.profile.engine;
+        if (EngineKind.IsRedis(kind)) {
+            List<string> args = new List<string>{ "SLOWLOG", "RESET" };
+            RedisReply? rep = await this.ExecRedisInDbAsync(this.profile.redisDb, args);
+            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+            if (rep == null || rep!.IsError()) {
+                return QueryOutcome.Fail("SLOWLOG RESET", rep != null ? rep!.AsString() : "Redis 未响应", dt);
+            }
+            return QueryOutcome.Exec("SLOWLOG RESET", 1, dt);
+        }
+
+        IDbConnection? conn = await this.AcquireMonitorSqlConnectionAsync();
+        if (conn == null || !conn!.IsConnected()) {
+            return QueryOutcome.Fail("RESET SLOWLOG", "监控连接不可用", DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+        try {
+            if (EngineKind.IsMySqlFamily(kind)) {
+                string sql = "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest";
+                await conn!.ExecuteAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (EngineKind.IsPgFamily(kind)) {
+                string sql = "SELECT pg_stat_statements_reset()";
+                await conn!.QueryAsync(sql, new DbParams());
+                return QueryOutcome.Exec(sql, 1, DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            return QueryOutcome.Fail("RESET SLOWLOG", "该数据库引擎不支持在线清空服务端慢查询摘要", DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("RESET SLOWLOG", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+    }
+
+    public QueryOutcome ResetServerSlowLogSync() {
+        return await this.ResetServerSlowLogAsync();
     }
 }

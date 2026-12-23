@@ -5,6 +5,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ZAN_LANG_DIR="${ZAN_LANG_DIR:-$ROOT/../zan-lang}"
 ZANC="${ZANC:-$ZAN_LANG_DIR/build/zanc}"
 PKG_DIR="${PKG_DIR:-${ZAN_PKG_DIR:-$ROOT/../zan-packages-split}}"
+PKG_ARGS=()
+if [[ ! -d "$ZAN_LANG_DIR/packages/Zan.Data" ]]; then
+  PKG_ARGS=(--pkg-dir "$PKG_DIR")
+fi
 PIPELINE="$ZAN_LANG_DIR/scripts/zan_release_pipeline.py"
 VERSION="${VERSION:-0.2.0}"
 DIST="$ROOT/dist"
@@ -68,7 +72,7 @@ build_macos_arm64() {
     --entry "$ROOT/src/Program.zan" \
     --target macos-arm64 \
     --auto-stdlib \
-    --pkg-dir "$PKG_DIR" \
+    ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     --publish \
     "$OPT_FLAG" \
     --strip \
@@ -140,7 +144,7 @@ build_win_x64() {
     --icon "$ROOT/assets/ZanDBAdmin.ico" \
     --link-obj "$shim_obj" \
     --auto-stdlib \
-    --pkg-dir "$PKG_DIR" \
+    ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     --publish \
     "$OPT_FLAG" \
     --strip \

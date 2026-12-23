@@ -5,6 +5,10 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ZAN_LANG_DIR="${ZAN_LANG_DIR:-$ROOT_DIR/../zan-lang}"
 ZANC="${ZANC:-$ZAN_LANG_DIR/build/zanc}"
 PKG_DIR="${PKG_DIR:-${ZAN_PKG_DIR:-$ROOT_DIR/../zan-packages-split}}"
+PKG_ARGS=()
+if [ ! -d "$ZAN_LANG_DIR/packages/Zan.Data" ]; then
+    PKG_ARGS=(--pkg-dir "$PKG_DIR")
+fi
 OUT_DIR="$ROOT_DIR/build"
 
 LLVM_LIB=""
@@ -59,8 +63,8 @@ while IFS= read -r f; do
     fi
 done < <(find "$ROOT_DIR/src" -name "*.zan" | sort)
 
-"$ZANC" "${ALL_SRC[@]}" --auto-stdlib --pkg-dir "$PKG_DIR" --publish --check-only -ferror-limit=0
-"$ZANC" "${LIB_SRC[@]}" "$ROOT_DIR/tests/test_security_commercial.zan" --auto-stdlib --pkg-dir "$PKG_DIR" --publish --check-only -ferror-limit=0
+"$ZANC" "${ALL_SRC[@]}" --auto-stdlib ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} --publish --check-only -ferror-limit=0
+"$ZANC" "${LIB_SRC[@]}" "$ROOT_DIR/tests/test_security_commercial.zan" --auto-stdlib ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} --publish --check-only -ferror-limit=0
 echo "[STRICT_NULL_OK] src + tests passed --publish --check-only with 0 errors"
 
 echo "=== [3/5] Build & Core Engine Smoke Suite (--smoke + ARC leak check) ==="
@@ -78,7 +82,7 @@ fi
 
 echo "=== [4/5] Security, Keychain, RS256 License, AppUpdate & CrashDiagnostics Suite ==="
 "$ZANC" "${LIB_SRC[@]}" "$ROOT_DIR/tests/test_security_commercial.zan" \
-    --auto-stdlib --pkg-dir "$PKG_DIR" --publish \
+    --auto-stdlib ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} --publish \
     -o "$OUT_DIR/test_security_commercial"
 SEC_OUT="$("$OUT_DIR/test_security_commercial" 2>&1)"
 echo "$SEC_OUT"
@@ -109,7 +113,7 @@ if [ -f "$UI_TMP/out/results.log" ] && grep -q "DONE pass=0 fail=0 command_error
     python3 - "$UI_TMP/out/tree.json" << 'PYTREE'
 import sys
 tree_text = open(sys.argv[1], encoding="utf-8").read()
-for expected in ("4 表 · 1 视图", "users", "orders"):
+for expected in ("4 表 · 1 视图", "users", "orders", "核心指标", "活跃会话与锁", "库表与空间分布", "热点统计与等待", "服务端慢查询", "实时趋势与本地剖析", "导出报告"):
     if expected not in tree_text:
         print(f"[FAIL] GUI semantic tree missing expected background-loaded state: {expected}", file=sys.stderr)
         sys.exit(1)
