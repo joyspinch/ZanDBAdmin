@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compliance-and-hygiene:
+    name: Open-Source Compliance & Code Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ZanDBAdmin
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Legal, Privacy, Keychain & Zero-Plaintext Compliance
+        run: python3 scripts/verify_compliance.py
+
+      - name: Verify File Line Budget (<= 1200 lines) & Zero Substring(i, 1) Anti-Patterns
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad_sub = re.compile(r"\.Substring\([^,]+,\s*1\)")
+          errors = []
+          for p in sorted(pathlib.Path("src").rglob("*.zan")) + sorted(pathlib.Path("tests").rglob("*.zan")):
+              text = p.read_text(encoding="utf-8")
+              lines = text.splitlines()
+              if len(lines) > 1200:
+                  errors.append(f"{p}: {len(lines)} lines exceeds 1200-line budget")
+              for idx, line in enumerate(lines, 1):
+                  if bad_sub.search(line):
+                      errors.append(f"{p}:{idx}: forbidden per-char Substring(..., 1): {line.strip()}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene check passed across all .zan sources.")
+          PY
+
+  build-and-smoke-macos:
+    name: Build & Headless Smoke (macOS arm64)
+    runs-on: macos-14
+    needs: compliance-and-hygiene
+    # 当仓库配置了 ZAN_SDK_REPO / ZAN_TOOLCHAIN_URL 或自托管 Zan SDK 环境时自动执行全量编译与无头冒烟测试
+    if: ${{ vars.ZAN_CI_SDK_ENABLED == 'true' || secrets.ZAN_SDK_TOKEN != '' }}
+    steps:
+      - name: Checkout ZanDBAdmin
+        uses: actions/checkout@v4
+        with:
+          path: ZanDBAdmin
+
+      - name: Checkout Zan SDK
+        if: ${{ secrets.ZAN_SDK_TOKEN != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.ZAN_SDK_REPO || 'joyspinch/zan-lang' }}
+          token: ${{ secrets.ZAN_SDK_TOKEN }}
+          path: zan-lang
+
+      - name: Install LLVM & Build Dependencies
+        run: |
+          brew install llvm lld cmake ninja sqlite
+
+      - name: Build Zan Compiler Toolchain
+        if: ${{ hashFiles('zan-lang/CMakeLists.txt') != '' }}
+        run: |
+          cmake -S zan-lang -B zan-lang/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build zan-lang/build --target zanc
+
+      - name: Build ZanDBAdmin & Run Smoke + Security/Updater Verification
+        working-directory: ZanDBAdmin
+        run: |
+          bash scripts/build.sh
+          ./build/ZanDBAdmin --smoke

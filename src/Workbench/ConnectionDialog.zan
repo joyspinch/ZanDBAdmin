@@ -8,8 +8,8 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // 新建/编辑数据库连接对话框：
-// - 支持一行 URL 连接串智能解析填入（mysql://、postgresql://、redis://、sqlserver://、sqlite://）与一键复制为 URL；
-// - FormGroup 自动左对齐 + 密码掩码 + 11 种引擎动态字段 + 异步测试连接。
+// - 支持一行 URL 连接串智能解析填入（zandb://、zandb-server://、mysql://、postgresql://、redis://、sqlserver://、sqlite://）与一键复制为 URL；
+// - FormGroup 自动左对齐 + 密码掩码 + 13 种引擎（含 ZanDB 本地多模库 .zdb/.zkey 与 ZanDB Server 远程服务）动态字段 + 异步测试连接。
 [ThreadSafe]
 public class ConnectionDialog {
     App app;
@@ -28,6 +28,7 @@ public class ConnectionDialog {
     Input? portInput = null;
     Input? dbInput = null;
     Input? userInput = null;
+    Label? passInlineLabel = null;
     Input? passInput = null;
     Input? fileInput = null;
     Input? odbcInput = null;
@@ -65,7 +66,7 @@ public class ConnectionDialog {
         p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
         p.name = "";
         p.groupName = (groupName != null && groupName.Trim().Length > 0) ? groupName.Trim() : "默认分组";
-        p.engine = EngineKind.MySQL;
+        p.engine = EngineKind.ZanDB;
         p.host = "127.0.0.1";
         p.port = EngineKind.DefaultPort(p.engine);
         p.user = EngineKind.DefaultUser(p.engine);
@@ -97,7 +98,7 @@ public class ConnectionDialog {
         // URL 连接串一键智能解析栏（对标 TablePlus / DataGrip 从环境变量或云控制台一键导入）
         Flex uriBar = Flex.Row().AlignCenter();
         uriBar.AddClass("db-subbar");
-        this.uriImportInput = new Input("粘贴 URL 一键解析（如 mysql://user:pwd@127.0.0.1:3306/db 或 redis://host:6379/0）");
+        this.uriImportInput = new Input("粘贴 URL 一键解析（如 zandb:///path/app.zdb、zandb-server://client:token@host:19740 或 mysql://...）");
         this.uriImportInput!.Clearable = true;
         this.uriImportInput!.Grow();
         this.uriImportInput!.Submit.Add(() => { this.ApplyUriText(this.uriImportInput!.GetText()); });
@@ -146,7 +147,7 @@ public class ConnectionDialog {
 
         Flex nameGroupBox = Flex.Row().AlignCenter();
         nameGroupBox.AddClass("db-bar");
-        this.nameInput = new Input("留空按 库名@主机 自动命名");
+        this.nameInput = new Input("留空按 文件名 / 库名@主机 自动命名");
         this.nameInput!.SetText(this.editing!.name);
         this.nameInput!.Grow();
         Label grpLbl = new Label("分组");
@@ -162,7 +163,7 @@ public class ConnectionDialog {
 
         Flex fileRowBox = Flex.Row().AlignCenter();
         fileRowBox.AddClass("db-subbar");
-        this.fileInput = new Input("/path/to/database.db 或 :memory:");
+        this.fileInput = new Input("/path/to/app.zdb 或 /path/to/database.db");
         this.fileInput!.SetText(this.editing!.filePath);
         this.fileInput!.Grow();
         Button btnPickFile = new Button("浏览...").Secondary().Small();
@@ -210,15 +211,15 @@ public class ConnectionDialog {
         this.userInput = new Input("用户名");
         this.userInput!.SetText(this.editing!.user);
         this.userInput!.Grow();
-        Label passLbl = new Label("密码");
-        passLbl.AddClass("db-muted");
-        passLbl.AddClass("db-no-shrink");
+        this.passInlineLabel = new Label("密码");
+        this.passInlineLabel!.AddClass("db-muted");
+        this.passInlineLabel!.AddClass("db-no-shrink");
         this.passInput = new Input("密码");
         this.passInput!.password = true;
         this.passInput!.SetText(this.editing!.password);
         this.passInput!.Grow();
         authBox.Add(this.userInput);
-        authBox.Add(passLbl);
+        authBox.Add(this.passInlineLabel);
         authBox.Add(this.passInput);
         this.rowUser = fg.Add("认证凭据", authBox);
 
@@ -290,11 +291,16 @@ public class ConnectionDialog {
             this.app.RequestRedraw();
             return;
         }
+        int kind = this.CurrentEngineKind();
+        bool isZdb = kind == EngineKind.ZanDB;
         FileDialogOptions opts = new FileDialogOptions();
-        opts.Title = createNew ? "新建本地数据库文件" : "选择本地数据库文件";
+        opts.Title = createNew
+            ? (isZdb ? "新建本地 ZanDB 多模数据库 (.zdb)" : "新建本地数据库文件")
+            : (isZdb ? "选择本地 ZanDB 多模数据库 (.zdb)" : "选择本地数据库文件");
         opts.Owner = this.app != null ? this.app.WindowHandle() : (nint)0;
-        if (createNew) { opts.DefaultName = "database.db"; }
-        FileDialogFilter fDb = new FileDialogFilter("数据库文件 (*.db, *.sqlite, *.sqlite3, *.fdb)");
+        if (createNew) { opts.DefaultName = isZdb ? "app_data.zdb" : "database.db"; }
+        FileDialogFilter fDb = new FileDialogFilter("ZanDB / 本地数据库 (*.zdb, *.db, *.sqlite, *.sqlite3, *.fdb)");
+        fDb.Add("zdb");
         fDb.Add("db");
         fDb.Add("sqlite");
         fDb.Add("sqlite3");
@@ -359,7 +365,7 @@ public class ConnectionDialog {
         if (idx >= 0 && idx < this.engineIds.Count) {
             return this.engineIds[idx];
         }
-        return EngineKind.SQLite;
+        return EngineKind.ZanDB;
     }
 
     void OnEngineChanged() {
@@ -395,6 +401,8 @@ public class ConnectionDialog {
 
     void SyncFieldVisibility(int kind) {
         bool isFile = EngineKind.IsFileBased(kind);
+        bool isZdbLocal = EngineKind.IsZanDbLocal(kind);
+        bool isZdbSrv = EngineKind.IsZanDbServer(kind);
         bool isOdbc = EngineKind.IsOdbc(kind);
         bool isRedis = EngineKind.IsRedis(kind);
         bool isTcp = !isFile && !isOdbc;
@@ -402,11 +410,36 @@ public class ConnectionDialog {
         this.rowFile!.SetShown(isFile);
         this.rowOdbc!.SetShown(isOdbc);
         this.rowHost!.SetShown(isTcp);
-        this.rowDb!.SetShown(isTcp && !isRedis);
+        this.rowDb!.SetShown(isTcp && !isRedis && !isZdbSrv);
         this.rowRedisDb!.SetShown(isRedis);
-        this.rowUser!.SetShown(isTcp);
+        this.rowUser!.SetShown(isTcp || isZdbLocal);
+
+        if (this.fileInput != null) {
+            this.fileInput!.hint = isZdbLocal
+                ? "/path/to/app.zdb（不存在时自动创建多模库）"
+                : "/path/to/database.db 或 :memory:";
+        }
+        if (this.userInput != null) {
+            this.userInput!.SetShown(!isZdbLocal);
+            this.userInput!.hint = isZdbSrv ? "Client ID（如 zandbadmin）" : "用户名";
+        }
+        if (this.passInlineLabel != null) {
+            this.passInlineLabel!.Text = isZdbLocal
+                ? "加密口令 (.zkey，未加密留空)"
+                : (isZdbSrv ? "Token" : "密码");
+        }
+        if (this.passInput != null) {
+            this.passInput!.hint = isZdbLocal
+                ? "AES-256 页级加密口令（可选）"
+                : (isZdbSrv ? "访问令牌 Token（16~512 字符）" : "密码");
+        }
         if (this.tlsCheck != null) {
-            this.tlsCheck!.SetShown(isTcp);
+            this.tlsCheck!.SetShown(isTcp && !isZdbSrv);
+        }
+        if (this.readOnlyCheck != null) {
+            this.readOnlyCheck!.SetLabel(isZdbLocal
+                ? "只读无锁并发打开 (OpenReadOnly · 不抢写进程 .lock)"
+                : "只读保护模式（拦截写语句）");
         }
         if (this.rowKeepAlive != null) {
             this.rowKeepAlive!.SetShown(!isFile);
@@ -428,6 +461,9 @@ public class ConnectionDialog {
         }
         p.database = this.dbInput!.GetText().Trim();
         p.user = this.userInput!.GetText().Trim();
+        if (EngineKind.IsZanDbServer(p.engine) && p.user.Length == 0) {
+            p.user = "zandbadmin";
+        }
         p.password = this.passInput!.GetText();
         p.filePath = this.fileInput!.GetText().Trim();
         p.odbcConnStr = this.odbcInput!.GetText().Trim();

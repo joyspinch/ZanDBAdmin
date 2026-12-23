@@ -1,0 +1,788 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading.Tasks;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+using Zan.Keychain;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 全链路无头冒烟回归套件（仅在开发/CI 测试态 -D ZANDBADMIN_SMOKE 下编译链入，不进入生产发布单文件二进制）。
+public class SmokeRunner {
+    public static int RunSmokeCheck() {
+        string tmpDir = "/tmp/zandbadmin_smoke_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        Directory.CreateDirectoryRecursive(tmpDir);
+
+        // 0. 数据库连接 URL / URI 确定性解析、凭据 AES-256-GCM 零明文保险箱与 Keychain 认证验证
+        ConnectionProfile parsedPg = new ConnectionProfile();
+        string uriErr = "";
+        bool pgOk = ConnectionUriParser.TryParseUri(
+            "postgresql://db_admin:s3cr%40t@pg.internal:5433/commerce_prod?sslmode=require&readonly=true",
+            parsedPg, out uriErr);
+        if (!pgOk || parsedPg.engine != EngineKind.PostgreSQL || parsedPg.host != "pg.internal"
+            || parsedPg.port != 5433 || parsedPg.user != "db_admin" || parsedPg.password != "s3cr@t"
+            || parsedPg.database != "commerce_prod" || !parsedPg.useTls || !parsedPg.readOnly) {
+            Console.WriteLine("FAIL: ConnectionUriParser PG parse failed: " + uriErr);
+            return 1;
+        }
+        string exportedSafeUri = ConnectionUriParser.ToUri(parsedPg, false);
+        if (exportedSafeUri.IndexOf("s3cr", 0) >= 0 || exportedSafeUri.IndexOf("postgres://db_admin@pg.internal:5433/commerce_prod", 0) < 0) {
+            Console.WriteLine("FAIL: ConnectionUriParser safe export leaked password or malformed: " + exportedSafeUri);
+            return 1;
+        }
+        if (BrowseTabModel.ShortConnTag("示例电商库") != "示例电商库"
+            || BrowseTabModel.TruncateUtf8("PG生产订单主库集群A", 13, "…") != "PG生产订…"
+            || BrowseTabModel.TruncateUtf8("PG生产订单主库集群A", 14, "…") != "PG生产订单…") {
+            Console.WriteLine("FAIL: BrowseTabModel.TruncateUtf8 broke UTF-8 multi-byte boundary");
+            return 1;
+        }
+
+        // 0.1 CredentialVault AES-256-GCM 认证加密、防篡改拒绝、跨连接 AAD 绑定及磁盘零明文核验
+        string vaultDir = tmpDir + "/vault_test";
+        Keychain memKc = Keychain.CreateInMemory();
+        ConnectionStore secStore = new ConnectionStore(vaultDir).WithKeychain(memKc);
+        parsedPg.id = "prod-pg-001";
+        parsedPg.name = "生产主库 PG";
+        parsedPg.colorTag = "prod";
+        parsedPg.password = "UltraSecret#Prod!2026";
+        List<ConnectionProfile> savedConns = new List<ConnectionProfile>();
+        savedConns.Add(parsedPg);
+        secStore.SaveConnections(savedConns);
+
+        string diskConnJson = File.ReadAllText(secStore.connectionsPath);
+        if (diskConnJson.IndexOf("UltraSecret", 0) >= 0 || diskConnJson.IndexOf("\"password\":", 0) >= 0
+            || diskConnJson.IndexOf("gcm1:", 0) < 0) {
+            Console.WriteLine("FAIL: connections.json leaked plaintext password or missing gcm1 cipher: " + diskConnJson);
+            return 1;
+        }
+        // 验证在全新进程（无内存 Keychain 缓存，仅凭 Zan.Keychain 受保护主密钥 + gcm1 密文，零明文 .vault.key）精确解密还原
+        ConnectionStore reloadDiskOnly = new ConnectionStore(vaultDir);
+        List<ConnectionProfile> loadedConns = reloadDiskOnly.LoadConnections();
+        if (loadedConns.Count != 1 || loadedConns[0].password != "UltraSecret#Prod!2026"
+            || !SqlSafetyGuard.IsProd(loadedConns[0])) {
+            Console.WriteLine("FAIL: CredentialVault disk AES-256-GCM round-trip failed");
+            return 1;
+        }
+        // 验证 AAD 跨连接移植或篡改字节必须常数时间认证失败
+        string rawSeal = reloadDiskOnly.vault.SealSecret("conn-A", "MySecretPwd");
+        bool wrongAadOk = true;
+        string wrongAadPlain = reloadDiskOnly.vault.UnsealSecret("conn-B", rawSeal, out wrongAadOk);
+        if (wrongAadOk || wrongAadPlain.Length != 0) {
+            Console.WriteLine("FAIL: CredentialVault did not reject cross-profile AAD substitution");
+            return 1;
+        }
+        // 验证旧版明文 password 自动升级迁移为加密密文
+        string migDir = tmpDir + "/legacy_mig";
+        Directory.CreateDirectoryRecursive(migDir);
+        File.WriteAllText(migDir + "/connections.json",
+            "{\"connections\":[{\"id\":\"leg-1\",\"name\":\"LegacyMySQL\",\"engine\":\"mysql\",\"host\":\"127.0.0.1\",\"port\":3306,\"user\":\"root\",\"password\":\"LegacyPlain123\"}]}");
+        ConnectionStore migStore = new ConnectionStore(migDir);
+        List<ConnectionProfile> migLoaded = migStore.LoadConnections();
+        string afterMigJson = File.ReadAllText(migStore.connectionsPath);
+        if (migLoaded.Count != 1 || migLoaded[0].password != "LegacyPlain123"
+            || afterMigJson.IndexOf("LegacyPlain123", 0) >= 0 || afterMigJson.IndexOf("gcm1:", 0) < 0) {
+            Console.WriteLine("FAIL: Legacy plaintext password auto-migration failed");
+            return 1;
+        }
+
+        // 0.2 SqlSafetyGuard 高危词法预拦截器（精确跳过注释与字符串字面量内的伪 WHERE）
+        SqlRiskAssessment rUnsafeDel = SqlSafetyGuard.AssessSql("DELETE FROM orders /* WHERE id = 1 */;", false);
+        SqlRiskAssessment rFakeStrWhere = SqlSafetyGuard.AssessSql("UPDATE users SET note = 'WHERE id = 1';", false);
+        SqlRiskAssessment rSafeUpd = SqlSafetyGuard.AssessSql("UPDATE users SET tier = 'vip' WHERE id = 1;", false);
+        SqlRiskAssessment rDevDropTbl = SqlSafetyGuard.AssessSql("DROP TABLE temp_scratch;", false);
+        SqlRiskAssessment rProdDropTbl = SqlSafetyGuard.AssessSql("DROP TABLE orders;", true);
+        SqlRiskAssessment rAnyDropDb = SqlSafetyGuard.AssessSql("DROP DATABASE commerce;", false);
+        SqlRiskAssessment rPgDollarFakeWhere = SqlSafetyGuard.AssessSql("UPDATE users SET bio = $tag$ WHERE id = 1 $tag$;", false);
+        SqlRiskAssessment rProdReplace = SqlSafetyGuard.AssessSql("REPLACE INTO users (id, username) VALUES (1, 'a');", true);
+        SqlRiskAssessment rRedisFlush = SqlSafetyGuard.AssessRedisCommand("FLUSHALL", false);
+        SqlRiskAssessment rRedisProdKeys = SqlSafetyGuard.AssessRedisCommand("KEYS *", true);
+        SqlRiskAssessment rRedisDevKeys = SqlSafetyGuard.AssessRedisCommand("KEYS *", false);
+        SqlRiskAssessment rRedisSafeScan = SqlSafetyGuard.AssessRedisCommand("SCAN 0 MATCH user:* COUNT 50", true);
+        if (!rUnsafeDel.RequiresConfirmation() || !rFakeStrWhere.RequiresConfirmation()
+            || rSafeUpd.RequiresConfirmation() || rDevDropTbl.RequiresConfirmation()
+            || !rProdDropTbl.RequiresConfirmation() || !rAnyDropDb.RequiresConfirmation()
+            || !rPgDollarFakeWhere.RequiresConfirmation() || !rProdReplace.RequiresConfirmation()
+            || !rRedisFlush.RequiresConfirmation() || !rRedisProdKeys.RequiresConfirmation()
+            || rRedisDevKeys.RequiresConfirmation() || rRedisSafeScan.RequiresConfirmation()) {
+            Console.WriteLine("FAIL: SqlSafetyGuard SQL/PG-dollar/Redis risk analyzer produced unexpected decision");
+            return 1;
+        }
+
+        // 1. 多库并发管理（SessionManager 同时保持源库 + 目标库两个活跃连接）
+        SessionManager mgr = new SessionManager();
+        ConnectionProfile srcProf = SampleDatabase.CreateDefaultProfile(tmpDir);
+        ConnectionProfile dstProf = new ConnectionProfile();
+        dstProf.id = "smoke-target-sqlite";
+        dstProf.name = "目标迁移库";
+        dstProf.engine = EngineKind.SQLite;
+        dstProf.filePath = tmpDir + "/target_migrated.db";
+
+        DbSession? srcOpt = await mgr.OpenAndActivateAsync(srcProf);
+        DbSession? dstOpt = await mgr.OpenAndActivateAsync(dstProf);
+        if (srcOpt == null || !srcOpt.IsConnected() || dstOpt == null || !dstOpt.IsConnected() || mgr.ConnectedCount() != 2) {
+            Console.WriteLine("FAIL: SessionManager expected 2 active sessions");
+            mgr.CloseAll();
+            return 1;
+        }
+        DbSession src = srcOpt;
+        DbSession dst = dstOpt;
+        mgr.SetActive(srcProf.id);
+        SchemaCatalog cat = src.catalog;
+        if (cat.tables.Count < 4 || cat.views.Count < 1) {
+            Console.WriteLine("FAIL: expected >=4 tables and >=1 view");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 1.1 外键关联跨表跳转目标推导验证（orders.user_id -> users, order_items.product_id -> products）
+        string fkUsers = MainWindow.ResolveForeignKeyTargetTable(src, "orders", "user_id");
+        string fkProducts = MainWindow.ResolveForeignKeyTargetTable(src, "order_items", "product_id");
+        if (fkUsers != "users" || fkProducts != "products") {
+            Console.WriteLine("FAIL: ResolveForeignKeyTargetTable expected users/products, got " + fkUsers + "/" + fkProducts);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 2. 真实 SQL JOIN + 服务端 ORDER BY 排序分页 + 多语句批量执行（多结果集收集）
+        QueryOutcome qo = await src.RunCommandAsync(
+            "SELECT o.order_no, u.username, o.status, o.total_cents FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.id");
+        if (!qo.ok || qo.result == null || qo.result!.RowCount() != 5) {
+            Console.WriteLine("FAIL: join query expected 5 rows");
+            mgr.CloseAll();
+            return 1;
+        }
+        QueryOutcome sortedDesc = await src.BrowseTableSortedAsync("orders", "", "total_cents", true, 2, 0);
+        QueryOutcome sortedAsc = await src.BrowseTableSortedAsync("orders", "", "total_cents", false, 2, 0);
+        if (!sortedDesc.ok || !sortedAsc.ok || sortedDesc.result == null || sortedAsc.result == null) {
+            Console.WriteLine("FAIL: BrowseTableSortedAsync failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        int topCents = Convert.ToInt(sortedDesc.result!.GetString(0, sortedDesc.result!.GetColumnIndex("total_cents")));
+        int lowCents = Convert.ToInt(sortedAsc.result!.GetString(0, sortedAsc.result!.GetColumnIndex("total_cents")));
+        if (topCents <= lowCents) {
+            Console.WriteLine("FAIL: BrowseTableSortedAsync DESC vs ASC ordering mismatch");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        List<string> splitStmts = SqlFormatter.SplitStatements(
+            "-- comment with ; inside\nSELECT COUNT(*) AS c FROM users; SELECT order_no FROM orders WHERE status = 'paid';");
+        if (splitStmts.Count != 2) {
+            Console.WriteLine("FAIL: SqlFormatter.SplitStatements expected 2 statements, got " + Convert.ToString(splitStmts.Count));
+            mgr.CloseAll();
+            return 1;
+        }
+        BatchQueryOutcome batchOut = await src.RunBatchAsync(splitStmts);
+        if (!batchOut.ok || batchOut.succeededStatements != 2 || batchOut.resultTables.Count != 3) {
+            Console.WriteLine("FAIL: DbSession.RunBatchAsync expected 2 result sets + 1 summary table");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 2.1 页签独立物理连接与事务隔离：qtab-1 开启事务并插入未提交行时，主浏览连接与 qtab-2 均严格不可见脏数据，且回滚互不干扰
+        long usersBaseCount = await CrudEngine.CountRowsAsync(src, "users", "");
+        QueryOutcome tab1Beg = await src.TabBeginTxAsync("qtab-1");
+        if (!tab1Beg.ok || !src.IsTabInTransaction("qtab-1") || src.IsTabInTransaction("qtab-2") || src.inTransaction) {
+            Console.WriteLine("FAIL: TabBeginTxAsync failed to isolate transaction state");
+            mgr.CloseAll();
+            return 1;
+        }
+        QueryOutcome tab1Ins = await src.RunTabCommandAsync("qtab-1",
+            "INSERT INTO users (username, email, city, tier, created_at) VALUES ('tab1_isolated', 'iso@zan.dev', 'Suzhou', 'pro', '2026-12-21 12:00:00')");
+        QueryOutcome tab1See = await src.RunTabCommandAsync("qtab-1", "SELECT COUNT(*) FROM users");
+        long browseCountDuringTab1Tx = await CrudEngine.CountRowsAsync(src, "users", "");
+        QueryOutcome tab2See = await src.RunTabCommandAsync("qtab-2", "SELECT COUNT(*) FROM users");
+        QueryOutcome tab1Rb = await src.TabRollbackTxAsync("qtab-1");
+        if (!tab1Ins.ok || !tab1Rb.ok || src.IsTabInTransaction("qtab-1")
+            || tab1See.result!.GetLong(0, 0) != usersBaseCount + 1L
+            || browseCountDuringTab1Tx != usersBaseCount
+            || tab2See.result!.GetLong(0, 0) != usersBaseCount) {
+            Console.WriteLine("FAIL: Per-tab physical connection transaction isolation failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 2.2 慢查询并发实时中断（sqlite3_interrupt）+ 主浏览连接空闲断线自动透明重连验证
+        string heavySql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt;";
+        Task cancelTimer = Task.Run(() => {
+            int waited = 0;
+            while (!src.IsTabRunning("qtab-cancel") && waited < 2500) {
+                System.Threading.Thread.Sleep(5);
+                waited = waited + 5;
+            }
+            System.Threading.Thread.Sleep(25);
+            src.CancelTabQuerySync("qtab-cancel");
+        });
+        long tCancel0 = DateTime.GetCurrentUnixMilliseconds();
+        QueryOutcome cancelledOut = await src.RunTabCommandAsync("qtab-cancel", heavySql);
+        long cancelElapsed = DateTime.GetCurrentUnixMilliseconds() - tCancel0;
+        await cancelTimer;
+        if (cancelledOut.ok || cancelElapsed > 3000L) {
+            Console.WriteLine("FAIL: CancelTabQuerySync did not interrupt heavy query promptly (elapsed=" + Convert.ToString(cancelElapsed) + "ms)");
+            mgr.CloseAll();
+            return 1;
+        }
+        // 验证中断后同一查询槽位依然健康可用
+        QueryOutcome afterCancelCheck = await src.RunTabCommandAsync("qtab-cancel", "SELECT COUNT(*) FROM orders");
+        if (!afterCancelCheck.ok || afterCancelCheck.result == null || afterCancelCheck.result!.GetLong(0, 0) != 5L) {
+            Console.WriteLine("FAIL: QueryTabSlot unhealthy after sqlite3_interrupt");
+            mgr.CloseAll();
+            return 1;
+        }
+        // 模拟主浏览连接空闲断线（手动关闭底层 sqlConn），验证 BrowseTableSortedAsync 透明自动重连恢复
+        src.sqlConn!.Close();
+        QueryOutcome autoReconnBrowse = await src.BrowseTableSortedAsync("users", "", "id", false, 10, 0);
+        if (!autoReconnBrowse.ok || autoReconnBrowse.result == null || autoReconnBrowse.result!.RowCount() < 4) {
+            Console.WriteLine("FAIL: BrowseTableSortedAsync transparent auto-reconnect failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        string csv = DataExporter.ToCsv(qo.result!);
+        string tsv = DataExporter.ToTsv(qo.result!);
+        string mdTbl = DataExporter.ToMarkdownTable(qo.result!);
+        string json = DataExporter.ToJson(qo.result!);
+        string ins = DataExporter.ToSqlInserts(qo.result!, "orders", DbProvider.MySQL);
+        if (csv.IndexOf("ORD-2026-0001", 0) < 0 || tsv.IndexOf("ORD-2026-0001\t", 0) < 0
+            || mdTbl.IndexOf("| order_no |", 0) < 0 || mdTbl.IndexOf("---:", 0) < 0
+            || json.IndexOf("lin_wei", 0) < 0 || ins.IndexOf("INSERT INTO `orders`", 0) < 0) {
+            Console.WriteLine("FAIL: exporter verification failed (CSV/TSV/Markdown/JSON/SQL)");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        int cmtS = 0;
+        int cmtE = 0;
+        string cmtSrc = "SELECT 1;\nSELECT 2;";
+        string cmtOn = SqlFormatter.ToggleLineComments(cmtSrc, 0, cmtSrc.Length, out cmtS, out cmtE);
+        string cmtOff = SqlFormatter.ToggleLineComments(cmtOn, 0, cmtOn.Length, out cmtS, out cmtE);
+        if (cmtOn.IndexOf("-- SELECT 1;", 0) < 0 || cmtOn.IndexOf("-- SELECT 2;", 0) < 0 || cmtOff != cmtSrc) {
+            Console.WriteLine("FAIL: SqlFormatter.ToggleLineComments round-trip failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 3. 参数化行级 CRUD + TablePlus 多格草稿预览/单事务原子提交 + 无主键表重复行误改拦截
+        TableMeta usersTbl = cat.FindObject("users")!;
+        ColumnMeta idColMeta = usersTbl != null && usersTbl.columns.Count > 0 ? usersTbl.columns[0] : null;
+        if (!RowEditorDialog.LooksAutoIncrementPk(idColMeta) || idColMeta.nullable) {
+            Console.WriteLine("FAIL: expected users.id to be auto-increment PK and non-nullable");
+            mgr.CloseAll();
+            return 1;
+        }
+        long countBefore = await CrudEngine.CountRowsAsync(src, "users", "");
+        List<string> insCols = new List<string>{ "username", "email", "city", "tier", "created_at" };
+        List<string> insVals = new List<string>{ "crud_test_user", "crud@zan.dev", "Chengdu", "pro", "2026-12-21 11:00:00" };
+        List<bool> insNulls = new List<bool>{ false, false, false, false, false };
+
+        QueryOutcome insRes = await CrudEngine.InsertRowAsync(src, usersTbl, insCols, insVals, insNulls);
+        long countAfterIns = await CrudEngine.CountRowsAsync(src, "users", "");
+        if (!insRes.ok || countAfterIns != countBefore + 1L) {
+            Console.WriteLine("FAIL: CrudEngine InsertRow failed: " + insRes.error);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 3.1 TablePlus 多格修改 + 待删除草稿 -> SQL 预览生成 -> 单事务原子提交验证
+        QueryOutcome stageBase = await src.RunCommandAsync("SELECT id, username, email, city, tier FROM users ORDER BY id");
+        int newRowPos = stageBase.result!.RowCount() - 1;
+        BrowseChangeSet stageSet = new BrowseChangeSet();
+        int cityColIdx = stageBase.result!.GetColumnIndex("city");
+        int tierColIdx = stageBase.result!.GetColumnIndex("tier");
+        stageSet.StageCellEdit(stageBase.result!, newRowPos, cityColIdx, "Chongqing", false);
+        stageSet.StageCellEdit(stageBase.result!, newRowPos, tierColIdx, "enterprise", false);
+        string previewSql = stageSet.BuildPreviewSql(src.ProviderId(), "users", usersTbl, stageBase.result!);
+        if (stageSet.CellEditCount() != 2 || stageSet.TotalOperationCount() != 1
+            || previewSql.IndexOf("BEGIN TRANSACTION;", 0) < 0 || previewSql.IndexOf("'Chongqing'", 0) < 0) {
+            Console.WriteLine("FAIL: BrowseChangeSet preview SQL generation failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        QueryOutcome commitStage1 = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase.result!, stageSet);
+        QueryOutcome verifyStagedUpd = await src.RunCommandAsync("SELECT city, tier FROM users WHERE username = 'crud_test_user'");
+        if (!commitStage1.ok || verifyStagedUpd.result!.GetString(0, 0) != "Chongqing" || verifyStagedUpd.result!.GetString(0, 1) != "enterprise") {
+            Console.WriteLine("FAIL: CrudEngine.CommitStagedChangesAsync multi-column update failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        // 暂存整行删除并原子提交恢复原行数
+        QueryOutcome stageBase2 = await src.RunCommandAsync("SELECT id, username, email, city, tier FROM users ORDER BY id");
+        BrowseChangeSet delStage = new BrowseChangeSet();
+        delStage.ToggleRowDeleted(stageBase2.result!.RowCount() - 1);
+        QueryOutcome commitStageDel = await CrudEngine.CommitStagedChangesAsync(src, usersTbl, stageBase2.result!, delStage);
+        long countAfterDel = await CrudEngine.CountRowsAsync(src, "users", "");
+        if (!commitStageDel.ok || countAfterDel != countBefore) {
+            Console.WriteLine("FAIL: CrudEngine.CommitStagedChangesAsync staged delete failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 3.2 无主键表完全重复行误改/误删安全守卫验证
+        await src.RunCommandAsync("CREATE TABLE keyless_logs (tag TEXT, msg TEXT);");
+        await src.RunCommandAsync("INSERT INTO keyless_logs (tag, msg) VALUES ('WARN', 'dup'), ('WARN', 'dup'), ('INFO', 'unique_row');");
+        TableMeta keylessMeta = new TableMeta("keyless_logs", "TABLE");
+        keylessMeta.columns.Add(new ColumnMeta("tag", "TEXT", true, false, "", ""));
+        keylessMeta.columns.Add(new ColumnMeta("msg", "TEXT", true, false, "", ""));
+        List<string> klCols = new List<string>{ "tag", "msg" };
+        List<string> klDupOrig = new List<string>{ "WARN", "dup" };
+        List<string> klUniqOrig = new List<string>{ "INFO", "unique_row" };
+        List<bool> klNulls = new List<bool>{ false, false };
+        QueryOutcome dupBlocked = await CrudEngine.UpdateSingleCellAsync(src, keylessMeta, klCols, klDupOrig, klNulls, 1, "changed", false);
+        QueryOutcome uniqAllowed = await CrudEngine.UpdateSingleCellAsync(src, keylessMeta, klCols, klUniqOrig, klNulls, 1, "unique_updated", false);
+        await src.RunCommandAsync("DROP TABLE keyless_logs;");
+        if (dupBlocked.ok || !uniqAllowed.ok) {
+            Console.WriteLine("FAIL: No-PK duplicate-row safety guard failed (dupBlocked.ok=" + Convert.ToString(dupBlocked.ok) + ", uniqAllowed.ok=" + Convert.ToString(uniqAllowed.ok) + ")");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 4. 跨方言表结构 DDL 构建器（建表 -> 加列 -> 重命名列 -> 建索引 -> 删索引 -> 重命名表 -> SQL 模板生成 -> 删表）
+        List<ColumnMeta> ddlCols = new List<ColumnMeta>();
+        ddlCols.Add(new ColumnMeta("id", "INTEGER", false, true, "", ""));
+        ddlCols.Add(new ColumnMeta("title", "VARCHAR(120)", false, false, "", ""));
+        string createSql = TableDdlBuilder.BuildCreateTable(DbProvider.SQLite, "smoke_temp_tbl", ddlCols, true);
+        string addColSql = TableDdlBuilder.BuildAddColumn(DbProvider.SQLite, "smoke_temp_tbl", new ColumnMeta("score", "INT", true, false, "0", ""));
+        string renColSql = TableDdlBuilder.BuildRenameColumn(DbProvider.SQLite, "smoke_temp_tbl", "score", "rating_score");
+        string idxSql = TableDdlBuilder.BuildCreateIndex(DbProvider.SQLite, "smoke_temp_tbl", "idx_smoke_title", "title", false);
+        string dropIdxSql = TableDdlBuilder.BuildDropIndex(DbProvider.SQLite, "smoke_temp_tbl", "idx_smoke_title");
+        string renTblSql = TableDdlBuilder.BuildRenameTable(DbProvider.SQLite, "smoke_temp_tbl", "smoke_renamed_tbl");
+        string dropSql = TableDdlBuilder.BuildDropTable(DbProvider.SQLite, "smoke_renamed_tbl");
+        List<ColumnMeta> userTplCols = usersTbl != null ? usersTbl.columns : null;
+        string tplIns = TableDdlBuilder.BuildInsertTemplate(DbProvider.SQLite, "users", userTplCols);
+        QueryOutcome rC = await src.RunCommandAsync(createSql);
+        QueryOutcome rA = await src.RunCommandAsync(addColSql);
+        QueryOutcome rRC = await src.RunCommandAsync(renColSql);
+        QueryOutcome rI = await src.RunCommandAsync(idxSql);
+        QueryOutcome rDI = await src.RunCommandAsync(dropIdxSql);
+        QueryOutcome rRT = await src.RunCommandAsync(renTblSql);
+        QueryOutcome rD = await src.RunCommandAsync(dropSql);
+        if (!rC.ok || !rA.ok || !rRC.ok || !rI.ok || !rDI.ok || !rRT.ok || !rD.ok || tplIns.IndexOf("INSERT INTO", 0) < 0) {
+            Console.WriteLine("FAIL: TableDdlBuilder full DDL lifecycle failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 5. 跨引擎性能监测 + 无重复引擎前缀核验 + 本地剖析器 + EXPLAIN QUERY PLAN
+        PerfMonitor mon = new PerfMonitor();
+        mon.Record("SQLite", "SELECT *\nFROM orders", 12L, 5, true);
+        mon.Record("SQLite", "SELECT * FROM users", 140L, 4, true);
+        PerfSnapshot snap = await mon.CollectAsync(src);
+        QueryOutcome expOut = await PerfMonitor.ExplainAsync(src, "SELECT * FROM orders WHERE user_id = 1");
+        if (snap.metricsTable == null || snap.metricsTable!.RowCount() < 5
+            || snap.sessionsTable == null || snap.sessionsTable!.RowCount() < 4
+            || snap.slowQueryCount != 1L || snap.p95LatencyMs < 140L
+            || snap.statusSummary.StartsWith("SQLite")
+            || !expOut.ok || expOut.result == null || expOut.result!.RowCount() == 0) {
+            Console.WriteLine("FAIL: PerfMonitor or EXPLAIN verification failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 6. 跨库数据迁移 + 迁移前冲突预检 + 冲突跳过 (Skip) 与冲突覆盖 (Overwrite) 验证
+        MigrationPlan plan = new MigrationPlan();
+        plan.mode = MigrationPlan.ModeDropRecreate;
+        plan.batchSize = 2;
+        plan.migrateIndexes = true;
+        plan.verifyRowCount = true;
+        plan.tableNames.Add("users");
+        plan.tableNames.Add("orders");
+
+        MigrationReport rep = await DataMigrator.MigrateAsync(src, dst, plan, null);
+        if (!rep.ok || rep.tables.Count != 2 || rep.totalRowsTransferred != countBefore + 5L) {
+            Console.WriteLine("FAIL: DataMigrator initial copy failed: " + rep.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        MigrationPlan skipPlan = new MigrationPlan();
+        skipPlan.mode = MigrationPlan.ModeCreateAndCopy;
+        skipPlan.conflictPolicy = MigrationPlan.ConflictSkip;
+        skipPlan.tableNames.Add("users");
+        skipPlan.tableNames.Add("orders");
+
+        MigrationPrecheckResult pre = await DataMigrator.PrecheckConflictsAsync(src, dst, skipPlan);
+        if (!pre.ok || pre.conflictTableCount != 2 || !pre.NeedsUserConfirmation()) {
+            Console.WriteLine("FAIL: PrecheckConflictsAsync did not detect 2 existing conflict tables");
+            mgr.CloseAll();
+            return 1;
+        }
+        MigrationReport repSkip = await DataMigrator.MigrateAsync(src, dst, skipPlan, null);
+        if (!repSkip.ok || repSkip.totalRowsSkipped != countBefore + 5L || repSkip.totalRowsTransferred != 0L) {
+            Console.WriteLine("FAIL: ConflictSkip expected all duplicate rows skipped, got: " + repSkip.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        MigrationPlan upsertPlan = new MigrationPlan();
+        upsertPlan.mode = MigrationPlan.ModeAppend;
+        upsertPlan.conflictPolicy = MigrationPlan.ConflictOverwrite;
+        upsertPlan.verifyRowCount = true;
+        upsertPlan.tableNames.Add("orders");
+        MigrationReport repUpsert = await DataMigrator.MigrateAsync(src, dst, upsertPlan, null);
+        if (!repUpsert.ok || repUpsert.totalRowsTransferred != 5L || repUpsert.tables[0].verifiedTargetRows != 5L) {
+            Console.WriteLine("FAIL: ConflictOverwrite expected 5 rows overwritten with final count 5, got: " + repUpsert.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        string dumpSql = await DataMigrator.DumpDatabaseSqlAsync(src, plan.tableNames, DbProvider.PostgreSQL);
+        if (dumpSql.IndexOf("CREATE TABLE", 0) < 0 || dumpSql.IndexOf("INSERT INTO", 0) < 0) {
+            Console.WriteLine("FAIL: DumpDatabaseSqlAsync output incomplete");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 7. 确定性补全状态机与前置缩写点号推导验证
+        int rs = 0;
+        int re = 0;
+        List<CompletionItem> cStep0 = CompletionEngine.Complete("", 0, EngineKind.SQLite, cat, out rs, out re);
+        string afterSnip = "SELECT *\nFROM \nLIMIT 100;";
+        List<CompletionItem> cStep1 = CompletionEngine.Complete(afterSnip, 14, EngineKind.SQLite, cat, out rs, out re);
+        string afterTable = "SELECT *\nFROM orders \nLIMIT 100;";
+        List<CompletionItem> cStep2 = CompletionEngine.Complete(afterTable, 21, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cAlias = CompletionEngine.Complete(
+            "SELECT o.tot FROM orders o JOIN users u ON o.user_id = u.id", 12, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cPreFromPrefix = CompletionEngine.Complete("SELECT u.em", 11, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cPreFromInit = CompletionEngine.Complete("SELECT oi.unit_", 15, EngineKind.SQLite, cat, out rs, out re);
+        List<CompletionItem> cPg = CompletionEngine.Complete("SELECT DATE_TR", 14, EngineKind.PostgreSQL, cat, out rs, out re);
+        List<CompletionItem> cRedis = CompletionEngine.Complete("HGET", 4, EngineKind.Redis, null, out rs, out re);
+        if (cStep0.Count == 0 || cStep0[0].kind != CompletionItem.KindSnippet
+            || cStep1.Count == 0 || cStep1[0].kind != CompletionItem.KindTable
+            || cStep2.Count == 0 || cStep2[0].label != "WHERE"
+            || cAlias.Count == 0 || cAlias[0].label != "total_cents"
+            || cPreFromPrefix.Count == 0 || cPreFromPrefix[0].label != "email"
+            || cPreFromInit.Count == 0 || cPreFromInit[0].label != "unit_price_cents"
+            || cPg.Count == 0 || cPg[0].label != "DATE_TRUNC()"
+            || cRedis.Count == 0 || cRedis[0].label != "HGET") {
+            Console.WriteLine("FAIL: deterministic completion state machine failed");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 8. 结构化执行历史与 ★ SQL 收藏夹持久化验证
+        ConnectionStore st = new ConnectionStore(tmpDir);
+        List<HistoryEntry> entries = new List<HistoryEntry>();
+        st.AppendHistoryEntry(entries, "SELECT * FROM users;", "示例电商库", "SQLite", 2L, 4, true);
+        entries[0].pinned = true;
+        st.SaveHistoryEntries(entries);
+        st.AppendHistoryEntry(entries, "SELECT * FROM orders;", "示例电商库", "SQLite", 3L, 5, true);
+        st.AppendHistoryEntry(entries, "SELECT * FROM users", "示例电商库", "SQLite", 1L, 4, true);
+        if (entries.Count != 2 || !entries[0].pinned) {
+            Console.WriteLine("FAIL: AppendHistoryEntry pinned preservation failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        st.ClearUnpinnedOrAllHistory(entries, true);
+        List<HistoryEntry> reloadedEntries = st.LoadHistoryEntries();
+        if (reloadedEntries.Count != 1 || !reloadedEntries[0].pinned || reloadedEntries[0].connName != "示例电商库") {
+            Console.WriteLine("FAIL: ClearUnpinnedOrAllHistory(keepPinned=true) failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        // 校验 64 位大整数耗时 (> 2^31) 与时间戳无损持久化 + 损坏 JSON 自动隔离备份 + UiPrefsStore 自定义 pageSize 持久化
+        entries[0].elapsedMs = 3000000000L;
+        entries[0].timestampMs = 1798012345678L;
+        st.SaveHistoryEntries(entries);
+        List<HistoryEntry> bigIntHist = st.LoadHistoryEntries();
+        if (bigIntHist.Count != 1 || bigIntHist[0].elapsedMs != 3000000000L || bigIntHist[0].timestampMs != 1798012345678L) {
+            Console.WriteLine("FAIL: ConnectionStore 64-bit elapsedMs/timestampMs precision truncated");
+            mgr.CloseAll();
+            return 1;
+        }
+        st.ClearUnpinnedOrAllHistory(entries, false);
+        if (st.LoadHistoryEntries().Count != 0) {
+            Console.WriteLine("FAIL: ClearUnpinnedOrAllHistory(keepPinned=false) failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        UiPrefsStore prefs = new UiPrefsStore();
+        prefs.skinName = "nordic";
+        prefs.inspectorOpen = false;
+        prefs.pageSize = 1350;
+        prefs.Save(tmpDir);
+        UiPrefsStore loadedPrefs = UiPrefsStore.Load(tmpDir);
+        if (loadedPrefs.skinName != "nordic" || loadedPrefs.inspectorOpen || loadedPrefs.pageSize != 1350) {
+            Console.WriteLine("FAIL: UiPrefsStore custom pageSize (1350) round-trip failed");
+            mgr.CloseAll();
+            return 1;
+        }
+        string corruptDir = tmpDir + "/corrupt_test";
+        Directory.CreateDirectoryRecursive(corruptDir);
+        File.WriteAllText(corruptDir + "/connections.json", "{ broken_json: [");
+        ConnectionStore corruptStore = new ConnectionStore(corruptDir);
+        List<ConnectionProfile> emptyFromCorrupt = corruptStore.LoadConnections();
+        List<string> corruptDirFiles = Directory.GetFileNames(corruptDir);
+        bool hasQuarantineBackup = false;
+        for (int cf = 0; cf < corruptDirFiles.Count; cf = cf + 1) {
+            if (corruptDirFiles[cf].IndexOf("connections.json.corrupt.", 0) >= 0) { hasQuarantineBackup = true; }
+        }
+        if (emptyFromCorrupt.Count != 0 || !hasQuarantineBackup) {
+            Console.WriteLine("FAIL: ConnectionStore corrupt JSON quarantine backup missing");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 9. RFC-4180 CSV / JSON 数据导入器（自动建表 + 冲突跳过 + 冲突覆盖 UPSERT）验证
+        string rawCsv = "\uFEFFid,code,note,amount\r\n1,\"SKU-A\",\"Line1\nLine2, quoted \"\"ok\"\"\",199\r\n2,\"SKU-B\",\"NULL\",299\r\n3,\"SKU-Z\",NULL,399\r\n";
+        string csvErr = "";
+        DbResult parsedCsv = DataImporter.ParseCsvToResult(rawCsv, true, out csvErr);
+        if (csvErr.Length > 0 || parsedCsv.RowCount() != 3 || parsedCsv.ColumnCount() != 4
+            || parsedCsv.GetString(0, 2).IndexOf("Line2, quoted \"ok\"", 0) < 0
+            || parsedCsv.IsNull(1, 2) || parsedCsv.GetString(1, 2) != "NULL"
+            || !parsedCsv.IsNull(2, 2)) {
+            Console.WriteLine("FAIL: DataImporter.ParseCsvToResult RFC-4180 / quoted NULL distinction failed: " + csvErr);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impCreate = await DataImporter.ImportIntoTableAsync(src, "imported_skus", true, MigrationPlan.ConflictSkip, parsedCsv);
+        if (!impCreate.ok || !impCreate.createdTable || impCreate.insertedRows != 3) {
+            Console.WriteLine("FAIL: DataImporter auto-create & import failed: " + impCreate.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+        string rawJsonPatch = "[{\"id\": 2, \"code\": \"SKU-B-NEW\", \"note\": \"Updated\", \"amount\": 599}, {\"id\": 4, \"code\": \"SKU-C\", \"note\": null, \"amount\": 899}]";
+        string jsonErr = "";
+        DbResult parsedJson = DataImporter.ParseJsonToResult(rawJsonPatch, out jsonErr);
+        if (jsonErr.Length > 0 || parsedJson.RowCount() != 2 || !parsedJson.IsNull(1, 2)) {
+            Console.WriteLine("FAIL: DataImporter.ParseJsonToResult failed: " + jsonErr);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impSkip = await DataImporter.ImportIntoTableAsync(src, "imported_skus", false, MigrationPlan.ConflictSkip, parsedJson);
+        if (!impSkip.ok || impSkip.skippedRows != 1 || impSkip.insertedRows != 1) {
+            Console.WriteLine("FAIL: DataImporter ConflictSkip expected 1 skipped & 1 inserted: " + impSkip.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+        ImportReport impUpsert = await DataImporter.ImportIntoTableAsync(src, "imported_skus", false, MigrationPlan.ConflictOverwrite, parsedJson);
+        QueryOutcome checkSku2 = await src.RunCommandAsync("SELECT code, amount FROM imported_skus WHERE id = 2");
+        if (!impUpsert.ok || !checkSku2.ok || checkSku2.result == null || checkSku2.result!.GetString(0, 0) != "SKU-B-NEW") {
+            Console.WriteLine("FAIL: DataImporter ConflictOverwrite did not update existing row: " + impUpsert.summary);
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 10. 只读连接写拦截保护
+        TableMeta ordMeta = cat.FindObject("orders")!;
+        QueryOutcome ordRow = await src.RunCommandAsync("SELECT id, order_no, user_id, status, total_cents FROM orders WHERE id = 1");
+        List<string> oCols = ordRow.result!.GetColumnNames();
+        List<string> oOrig = new List<string>();
+        List<bool> oNulls = new List<bool>();
+        for (int oc = 0; oc < oCols.Count; oc = oc + 1) {
+            oNulls.Add(ordRow.result!.IsNull(0, oc));
+            oOrig.Add(ordRow.result!.GetString(0, oc));
+        }
+        src.profile.readOnly = true;
+        QueryOutcome roBlock = await CrudEngine.DeleteRowAsync(src, usersTbl, rowColsOrNames(usersTbl), insVals, insNulls);
+        QueryOutcome roCellBlock = await CrudEngine.UpdateSingleCellAsync(src, ordMeta, oCols, oOrig, oNulls, 3, "blocked", false);
+        if (roBlock.ok || roCellBlock.ok) {
+            Console.WriteLine("FAIL: read-only guard did not block CrudEngine writes");
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 11. WorkbenchKeyRouter 文本框复制粘贴/全选/剪切/撤销（常规态 + 弹窗浮层态）与 MySQL 主机归一化及精确连接诊断回归
+        if (!SmokeRunner.VerifyKeyRouterClipboardAndMySqlDiag()) {
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 12. MySQL 8 双栈 [::1] 回退 / SSL_MODE_PREFERRED 自动升级 / 无 MAMP 诊断 + Redis 多逻辑库百万 Key 增量 SCAN 与有界大 Key 检视回归
+        if (!(await SmokeMysql8AndRedisVerify.RunAllAsync())) {
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 13. 跨 13 引擎全维度性能监测、差值速率基线、确定性健康审计、透明 SVG 趋势线与巡检报告回归
+        if (!(await SmokePerfMonitorVerify.RunAllAsync(tmpDir))) {
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 14. 连接保活（COM_PING / Redis PING / PingAsync / SELECT 1）与空闲断连透明自动重连回归
+        if (!(await SmokeKeepAliveVerify.RunAllAsync())) {
+            mgr.CloseAll();
+            return 1;
+        }
+
+        // 15. ZanDB 原生四位一体多模引擎（本地嵌入式 ZanDatabase + .zkey 页加密 + OpenReadOnly 并发只读 + SQLite->ZanDB 迁移 + 远程 ZanDbServer TCP 19740）回归
+        if (!(await SmokeZanDbVerify.RunAllAsync(tmpDir))) {
+            mgr.CloseAll();
+            return 1;
+        }
+
+        mgr.CloseAll();
+        try { Directory.DeleteRecursive(tmpDir); } catch (Exception cleanEx) { }
+        Console.WriteLine("SMOKE PASS: vault_aes256gcm=OK, sql_guard=OK, tab_pool_cancel_ms=" + Convert.ToString(cancelElapsed)
+            + ", staged_tx_nopk=OK, fk_jump=OK, migrate_conflicts=" + Convert.ToString(pre.conflictTableCount)
+            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql8_tls_dualstack=OK, redis_multidb_1m=OK, perf_monitor_13engines=OK, keepalive_reconnect=OK, zandb_multimodel_server=OK");
+        return 0;
+    }
+
+    static void PaintOffscreen(App app, Control root) {
+        app.BeginOffscreenFrame();
+        root.RenderInside(app, new Rect(0, 0, 360, 160));
+        app.EndOffscreenFrame();
+    }
+
+    static void SendOffscreenKey(App app, Control root, int code, int mods) {
+        app.ProcessOffscreenInput(4, 0, 0, 0, code, mods, 0);
+        app.ProcessOffscreenInput(5, 0, 0, 0, code, mods, 0);
+        SmokeRunner.PaintOffscreen(app, root);
+    }
+
+    static void TypeOffscreenText(App app, Control root, string text) {
+        for (int i = 0; i < text.Length; i = i + 1) {
+            app.ProcessOffscreenInput(6, 0, 0, 0, text[i] & 255, 0, 0);
+        }
+        SmokeRunner.PaintOffscreen(app, root);
+    }
+
+    static bool VerifyKeyRouterClipboardAndMySqlDiag() {
+        if (DbSession.NormalizeTcpHost("localhost") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost(" LOCALHOST ") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost("[::1]") != "127.0.0.1"
+            || DbSession.NormalizeTcpHost("db.prod.internal") != "db.prod.internal") {
+            Console.WriteLine("FAIL: DbSession.NormalizeTcpHost regression");
+            return false;
+        }
+        string diagRefused = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "connect failed: 61");
+        string diagAuth = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1045: Access denied for user 'root'@'localhost'");
+        string diagNoDb = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1049: Unknown database 'missing_db'");
+        if (diagRefused.IndexOf("连接被拒绝", 0) < 0 || diagRefused.IndexOf("MAMP", 0) >= 0
+            || diagAuth.IndexOf("认证失败", 0) < 0 || diagAuth.IndexOf("1045", 0) < 0
+            || diagNoDb.IndexOf("目标数据库不存在", 0) < 0 || diagNoDb.IndexOf("1049", 0) < 0) {
+            Console.WriteLine("FAIL: DbSession.FormatConnectError diagnostic regression");
+            return false;
+        }
+
+        // 验证本机未监听端口上的真实 MySQL 连接返回精确 ECONNREFUSED 诊断而非裸“连接失败”或“no handshake”
+        ConnectionProfile closedMy = new ConnectionProfile();
+        closedMy.engine = EngineKind.MySQL;
+        closedMy.host = "localhost";
+        closedMy.port = 65431;
+        closedMy.user = "root";
+        closedMy.useTls = false;
+        DbSession closedSess = new DbSession(closedMy);
+        bool closedOk = closedSess.ConnectSync();
+        if (closedOk || closedSess.lastError.IndexOf("连接被拒绝", 0) < 0 || closedSess.lastError.IndexOf("connect failed:", 0) < 0) {
+            Console.WriteLine("FAIL: MySQL closed-port ConnectSync did not report ECONNREFUSED diagnostic: " + closedSess.lastError);
+            closedSess.Close();
+            return false;
+        }
+        closedSess.Close();
+
+        // 验证安装 WorkbenchKeyRouter 后 Input 在常规工作台与弹窗浮层态下均可正常路由并执行 Cmd/Ctrl+A/C/V/X/Z 及方向选区
+        string scopeName = "zandbadmin.smoke." + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        bool isolated = NativeClipboard.BeginIsolatedScope(scopeName);
+        string savedClip = isolated ? "" : NativeClipboard.GetText();
+        App offApp = App.CreateOffscreen("KeyRouterSmoke", 360, 160);
+        MainWindow hostWin = new MainWindow();
+        WorkbenchKeyRouter router = new WorkbenchKeyRouter(hostWin);
+        offApp.UseKeyRouter(router);
+        Column root = new Column();
+        Input inp = new Input("SQL 筛选或连接框");
+        root.Add(inp);
+        offApp.SetRootControl(root);
+        SmokeRunner.PaintOffscreen(offApp, root);
+        offApp.ProcessOffscreenInput(2, 60, 14, 0, 0, 0, 0);
+        SmokeRunner.PaintOffscreen(offApp, root);
+        offApp.ProcessOffscreenInput(3, 60, 14, 0, 0, 0, 0);
+        SmokeRunner.PaintOffscreen(offApp, root);
+
+        bool ok = true;
+        try {
+            if (!inp.IsFocused(offApp)) {
+                Console.WriteLine("FAIL: Offscreen Input did not acquire focus");
+                ok = false;
+            }
+            int mod = 1; // Zan.Gui KeyStroke.CanonicalMods 将 bit0=1 统一映射为当前宿主平台主修饰键（macOS Cmd / Windows Ctrl）
+            if (ok) {
+                SmokeRunner.TypeOffscreenText(offApp, root, "hello world");
+                SmokeRunner.SendOffscreenKey(offApp, root, 65, mod); // Cmd/Ctrl + A
+                if (router.LastTextAction() != "text.SelectAll" || inp.SelText() != "hello world") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed SelectAll: action=" + router.LastTextAction() + ", sel=" + inp.SelText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                SmokeRunner.TypeOffscreenText(offApp, root, "SELECT 1");
+                if (inp.GetText() != "SELECT 1") {
+                    Console.WriteLine("FAIL: SelectAll replacement failed, got: " + inp.GetText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                SmokeRunner.SendOffscreenKey(offApp, root, 90, mod); // Cmd/Ctrl + Z
+                if (router.LastTextAction() != "text.Undo") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed Undo dispatch: " + router.LastTextAction());
+                    ok = false;
+                }
+                SmokeRunner.SendOffscreenKey(offApp, root, 67, mod); // Cmd/Ctrl + C
+                bool sawCopy = router.LastTextAction() == "text.Copy";
+                SmokeRunner.SendOffscreenKey(offApp, root, 86, mod); // Cmd/Ctrl + V
+                bool sawPaste = router.LastTextAction() == "text.Paste";
+                SmokeRunner.SendOffscreenKey(offApp, root, 88, mod); // Cmd/Ctrl + X
+                bool sawCut = router.LastTextAction() == "text.Cut";
+                if (!sawCopy || !sawPaste || !sawCut) {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter failed Copy/Paste/Cut action routing");
+                    ok = false;
+                }
+            }
+            // 若当前运行环境开放系统粘贴板服务（非沙盒隔离 CLI），同时校验完整 NSPasteboard/Win32 粘贴往返
+            string sample = "mysql://root:pass@127.0.0.1:3306/orders";
+            bool hasHostPasteboard = NativeClipboard.SetText(sample) && NativeClipboard.GetText() == sample;
+            if (ok && hasHostPasteboard) {
+                inp.SetText("");
+                SmokeRunner.SendOffscreenKey(offApp, root, 86, mod); // Paste
+                if (inp.GetText() != sample) {
+                    Console.WriteLine("FAIL: Live clipboard Paste mismatch: " + inp.GetText());
+                    ok = false;
+                }
+            }
+            if (ok) {
+                Modal modal = new Modal("连接配置弹窗回归");
+                Input modalInp = new Input("127.0.0.1");
+                modalInp.SetText("127.0.0.1:3306");
+                modal.Add(modalInp);
+                modal.Show(offApp);
+                SmokeRunner.PaintOffscreen(offApp, root);
+                modalInp.liveApp = offApp;
+                offApp.focus.SetFocused(modalInp.WidgetId(), modalInp);
+                bool modalSelAll = router.RouteKeyDown(offApp, modalInp, offApp.KeyboardInputRoot(), 65, mod);
+                string modalSel = modalInp.SelText();
+                bool modalPaste = router.RouteKeyDown(offApp, modalInp, offApp.KeyboardInputRoot(), 86, mod);
+                string modalPasteAct = router.LastTextAction();
+                modal.Hide();
+                if (!modalSelAll || modalSel != "127.0.0.1:3306" || !modalPaste || modalPasteAct != "text.Paste") {
+                    Console.WriteLine("FAIL: WorkbenchKeyRouter blocked Modal Input SelectAll/Paste");
+                    ok = false;
+                }
+            }
+        } finally {
+            if (isolated) {
+                NativeClipboard.EndIsolatedScope();
+            } else if (savedClip != null && savedClip.Length > 0) {
+                NativeClipboard.SetText(savedClip);
+            }
+            offApp.SetRootControl(null);
+            offApp.canvas.Destroy();
+        }
+        return ok;
+    }
+
+    static List<string> rowColsOrNames(TableMeta meta) {
+        List<string> names = new List<string>();
+        if (meta != null) {
+            for (int i = 0; i < meta.columns.Count; i = i + 1) {
+                if (!meta.columns[i].primaryKey) { names.Add(meta.columns[i].name); }
+            }
+        }
+        return names;
+    }
+}

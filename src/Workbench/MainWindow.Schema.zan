@@ -67,16 +67,17 @@ public partial class MainWindow {
             TableMeta tm = tblList[t];
             string tname = tm.name;
             if (q.Length > 0 && !parentMatchesFilter && tname.ToLower().IndexOf(q, 0) < 0) { continue; }
-            string disp = tname;
+            string disp = tname + tm.ObjectTypeBadge();
             if (isRedis) {
                 int rdbIdx = DbSession.ParseRedisDbIndex(tname);
                 long kEst = tm.rowCountEstimate >= 0L ? tm.rowCountEstimate : 0L;
                 string curTag = (rdbIdx == sess.profile.redisDb) ? " · 当前" : "";
                 disp = tname + " (" + MainWindow.FormatCompactKeyCount(kEst) + ")" + curTag;
             } else if (tm.rowCountEstimate >= 0L) {
-                disp = tname + " (" + Convert.ToString(tm.rowCountEstimate) + ")";
+                disp = disp + " (" + Convert.ToString(tm.rowCountEstimate) + ")";
             }
-            TreeNode tn = TreeNode.FileIcon(disp, depth, isRedis ? "database" : "table");
+            string leafIcon = isRedis ? "database" : (tm.sqlSchema == "DOCUMENT" ? "code" : (tm.sqlSchema == "VECTOR" ? "activity" : "table"));
+            TreeNode tn = TreeNode.FileIcon(disp, depth, leafIcon);
             if (isRedis) {
                 tn.payload = "rdb:" + p.id + "|" + Convert.ToString(DbSession.ParseRedisDbIndex(tname));
             } else if (dbName.Length > 0) {
@@ -504,6 +505,9 @@ public partial class MainWindow {
                         this.ActivateConnectionSilent(connId);
                         this.OpenCreateTableDialog();
                     });
+                    if (connProf != null && EngineKind.IsZanDb(connProf.engine)) {
+                        this.AppendZanDbConnMenuItems(cm, connId, connProf);
+                    }
                     cm.AddItem("导入 CSV / JSON 数据...", () => {
                         this.ActivateConnectionSilent(connId);
                         this.OpenImportDataDialog("");
@@ -589,6 +593,10 @@ public partial class MainWindow {
                 this.activeTableName = tblName;
                 this.OpenGenerateSqlModal(tblName);
             });
+            DbSession? zSess = this.sessionMgr.GetById(connId);
+            if (!isView && zSess != null && EngineKind.IsZanDb(zSess.profile.engine) && zSess.catalog != null) {
+                this.AppendZanDbTableMenuItems(cm, connId, zSess.catalog.FindObjectInDb(dbName, tblName));
+            }
             cm.AddItem("插入表名到当前 SQL", () => {
                 this.SwitchContextToConnAndDb(connId, dbName);
                 this.InsertIdentifierIntoSqlEditor(connId, tblName);

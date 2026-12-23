@@ -1,0 +1,633 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.ZanDb;
+using Zan.Data.ZanDb.Server;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// ZanDbConnection 远程 ZanDbServer (ZanDbClient TCP 19740 协议) 目录自省与多模读写桥接分片。
+public partial class ZanDbConnection {
+    JsonValue RequireRemoteOk(JsonValue resp, string opLabel) {
+        string err = "";
+        if (!ZanDbConnection.IsEnvelopeOk(resp, out err)) {
+            this.lastError = err;
+            throw new DbException("ZanDB Server " + opLabel + " 失败: " + err, 1, DbProvider.SQLite);
+        }
+        JsonValue? res = resp.Get("result");
+        return res != null ? res! : JsonValue.NewNull();
+    }
+
+    internal async bool IntrospectRemoteCatalogLockedAsync(SchemaCatalog cat) {
+        if (this.remoteClient == null) { return false; }
+        ZanDbClient cli = this.remoteClient!;
+        cat.multiDbTree = false;
+        cat.currentDatabase = this.remoteHost + ":" + Convert.ToString(this.remotePort);
+        cat.databases.Add("main");
+
+        long rev = 0L;
+        Dictionary<string, long> recRows = new Dictionary<string, long>();
+        Dictionary<string, long> vecRows = new Dictionary<string, long>();
+        Dictionary<string, int> vecDims = new Dictionary<string, int>();
+
+        try {
+            JsonValue stEnv = await cli.StatsAsync();
+            JsonValue? revVal = stEnv != null ? stEnv.Get("revision") : null;
+            if (revVal != null) { rev = revVal!.AsLong(0L); }
+            string stErr = "";
+            if (ZanDbConnection.IsEnvelopeOk(stEnv, out stErr)) {
+                JsonValue? st = stEnv.Get("result");
+                if (st != null && st!.IsObject()) {
+                    JsonValue? rts = st!.Get("recordTables");
+                    if (rts != null && rts!.IsArray()) {
+                        for (int i = 0; i < rts!.Count(); i = i + 1) {
+                            JsonValue? o = rts!.At(i);
+                            if (o != null && o!.IsObject()) {
+                                JsonValue? nv = o!.Get("name");
+                                JsonValue? av = o!.Get("activeRows");
+                                if (nv != null) {
+                                    recRows[nv!.AsString("")] = av != null ? av!.AsLong(0L) : 0L;
+                                }
+                            }
+                        }
+                    }
+                    JsonValue? vts = st!.Get("vectorTables");
+                    if (vts != null && vts!.IsArray()) {
+                        for (int i = 0; i < vts!.Count(); i = i + 1) {
+                            JsonValue? o = vts!.At(i);
+                            if (o != null && o!.IsObject()) {
+                                JsonValue? nv = o!.Get("name");
+                                JsonValue? av = o!.Get("activeRows");
+                                JsonValue? dv = o!.Get("dimensions");
+                                if (nv != null) {
+                                    string vn = nv!.AsString("");
+                                    vecRows[vn] = av != null ? av!.AsLong(0L) : 0L;
+                                    vecDims[vn] = dv != null ? dv!.AsInt(0) : 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception) { }
+
+        cat.serverVersion = "ZanDB Server 1.0 (TCP · rev " + Convert.ToString(rev) + ")";
+        this.remoteObjKinds.Clear();
+
+        JsonValue listRes = this.RequireRemoteOk(await cli.ListTablesAsync(), "list_tables");
+
+        // 1. 远程 RecordTables
+        JsonValue? recArr = listRes.Get("recordTables");
+        if (recArr != null && recArr!.IsArray()) {
+            for (int i = 0; i < recArr!.Count(); i = i + 1) {
+                JsonValue? it = recArr!.At(i);
+                string tname = it != null ? it!.AsString("") : "";
+                if (tname.Length == 0) { continue; }
+                this.remoteObjKinds[tname] = "TABLE";
+                TableMeta tm = new TableMeta(tname, "TABLE");
+                long est = 0L;
+                if (recRows.TryGetValue(tname, out est)) { tm.rowCountEstimate = est; }
+                await this.PopulateRemoteRecordMetaLockedAsync(cli, tm);
+                tm.detailLoaded = true;
+                cat.AddTable(tm);
+            }
+        }
+
+        // 2. 远程 Collections
+        JsonValue? colArr = listRes.Get("collections");
+        if (colArr != null && colArr!.IsArray()) {
+            for (int i = 0; i < colArr!.Count(); i = i + 1) {
+                JsonValue? it = colArr!.At(i);
+                string cname = it != null ? it!.AsString("") : "";
+                if (cname.Length == 0) { continue; }
+                this.remoteObjKinds[cname] = "DOCUMENT";
+                TableMeta tm = new TableMeta(cname, "TABLE");
+                tm.sqlSchema = "DOCUMENT";
+                await this.PopulateRemoteCollectionMetaLockedAsync(cli, tm);
+                tm.detailLoaded = true;
+                cat.AddTable(tm);
+            }
+        }
+
+        // 3. 远程 VectorTables
+        JsonValue? vecArr = listRes.Get("vectorTables");
+        if (vecArr != null && vecArr!.IsArray()) {
+            for (int i = 0; i < vecArr!.Count(); i = i + 1) {
+                JsonValue? it = vecArr!.At(i);
+                string vname = it != null ? it!.AsString("") : "";
+                if (vname.Length == 0) { continue; }
+                this.remoteObjKinds[vname] = "VECTOR";
+                TableMeta tm = new TableMeta(vname, "TABLE");
+                tm.sqlSchema = "VECTOR";
+                long vEst = 0L;
+                if (vecRows.TryGetValue(vname, out vEst)) { tm.rowCountEstimate = vEst; }
+                int dims = 0;
+                vecDims.TryGetValue(vname, out dims);
+                tm.columns.Add(new ColumnMeta("_id", "INT32", false, true, "", "1-based 向量物理槽位 ID"));
+                tm.columns.Add(new ColumnMeta("dimensions", "INT32", false, false, Convert.ToString(dims), "向量维度"));
+                tm.columns.Add(new ColumnMeta("l2_norm", "FLOAT64", false, false, "0", "欧氏范数"));
+                tm.columns.Add(new ColumnMeta("vector_json", "VARSTR", false, false, "[]", "float32 向量 JSON"));
+                tm.indexes.Add(new IndexMeta("hnsw_graph", false, "vector_json", "HNSW ANN Graph"));
+                tm.ddl = "-- 远程 ZanDB Server VectorTable\n"
+                    + "-- 近邻检索: SELECT * FROM \"" + vname + "\" NEAR '[0.1, 0.2, ...]' LIMIT 10;\n"
+                    + "CREATE VECTOR TABLE \"" + vname + "\" (DIMENSIONS " + Convert.ToString(dims) + ");";
+                tm.detailLoaded = true;
+                cat.AddTable(tm);
+            }
+        }
+        return true;
+    }
+
+    async void PopulateRemoteRecordMetaLockedAsync(ZanDbClient cli, TableMeta tm) {
+        List<ColumnMeta> cached = new List<ColumnMeta>();
+        try {
+            JsonValue sampleEnv = await cli.RecordQueryAsync(tm.name, null, 1, 0);
+            string err = "";
+            if (ZanDbConnection.IsEnvelopeOk(sampleEnv, out err)) {
+                JsonValue? arr = sampleEnv.Get("result");
+                if (arr != null && arr!.IsArray() && arr!.Count() > 0) {
+                    JsonValue? r0 = arr!.At(0);
+                    if (r0 != null && r0!.IsObject()) {
+                        for (int k = 0; k < r0!.Count(); k = k + 1) {
+                            string cn = r0!.KeyAt(k);
+                            JsonValue? v = r0!.ValAt(k);
+                            string tp = (cn == "_id" || (v != null && v!.IsInt())) ? "INT64"
+                                : ((v != null && v!.IsBool()) ? "BOOL"
+                                : ((v != null && v!.IsNumber()) ? "FLOAT64" : "VARSTR"));
+                            if (cn == "_id") { tp = "INT32"; }
+                            cached.Add(new ColumnMeta(cn, tp, false, cn == "_id", "", ""));
+                        }
+                    }
+                }
+            }
+        } catch (Exception) { }
+
+        if (cached.Count == 0 && this.remoteTableCols.ContainsKey(tm.name)) {
+            List<ColumnMeta> prev = this.remoteTableCols[tm.name];
+            for (int i = 0; i < prev.Count; i = i + 1) { cached.Add(prev[i]); }
+        }
+        if (cached.Count == 0) {
+            cached.Add(new ColumnMeta("_id", "INT32", false, true, "", "1-based 槽位主键"));
+        } else {
+            this.remoteTableCols[tm.name] = cached;
+        }
+        tm.columns = cached;
+
+        StringBuilder ddl = new StringBuilder();
+        ddl.Append("-- 远程 ZanDB Server RecordTable\nCREATE TABLE \"" + tm.name + "\" (\n");
+        for (int i = 0; i < tm.columns.Count; i = i + 1) {
+            if (i > 0) { ddl.Append(",\n"); }
+            ddl.Append("  \"" + tm.columns[i].name + "\" " + tm.columns[i].dataType
+                + (tm.columns[i].primaryKey ? " PRIMARY KEY" : ""));
+        }
+        ddl.Append("\n);");
+        tm.ddl = ddl.ToString();
+    }
+
+    async void PopulateRemoteCollectionMetaLockedAsync(ZanDbClient cli, TableMeta tm) {
+        tm.columns.Add(new ColumnMeta("_id", "INT32", false, true, "", "文档主键"));
+        HashSet<string> seen = new HashSet<string>();
+        seen.Add("_id");
+        seen.Add("_doc");
+        try {
+            JsonValue qEnv = await cli.QueryAsync(tm.name, null, 20, 0);
+            string err = "";
+            if (ZanDbConnection.IsEnvelopeOk(qEnv, out err)) {
+                JsonValue? arr = qEnv.Get("result");
+                if (arr != null && arr!.IsArray()) {
+                    tm.rowCountEstimate = (long)arr!.Count();
+                    for (int i = 0; i < arr!.Count(); i = i + 1) {
+                        JsonValue? d = arr!.At(i);
+                        if (d != null && d!.IsObject()) {
+                            for (int k = 0; k < d!.Count(); k = k + 1) {
+                                string fn = d!.KeyAt(k);
+                                if (fn.Length > 0 && seen.Add(fn)) {
+                                    tm.columns.Add(new ColumnMeta(fn, "JSON_FIELD", true, false, "", ""));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            JsonValue idxEnv = await cli.ListIndexesAsync(tm.name);
+            string idxErr = "";
+            if (ZanDbConnection.IsEnvelopeOk(idxEnv, out idxErr)) {
+                JsonValue? idxArr = idxEnv.Get("result");
+                if (idxArr != null && idxArr!.IsArray()) {
+                    for (int i = 0; i < idxArr!.Count(); i = i + 1) {
+                        JsonValue? it = idxArr!.At(i);
+                        if (it != null && it!.IsObject()) {
+                            JsonValue? tv = it!.Get("type");
+                            JsonValue? fv = it!.Get("field");
+                            string tp = tv != null ? tv!.AsString("field") : "field";
+                            string fld = fv != null ? fv!.AsString("") : "";
+                            if (fld.Length > 0) {
+                                tm.indexes.Add(new IndexMeta(tp + "_" + fld, false, fld, tp.ToUpper()));
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception) { }
+        tm.columns.Add(new ColumnMeta("_doc", "JSON", false, false, "{}", "完整 JSON 文档"));
+        tm.ddl = "-- 远程 ZanDB Server Collection\nCREATE COLLECTION \"" + tm.name + "\";";
+    }
+
+    async string ResolveRemoteObjectKindLockedAsync(string name) {
+        string kind = "";
+        if (this.remoteObjKinds.TryGetValue(name, out kind) && kind != null && kind.Length > 0) {
+            return kind;
+        }
+        SchemaCatalog tmp = new SchemaCatalog();
+        await this.IntrospectRemoteCatalogLockedAsync(tmp);
+        if (this.remoteObjKinds.TryGetValue(name, out kind) && kind != null && kind.Length > 0) {
+            return kind;
+        }
+        return "DOCUMENT";
+    }
+
+    // ---- 远程 SELECT / 近邻搜索 / 全文搜索 ----
+
+    internal async DbResult ExecuteRemoteSelectLockedAsync(ZanSelectSpec spec) {
+        if (this.remoteClient == null) {
+            throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite);
+        }
+        ZanDbClient cli = this.remoteClient!;
+        string tbl = spec.tableName;
+        string kind = await this.ResolveRemoteObjectKindLockedAsync(tbl);
+
+        if (kind == "VECTOR") {
+            if (spec.nearVectorJson.Length > 0) {
+                return await this.RemoteSearchVectorTableLockedAsync(tbl, spec.nearVectorJson, spec.limit > 0 ? spec.limit : 10);
+            }
+            return await this.RemoteSelectVectorRowsLockedAsync(cli, tbl, spec);
+        }
+        if (kind == "TABLE") {
+            return await this.RemoteSelectRecordRowsLockedAsync(cli, tbl, spec);
+        }
+        if (spec.matchQuery.Length > 0) {
+            string mf = spec.matchField.Length > 0 ? spec.matchField : "body";
+            return await this.RemoteSearchCollectionTextLockedAsync(tbl, mf, spec.matchQuery, spec.limit > 0 ? spec.limit : 20);
+        }
+        return await this.RemoteSelectCollectionDocsLockedAsync(cli, tbl, spec);
+    }
+
+    async DbResult RemoteSelectRecordRowsLockedAsync(ZanDbClient cli, string tbl, ZanSelectSpec spec) {
+        List<JsonValue> rows = new List<JsonValue>();
+        int singleId = ZanDbConnection.TryExtractSingleIdEq(spec);
+        if (singleId > 0) {
+            JsonValue got = this.RequireRemoteOk(await cli.RecordGetAsync(tbl, singleId), "record_get");
+            if (got != null && got.IsObject() && ZanDbConnection.EvalJsonWhere(got, spec.orGroups)) {
+                rows.Add(got);
+            }
+        } else {
+            int pullLim = (spec.orGroups.Count == 0 && spec.orderByCol.Length == 0 && !spec.isCountOnly && spec.limit > 0 && spec.limit <= 1000)
+                ? spec.limit
+                : 1000;
+            int pullSkip = (pullLim == spec.limit) ? spec.offset : 0;
+            JsonValue arr = this.RequireRemoteOk(await cli.RecordQueryAsync(tbl, null, pullLim, pullSkip), "record_query");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i = i + 1) {
+                    JsonValue? r = arr.At(i);
+                    if (r != null && r!.IsObject() && ZanDbConnection.EvalJsonWhere(r!, spec.orGroups)) {
+                        rows.Add(r!);
+                    }
+                }
+            }
+            if (pullSkip > 0) {
+                spec.offset = 0;
+            }
+        }
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(rows.Count));
+        }
+
+        if (spec.orderByCol.Length > 0) {
+            ZanDbConnection.SortJsonDocs(rows, spec.orderByCol, spec.orderDesc);
+        }
+
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = rows.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) {
+            end = start + spec.limit;
+        }
+
+        List<string> cols = new List<string>();
+        if (!spec.selectAll && spec.projCols.Count > 0) {
+            for (int i = 0; i < spec.projCols.Count; i = i + 1) { cols.Add(spec.projCols[i]); }
+        } else if (rows.Count > 0) {
+            for (int i = 0; i < rows[0].Count(); i = i + 1) { cols.Add(rows[0].KeyAt(i)); }
+        } else if (this.remoteTableCols.ContainsKey(tbl)) {
+            List<ColumnMeta> cm = this.remoteTableCols[tbl];
+            for (int i = 0; i < cm.Count; i = i + 1) { cols.Add(cm[i].name); }
+        } else {
+            cols.Add("_id");
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(cols.Count);
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            res.AddColumnName((!spec.selectAll && c < spec.projAliases.Count) ? spec.projAliases[c] : cols[c]);
+        }
+        for (int r = start; r < end; r = r + 1) {
+            JsonValue obj = rows[r];
+            List<string> cells = new List<string>();
+            for (int c = 0; c < cols.Count; c = c + 1) {
+                cells.Add(ZanDbConnection.JsonValToDisplay(obj.Get(cols[c])));
+            }
+            res.AddRow(cells);
+        }
+        return res;
+    }
+
+    async DbResult RemoteSelectCollectionDocsLockedAsync(ZanDbClient cli, string tbl, ZanSelectSpec spec) {
+        List<JsonValue> docs = new List<JsonValue>();
+        int singleId = ZanDbConnection.TryExtractSingleIdEq(spec);
+        if (singleId > 0) {
+            JsonValue got = this.RequireRemoteOk(await cli.GetAsync(tbl, singleId), "get");
+            if (got != null && got.IsObject()) {
+                got.Set("_id", JsonValue.NewInt(singleId));
+                if (ZanDbConnection.EvalJsonWhere(got, spec.orGroups)) { docs.Add(got); }
+            }
+        } else {
+            JsonValue arr = this.RequireRemoteOk(await cli.QueryAsync(tbl, null, 1000, 0), "query");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i = i + 1) {
+                    JsonValue? d = arr.At(i);
+                    if (d != null && d!.IsObject() && ZanDbConnection.EvalJsonWhere(d!, spec.orGroups)) {
+                        docs.Add(d!);
+                    }
+                }
+            }
+        }
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(docs.Count));
+        }
+        if (spec.orderByCol.Length > 0) {
+            ZanDbConnection.SortJsonDocs(docs, spec.orderByCol, spec.orderDesc);
+        }
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = docs.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) { end = start + spec.limit; }
+        return ZanDbConnection.ProjectCollectionDocsToResult(null, docs, start, end, spec, false, null);
+    }
+
+    internal async DbResult RemoteSearchCollectionTextLockedAsync(string coll, string field, string queryText, int k) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        ZanDbClient cli = this.remoteClient!;
+        JsonValue hitsArr = this.RequireRemoteOk(await cli.SearchTextAsync(coll, field, queryText, k > 0 ? k : 20), "search_text");
+        List<JsonValue> docs = new List<JsonValue>();
+        List<double> scores = new List<double>();
+        if (hitsArr != null && hitsArr.IsArray()) {
+            for (int i = 0; i < hitsArr.Count(); i = i + 1) {
+                JsonValue? h = hitsArr.At(i);
+                if (h == null || !h!.IsObject()) { continue; }
+                JsonValue? idV = h!.Get("id");
+                JsonValue? scV = h!.Get("score");
+                int id = idV != null ? idV!.AsInt(0) : 0;
+                if (id <= 0) { continue; }
+                JsonValue doc = this.RequireRemoteOk(await cli.GetAsync(coll, id), "get");
+                if (doc != null && doc.IsObject()) {
+                    doc.Set("_id", JsonValue.NewInt(id));
+                    docs.Add(doc);
+                    scores.Add(scV != null ? scV!.AsDouble(0.0) : 0.0);
+                }
+            }
+        }
+        return ZanDbConnection.ProjectCollectionDocsToResult(null, docs, 0, docs.Count, new ZanSelectSpec(), true, scores);
+    }
+
+    async DbResult RemoteSelectVectorRowsLockedAsync(ZanDbClient cli, string tbl, ZanSelectSpec spec) {
+        int totalRows = 0;
+        JsonValue st = this.RequireRemoteOk(await cli.StatsAsync(), "stats");
+        JsonValue? vts = st.Get("vectorTables");
+        if (vts != null && vts!.IsArray()) {
+            for (int i = 0; i < vts!.Count(); i = i + 1) {
+                JsonValue? o = vts!.At(i);
+                if (o != null && o!.IsObject()) {
+                    JsonValue? nv = o!.Get("name");
+                    if (nv != null && nv!.AsString("") == tbl) {
+                        JsonValue? tv = o!.Get("totalRows");
+                        JsonValue? av = o!.Get("activeRows");
+                        if (spec.isCountOnly && spec.orGroups.Count == 0) {
+                            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+                            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(av != null ? av!.AsLong(0L) : 0L));
+                        }
+                        totalRows = tv != null ? tv!.AsInt(0) : 0;
+                    }
+                }
+            }
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("_id");
+        res.AddColumnName("dimensions");
+        res.AddColumnName("l2_norm");
+        res.AddColumnName("vector_json");
+
+        int singleId = ZanDbConnection.TryExtractSingleIdEq(spec);
+        int lo = singleId > 0 ? singleId : (spec.offset + 1);
+        int hi = singleId > 0 ? singleId : totalRows;
+        int want = spec.limit > 0 ? spec.limit : 100;
+        int got = 0;
+        for (int id = lo; id <= hi && got < want; id = id + 1) {
+            JsonValue vecVal = this.RequireRemoteOk(await cli.VectorGetAsync(tbl, id), "vector_get");
+            if (vecVal == null || !vecVal.IsArray()) { continue; }
+            float[] vec = ZanDbConnection.ParseFloatVectorJson(vecVal.ToJson());
+            res.AddRow(new List<string>{
+                Convert.ToString(id),
+                Convert.ToString(vec.Length),
+                PerfMonitor.FormatRate2(ZanDbConnection.VectorL2Norm(vec)),
+                ZanDbConnection.FormatVectorJson(vec)
+            });
+            got = got + 1;
+        }
+        return res;
+    }
+
+    internal async DbResult RemoteSearchVectorTableLockedAsync(string tbl, string vecJson, int k) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        ZanDbClient cli = this.remoteClient!;
+        float[] qVec = ZanDbConnection.ParseFloatVectorJson(vecJson);
+        JsonValue hitsArr = this.RequireRemoteOk(await cli.VectorSearchAsync(tbl, qVec, k > 0 ? k : 10, 64), "vector_search");
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("_id");
+        res.AddColumnName("_distance");
+        res.AddColumnName("dimensions");
+        res.AddColumnName("vector_json");
+        if (hitsArr != null && hitsArr.IsArray()) {
+            for (int i = 0; i < hitsArr.Count(); i = i + 1) {
+                JsonValue? h = hitsArr.At(i);
+                if (h == null || !h!.IsObject()) { continue; }
+                JsonValue? idV = h!.Get("id");
+                JsonValue? distV = h!.Get("distance");
+                int id = idV != null ? idV!.AsInt(0) : 0;
+                double dist = distV != null ? distV!.AsDouble(0.0) : 0.0;
+                string vStr = "[]";
+                int dims = qVec.Length;
+                if (id > 0) {
+                    JsonValue rawV = this.RequireRemoteOk(await cli.VectorGetAsync(tbl, id), "vector_get");
+                    if (rawV != null && rawV.IsArray()) {
+                        dims = rawV.Count();
+                        vStr = rawV.ToJson();
+                    }
+                }
+                res.AddRow(new List<string>{ Convert.ToString(id), Convert.ToString(dist), Convert.ToString(dims), vStr });
+            }
+        }
+        return res;
+    }
+
+    // ---- 远程写入与 DDL ----
+
+    internal async int ExecuteRemoteInsertLockedAsync(
+            string tbl, List<string> cols, List<List<string>> rowsVals, List<List<bool>> rowsNulls, bool isUpsert) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        ZanDbClient cli = this.remoteClient!;
+        string kind = await this.ResolveRemoteObjectKindLockedAsync(tbl);
+        int affected = 0;
+
+        for (int r = 0; r < rowsVals.Count; r = r + 1) {
+            List<string> rv = rowsVals[r];
+            List<bool> rn = rowsNulls[r];
+            if (kind == "VECTOR") {
+                string vecJson = rv.Count > 0 ? rv[rv.Count - 1] : "[]";
+                for (int c = 0; c < cols.Count && c < rv.Count; c = c + 1) {
+                    if (cols[c] == "vector_json" || cols[c] == "vector") { vecJson = rv[c]; }
+                }
+                float[] vec = ZanDbConnection.ParseFloatVectorJson(vecJson);
+                this.RequireRemoteOk(await cli.VectorAddAsync(tbl, vec, this.NextWriteRequestId()), "vector_add");
+                affected = affected + 1;
+            } else if (kind == "TABLE") {
+                int explicitId = -1;
+                JsonValue rowObj = ZanDbConnection.BuildDocFromColumns(cols, rv, rn, out explicitId);
+                if (isUpsert && explicitId > 0) {
+                    this.RequireRemoteOk(await cli.RecordUpdateAsync(tbl, explicitId, rowObj, this.NextWriteRequestId()), "record_update");
+                } else {
+                    this.RequireRemoteOk(await cli.RecordInsertAsync(tbl, rowObj, this.NextWriteRequestId()), "record_insert");
+                }
+                affected = affected + 1;
+            } else {
+                int explicitId = -1;
+                JsonValue doc = ZanDbConnection.BuildDocFromColumns(cols, rv, rn, out explicitId);
+                if (explicitId > 0) {
+                    this.RequireRemoteOk(await cli.UpsertAsync(tbl, explicitId, doc, this.NextWriteRequestId()), "upsert");
+                } else {
+                    this.RequireRemoteOk(await cli.InsertAsync(tbl, doc, this.NextWriteRequestId()), "insert");
+                }
+                this.remoteObjKinds[tbl] = "DOCUMENT";
+                affected = affected + 1;
+            }
+        }
+        return affected;
+    }
+
+    internal async int ExecuteRemoteUpdateLockedAsync(
+            string tbl, List<string> setCols, List<string> setVals, List<bool> setNulls, ZanSelectSpec filterSpec) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        ZanDbClient cli = this.remoteClient!;
+        string kind = await this.ResolveRemoteObjectKindLockedAsync(tbl);
+        DbResult matched = await this.ExecuteRemoteSelectLockedAsync(filterSpec);
+        int idCol = matched.GetColumnIndex("_id");
+        if (idCol < 0) { return 0; }
+
+        int updated = 0;
+        for (int r = 0; r < matched.RowCount(); r = r + 1) {
+            int id = ZanDbConnection.ParsePositiveInt(matched.GetString(r, idCol), -1);
+            if (id <= 0) { continue; }
+            if (kind == "TABLE") {
+                JsonValue cur = this.RequireRemoteOk(await cli.RecordGetAsync(tbl, id), "record_get");
+                if (cur == null || !cur.IsObject()) { continue; }
+                cur.Remove("_id");
+                ZanDbConnection.ApplyJsonPatchColumns(cur, setCols, setVals, setNulls);
+                this.RequireRemoteOk(await cli.RecordUpdateAsync(tbl, id, cur, this.NextWriteRequestId()), "record_update");
+                updated = updated + 1;
+            } else if (kind == "DOCUMENT") {
+                JsonValue cur = this.RequireRemoteOk(await cli.GetAsync(tbl, id), "get");
+                if (cur == null || !cur.IsObject()) { continue; }
+                cur.Remove("_id");
+                ZanDbConnection.ApplyJsonPatchColumns(cur, setCols, setVals, setNulls);
+                this.RequireRemoteOk(await cli.UpdateAsync(tbl, id, cur, this.NextWriteRequestId()), "update");
+                updated = updated + 1;
+            }
+        }
+        return updated;
+    }
+
+    internal async int ExecuteRemoteDeleteLockedAsync(string tbl, ZanSelectSpec filterSpec) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        ZanDbClient cli = this.remoteClient!;
+        string kind = await this.ResolveRemoteObjectKindLockedAsync(tbl);
+        DbResult matched = await this.ExecuteRemoteSelectLockedAsync(filterSpec);
+        int idCol = matched.GetColumnIndex("_id");
+        if (idCol < 0) { return 0; }
+
+        int deleted = 0;
+        for (int r = 0; r < matched.RowCount(); r = r + 1) {
+            int id = ZanDbConnection.ParsePositiveInt(matched.GetString(r, idCol), -1);
+            if (id <= 0) { continue; }
+            if (kind == "VECTOR") {
+                this.RequireRemoteOk(await cli.VectorRemoveAsync(tbl, id, this.NextWriteRequestId()), "vector_remove");
+            } else if (kind == "TABLE") {
+                this.RequireRemoteOk(await cli.RecordDeleteAsync(tbl, id, this.NextWriteRequestId()), "record_delete");
+            } else {
+                this.RequireRemoteOk(await cli.DeleteAsync(tbl, id, this.NextWriteRequestId()), "delete");
+            }
+            deleted = deleted + 1;
+        }
+        return deleted;
+    }
+
+    internal async void RemoteCreateRecordTableLockedAsync(string tbl, JsonValue colsJson) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        this.RequireRemoteOk(await this.remoteClient!.CreateRecordTableAsync(tbl, colsJson, this.NextWriteRequestId()), "record_create_table");
+        this.remoteObjKinds[tbl] = "TABLE";
+        List<ColumnMeta> metas = new List<ColumnMeta>();
+        metas.Add(new ColumnMeta("_id", "INT32", false, true, "", ""));
+        for (int i = 0; i < colsJson.Count(); i = i + 1) {
+            JsonValue? item = colsJson.At(i);
+            if (item != null && item!.IsObject()) {
+                JsonValue? nv = item!.Get("name");
+                JsonValue? tv = item!.Get("type");
+                if (nv != null) {
+                    metas.Add(new ColumnMeta(nv!.AsString(""), tv != null ? tv!.AsString("VARSTR").ToUpper() : "VARSTR", false, false, "", ""));
+                }
+            }
+        }
+        this.remoteTableCols[tbl] = metas;
+    }
+
+    internal async void RemoteCreateVectorTableLockedAsync(string tbl, VectorIndexOptions opts) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        this.RequireRemoteOk(await this.remoteClient!.CreateVectorTableAsync(tbl, opts, this.NextWriteRequestId()), "vector_create_table");
+        this.remoteObjKinds[tbl] = "VECTOR";
+    }
+
+    internal async void RemoteEnsureCollectionIndexLockedAsync(string coll, string field, bool fullText) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        if (fullText) {
+            this.RequireRemoteOk(await this.remoteClient!.EnsureFullTextIndexAsync(coll, field, this.NextWriteRequestId()), "ensure_text_index");
+        } else {
+            this.RequireRemoteOk(await this.remoteClient!.EnsureIndexAsync(coll, field, this.NextWriteRequestId()), "ensure_index");
+        }
+        this.remoteObjKinds[coll] = "DOCUMENT";
+    }
+
+    internal async void RemoteCreateIndexLockedAsync(string tbl, string field, bool unique, bool fullText) {
+        if (this.remoteClient == null) { throw new DbException("ZanDB Server 未连接", 1, DbProvider.SQLite); }
+        string kind = await this.ResolveRemoteObjectKindLockedAsync(tbl);
+        if (kind == "TABLE") {
+            this.RequireRemoteOk(await this.remoteClient!.RecordEnsureIndexAsync(tbl, field, unique, this.NextWriteRequestId()), "record_ensure_index");
+        } else {
+            await this.RemoteEnsureCollectionIndexLockedAsync(tbl, field, fullText);
+        }
+    }
+}

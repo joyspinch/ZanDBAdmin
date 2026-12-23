@@ -5,7 +5,7 @@ using System.Text;
 namespace ZanDBAdmin;
 
 // 确定性数据库连接 URL / URI 解析与导出器（零 AI）：
-// 支持 mysql://、mariadb://、postgres://、postgresql://、opengauss://、kingbase://、
+// 支持 zandb://、zandb-server://、mysql://、mariadb://、postgres://、postgresql://、opengauss://、kingbase://、
 // sqlserver://、mssql://、redis://、rediss://、sqlite://、taos:// 等标准连接串一键互转。
 public class ConnectionUriParser {
     public static bool TryParseUri(string rawUri, ConnectionProfile target, out string error) {
@@ -22,14 +22,21 @@ public class ConnectionUriParser {
 
         int schemeSep = s.IndexOf("://", 0);
         if (schemeSep <= 0) {
-            // 兼容本地直接粘贴 .db / .sqlite 绝对路径
+            // 兼容本地直接粘贴 .zdb / .db / .sqlite 绝对路径
+            if (s.EndsWith(".zdb")) {
+                target.engine = EngineKind.ZanDB;
+                target.filePath = s;
+                target.database = "main";
+                target.name = ConnectionUriParser.FileStem(s);
+                return true;
+            }
             if (s.StartsWith("/") || s.EndsWith(".db") || s.EndsWith(".sqlite") || s.EndsWith(".sqlite3")) {
                 target.engine = EngineKind.SQLite;
                 target.filePath = s;
                 target.name = ConnectionUriParser.FileStem(s);
                 return true;
             }
-            error = "未识别的 URL 格式（示例：mysql://user:pass@127.0.0.1:3306/dbname）";
+            error = "未识别的 URL 格式（示例：zandb:///path/app.zdb 或 zandb-server://client:token@127.0.0.1:19740）";
             return false;
         }
 
@@ -38,7 +45,17 @@ public class ConnectionUriParser {
 
         int engine = -1;
         bool forceTls = false;
-        if (scheme == "mysql") { engine = EngineKind.MySQL; }
+        if (scheme == "zandb-local" || scheme == "zdb") { engine = EngineKind.ZanDB; }
+        else if (scheme == "zandb-server" || scheme == "zandbsrv") { engine = EngineKind.ZanDBServer; }
+        else if (scheme == "zandb") {
+            string probeRest = rest;
+            int qProbe = probeRest.IndexOf("?", 0);
+            if (qProbe >= 0) { probeRest = probeRest.Substring(0, qProbe); }
+            bool looksLocalPath = probeRest.StartsWith("/") || probeRest.EndsWith(".zdb")
+                || (probeRest.Length >= 2 && (probeRest[1] & 255) == 58);
+            engine = looksLocalPath ? EngineKind.ZanDB : EngineKind.ZanDBServer;
+        }
+        else if (scheme == "mysql") { engine = EngineKind.MySQL; }
         else if (scheme == "mariadb") { engine = EngineKind.MariaDB; }
         else if (scheme == "postgres" || scheme == "postgresql" || scheme == "pgsql") { engine = EngineKind.PostgreSQL; }
         else if (scheme == "opengauss") { engine = EngineKind.OpenGauss; }
@@ -63,13 +80,14 @@ public class ConnectionUriParser {
             rest = rest.Substring(0, qPos);
         }
 
-        if (engine == EngineKind.SQLite) {
+        if (engine == EngineKind.SQLite || engine == EngineKind.ZanDB) {
             string path = ConnectionUriParser.PercentDecode(rest);
             if (path.Length == 0) {
-                error = "SQLite URL 缺少文件路径（示例：sqlite:///tmp/demo.db）";
+                error = (engine == EngineKind.ZanDB ? "ZanDB" : "SQLite")
+                    + " URL 缺少文件路径（示例：" + (engine == EngineKind.ZanDB ? "zandb:///tmp/app.zdb" : "sqlite:///tmp/demo.db") + "）";
                 return false;
             }
-            target.engine = EngineKind.SQLite;
+            target.engine = engine;
             target.filePath = path;
             target.database = "main";
             if (target.name.Length == 0 || target.name == "新建连接") {
@@ -166,6 +184,13 @@ public class ConnectionUriParser {
 
     public static string ToUri(ConnectionProfile p, bool includePassword) {
         if (p == null) { return ""; }
+        if (p.engine == EngineKind.ZanDB) {
+            string baseUri = "zandb://" + (p.filePath != null ? p.filePath : "");
+            if (p.readOnly) {
+                return baseUri + "?readonly=true";
+            }
+            return baseUri;
+        }
         if (p.engine == EngineKind.SQLite) {
             return "sqlite://" + (p.filePath != null ? p.filePath : "");
         }
@@ -257,10 +282,12 @@ public class ConnectionUriParser {
     }
 
     static string FileStem(string path) {
-        if (path == null || path.Length == 0) { return "SQLite 数据库"; }
+        if (path == null || path.Length == 0) { return "ZanDB 数据库"; }
         int slash = path.LastIndexOf("/");
-        string name = slash >= 0 ? path.Substring(slash + 1, path.Length - slash - 1) : path;
-        return name.Length > 0 ? name : "SQLite 数据库";
+        int bslash = path.LastIndexOf("\\");
+        int cut = slash > bslash ? slash : bslash;
+        string name = cut >= 0 ? path.Substring(cut + 1, path.Length - cut - 1) : path;
+        return name.Length > 0 ? name : "ZanDB 数据库";
     }
 
     static int HexVal(int ch) {

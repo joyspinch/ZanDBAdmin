@@ -1,0 +1,838 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Search;
+using Zan.Data.ZanDb;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// ZanDbConnection SELECT 查询解析、多模索引下推（RecordTable / Collection / VectorTable / ZanStore KV）与 EXPLAIN 执行计划分片。
+public partial class ZanDbConnection {
+    // ---- SELECT 解析与多模下推执行 ----
+
+    static ZanSelectSpec ParseSelectSpec(List<ZanSqlTok> toks, int startPos, out bool isNoFromScalar, out string scalarVal, out string scalarAlias) {
+        isNoFromScalar = false;
+        scalarVal = "1";
+        scalarAlias = "value";
+        ZanSelectSpec spec = new ZanSelectSpec();
+        int p = startPos;
+
+        if (ZanDbConnection.TokAt(toks, p).IsKw("DISTINCT")) { p = p + 1; }
+
+        // 解析投影列表
+        if (ZanDbConnection.TokAt(toks, p).IsPunct("*")) {
+            spec.selectAll = true;
+            p = p + 1;
+        } else if (ZanDbConnection.TokAt(toks, p).IsKw("COUNT") && ZanDbConnection.TokAt(toks, p + 1).IsPunct("(")) {
+            spec.isCountOnly = true;
+            spec.selectAll = false;
+            p = p + 2;
+            while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                p = p + 1;
+            }
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+            string alias = "COUNT(*)";
+            if (ZanDbConnection.TokAt(toks, p).IsKw("AS")) {
+                p = p + 1;
+                alias = ZanDbConnection.TokAt(toks, p).text;
+                p = p + 1;
+            } else if (ZanDbConnection.TokAt(toks, p).kind == ZanSqlTok.KindWord && !ZanDbConnection.TokAt(toks, p).IsKw("FROM")) {
+                alias = ZanDbConnection.TokAt(toks, p).text;
+                p = p + 1;
+            }
+            spec.projAliases.Add(alias);
+        } else {
+            // 检查是否为无 FROM 探针查询：SELECT 1 / SELECT VERSION()
+            int saveP = p;
+            bool hasFrom = false;
+            for (int k = p; k < toks.Count; k = k + 1) {
+                if (toks[k].IsPunct(";")) { break; }
+                if (toks[k].IsKw("FROM")) { hasFrom = true; break; }
+            }
+            if (!hasFrom) {
+                isNoFromScalar = true;
+                ZanSqlTok first = ZanDbConnection.TokAt(toks, saveP);
+                if (first.IsKw("VERSION") || first.IsKw("ZANDB_VERSION")) {
+                    scalarAlias = "version";
+                    scalarVal = "ZanDB 1.0";
+                } else {
+                    scalarAlias = first.text.Length > 0 ? first.text : "1";
+                    scalarVal = first.text.Length > 0 ? first.text : "1";
+                }
+                return spec;
+            }
+
+            spec.selectAll = false;
+            while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsKw("FROM")) {
+                if (ZanDbConnection.TokAt(toks, p).IsPunct("*")) {
+                    spec.selectAll = true;
+                    p = p + 1;
+                } else {
+                    string col = ZanDbConnection.ParseObjectName(toks, ref p);
+                    string alias = col;
+                    if (ZanDbConnection.TokAt(toks, p).IsKw("AS")) {
+                        p = p + 1;
+                        alias = ZanDbConnection.TokAt(toks, p).text;
+                        p = p + 1;
+                    }
+                    if (col.Length > 0) {
+                        spec.projCols.Add(col);
+                        spec.projAliases.Add(alias);
+                    }
+                }
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                else { break; }
+            }
+        }
+
+        if (!ZanDbConnection.TokAt(toks, p).IsKw("FROM")) {
+            isNoFromScalar = true;
+            return spec;
+        }
+        p = p + 1;
+        spec.tableName = ZanDbConnection.ParseObjectName(toks, ref p);
+
+        // 可选表别名（如 FROM orders o WHERE ...）
+        ZanSqlTok afterTbl = ZanDbConnection.TokAt(toks, p);
+        if ((afterTbl.kind == ZanSqlTok.KindWord || afterTbl.kind == ZanSqlTok.KindIdent)
+            && !afterTbl.IsKw("WHERE") && !afterTbl.IsKw("NEAR")
+            && !afterTbl.IsKw("ORDER") && !afterTbl.IsKw("LIMIT") && !afterTbl.IsKw("OFFSET")) {
+            p = p + 1;
+        }
+
+        while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(";")) {
+            ZanSqlTok cur = ZanDbConnection.TokAt(toks, p);
+            if (cur.IsKw("NEAR")) {
+                p = p + 1;
+                bool nNull = false;
+                spec.nearVectorJson = ZanDbConnection.ReadScalarLiteral(toks, ref p, out nNull);
+            } else if (cur.IsKw("WHERE")) {
+                p = p + 1;
+                ZanDbConnection.ParseWhereDisjunction(toks, ref p, spec);
+            } else if (cur.IsKw("ORDER") && ZanDbConnection.TokAt(toks, p + 1).IsKw("BY")) {
+                p = p + 2;
+                spec.orderByCol = ZanDbConnection.ParseObjectName(toks, ref p);
+                if (ZanDbConnection.TokAt(toks, p).IsKw("DESC")) {
+                    spec.orderDesc = true;
+                    p = p + 1;
+                } else if (ZanDbConnection.TokAt(toks, p).IsKw("ASC")) {
+                    spec.orderDesc = false;
+                    p = p + 1;
+                }
+            } else if (cur.IsKw("LIMIT")) {
+                p = p + 1;
+                bool lNull = false;
+                string firstNum = ZanDbConnection.ReadScalarLiteral(toks, ref p, out lNull);
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) {
+                    p = p + 1;
+                    bool l2Null = false;
+                    string secondNum = ZanDbConnection.ReadScalarLiteral(toks, ref p, out l2Null);
+                    spec.offset = ZanDbConnection.ParseNonNegInt(firstNum, 0);
+                    spec.limit = ZanDbConnection.ParseNonNegInt(secondNum, 100);
+                } else {
+                    spec.limit = ZanDbConnection.ParseNonNegInt(firstNum, 100);
+                }
+            } else if (cur.IsKw("OFFSET")) {
+                p = p + 1;
+                bool oNull = false;
+                spec.offset = ZanDbConnection.ParseNonNegInt(ZanDbConnection.ReadScalarLiteral(toks, ref p, out oNull), 0);
+            } else {
+                p = p + 1;
+            }
+        }
+        return spec;
+    }
+
+    internal static void ParseWhereDisjunction(List<ZanSqlTok> toks, ref int p, ZanSelectSpec spec) {
+        List<ZanWhereAtom> curGroup = new List<ZanWhereAtom>();
+        while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof) {
+            ZanSqlTok t = ZanDbConnection.TokAt(toks, p);
+            if (t.IsPunct(";") || t.IsKw("ORDER") || t.IsKw("LIMIT") || t.IsKw("OFFSET") || t.IsKw("GROUP")) {
+                break;
+            }
+            if (t.IsPunct("(") || t.IsPunct(")")) {
+                p = p + 1;
+                continue;
+            }
+            // WHERE 1 = 1 或 1 = 0 恒真/恒假快速兼容
+            if (t.kind == ZanSqlTok.KindNum && ZanDbConnection.TokAt(toks, p + 1).kind == ZanSqlTok.KindOp
+                && ZanDbConnection.TokAt(toks, p + 2).kind == ZanSqlTok.KindNum) {
+                string lhs = t.text;
+                string op = ZanDbConnection.TokAt(toks, p + 1).text;
+                string rhs = ZanDbConnection.TokAt(toks, p + 2).text;
+                p = p + 3;
+                bool tautology = (op == "=" && lhs == rhs) || (op == "!=" && lhs != rhs);
+                if (!tautology) {
+                    ZanWhereAtom imp = new ZanWhereAtom();
+                    imp.col = "__impossible__";
+                    imp.op = "=";
+                    imp.val = "1";
+                    curGroup.Add(imp);
+                }
+            } else if (t.IsKw("MATCH") && ZanDbConnection.TokAt(toks, p + 1).IsPunct("(")) {
+                p = p + 2;
+                string mf = ZanDbConnection.ParseObjectName(toks, ref p);
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                bool mqNull = false;
+                string mq = ZanDbConnection.ReadScalarLiteral(toks, ref p, out mqNull);
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+                spec.matchField = mf;
+                spec.matchQuery = mq;
+            } else {
+                string col = ZanDbConnection.ParseObjectName(toks, ref p);
+                ZanSqlTok opTok = ZanDbConnection.TokAt(toks, p);
+                ZanWhereAtom atom = new ZanWhereAtom();
+                atom.col = col;
+
+                if (opTok.IsKw("IS")) {
+                    p = p + 1;
+                    if (ZanDbConnection.TokAt(toks, p).IsKw("NOT")) {
+                        p = p + 1;
+                        if (ZanDbConnection.TokAt(toks, p).IsKw("NULL")) { p = p + 1; }
+                        atom.op = "IS NOT NULL";
+                    } else {
+                        if (ZanDbConnection.TokAt(toks, p).IsKw("NULL")) { p = p + 1; }
+                        atom.op = "IS NULL";
+                    }
+                    curGroup.Add(atom);
+                } else if (opTok.IsKw("NOT") && ZanDbConnection.TokAt(toks, p + 1).IsKw("IN")) {
+                    p = p + 2;
+                    atom.op = "NOT IN";
+                    ZanDbConnection.ParseInList(toks, ref p, atom.inValues);
+                    curGroup.Add(atom);
+                } else if (opTok.IsKw("IN")) {
+                    p = p + 1;
+                    atom.op = "IN";
+                    ZanDbConnection.ParseInList(toks, ref p, atom.inValues);
+                    curGroup.Add(atom);
+                } else if (opTok.IsKw("LIKE") || opTok.IsKw("ILIKE")) {
+                    atom.op = opTok.IsKw("ILIKE") ? "ILIKE" : "LIKE";
+                    p = p + 1;
+                    bool vNull = false;
+                    atom.val = ZanDbConnection.ReadScalarLiteral(toks, ref p, out vNull);
+                    atom.valIsNull = vNull;
+                    curGroup.Add(atom);
+                } else if (opTok.IsKw("MATCH")) {
+                    p = p + 1;
+                    bool mqNull = false;
+                    spec.matchField = col;
+                    spec.matchQuery = ZanDbConnection.ReadScalarLiteral(toks, ref p, out mqNull);
+                } else if (opTok.kind == ZanSqlTok.KindOp) {
+                    atom.op = opTok.text;
+                    p = p + 1;
+                    bool vNull = false;
+                    atom.val = ZanDbConnection.ReadScalarLiteral(toks, ref p, out vNull);
+                    atom.valIsNull = vNull;
+                    curGroup.Add(atom);
+                } else {
+                    break;
+                }
+            }
+
+            ZanSqlTok sep = ZanDbConnection.TokAt(toks, p);
+            while (sep.IsPunct(")")) { p = p + 1; sep = ZanDbConnection.TokAt(toks, p); }
+            if (sep.IsKw("AND")) {
+                p = p + 1;
+            } else if (sep.IsKw("OR")) {
+                p = p + 1;
+                if (curGroup.Count > 0) { spec.orGroups.Add(curGroup); }
+                curGroup = new List<ZanWhereAtom>();
+            } else {
+                break;
+            }
+        }
+        if (curGroup.Count > 0) {
+            spec.orGroups.Add(curGroup);
+        }
+    }
+
+    static void ParseInList(List<ZanSqlTok> toks, ref int p, List<string> outList) {
+        if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) { p = p + 1; }
+        while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+            bool isN = false;
+            string v = ZanDbConnection.ReadScalarLiteral(toks, ref p, out isN);
+            if (!isN) { outList.Add(v); }
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+            else { break; }
+        }
+        if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+    }
+
+    async DbResult ExecuteSelectLockedAsync(List<ZanSqlTok> toks, int startPos) {
+        bool isNoFrom = false;
+        string scalarVal = "1";
+        string scalarAlias = "1";
+        ZanSelectSpec spec = ZanDbConnection.ParseSelectSpec(toks, startPos, out isNoFrom, out scalarVal, out scalarAlias);
+        if (isNoFrom) {
+            if (scalarAlias == "version") {
+                string ver = this.isRemote ? "ZanDB Server 1.0" : "ZanDB 1.0";
+                return ZanDbConnection.SingleCellResult("version", ver);
+            }
+            return ZanDbConnection.SingleCellResult(scalarAlias, scalarVal);
+        }
+
+        if (this.isRemote) {
+            return await this.ExecuteRemoteSelectLockedAsync(spec);
+        }
+        return this.ExecuteLocalSelectLocked(spec);
+    }
+
+    DbResult ExecuteLocalSelectLocked(ZanSelectSpec spec) {
+        if (this.localDb == null || !this.localDb!.IsOpen()) {
+            throw new DbException("本地 ZanDB 未打开", 1, DbProvider.SQLite);
+        }
+        ZanDatabase db = this.localDb!;
+        string tbl = spec.tableName;
+
+        if (tbl == "__zandb_kv__") {
+            return this.SelectFromLocalKvLocked(db.Kv(), spec);
+        }
+
+        List<string> rts = db.ListRecordTables();
+        if (rts.Contains(tbl)) {
+            RecordTable rt = db.GetRecordTable(tbl, null);
+            if (rt == null || !rt.IsOpen()) {
+                throw new DbException("打开 RecordTable 失败: " + tbl, 1, DbProvider.SQLite);
+            }
+            return this.SelectFromLocalRecordTableLocked(rt, spec);
+        }
+
+        List<string> vts = db.ListVectorTables();
+        if (vts.Contains(tbl)) {
+            VectorTable vt = db.GetVectorTable(tbl, new VectorIndexOptions(0, 0, true));
+            if (vt == null || !vt.IsOpen()) {
+                throw new DbException("打开 VectorTable 失败: " + tbl, 1, DbProvider.SQLite);
+            }
+            if (spec.nearVectorJson.Length > 0) {
+                int k = spec.limit > 0 ? spec.limit : 10;
+                return this.LocalSearchVectorTableWithInstanceLocked(vt, spec.nearVectorJson, k);
+            }
+            return this.SelectFromLocalVectorTableLocked(vt, spec);
+        }
+
+        List<string> cols = db.ListCollections();
+        if (cols.Contains(tbl)) {
+            Collection col = db.GetCollection(tbl);
+            if (spec.matchQuery.Length > 0) {
+                string mf = spec.matchField.Length > 0 ? spec.matchField : "body";
+                int k = spec.limit > 0 ? spec.limit : 20;
+                return this.LocalSearchCollectionTextLocked(tbl, mf, spec.matchQuery, k);
+            }
+            return this.SelectFromLocalCollectionLocked(col, spec);
+        }
+
+        throw new DbException("ZanDB 中不存在数据表、文档集合或向量表: " + tbl, 1, DbProvider.SQLite);
+    }
+
+    DbResult SelectFromLocalRecordTableLocked(RecordTable rt, ZanSelectSpec spec) {
+        RecordSchema schema = rt.Schema();
+        List<string> allCols = new List<string>();
+        bool hasExplicitId = false;
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            if (schema.columns[i].name == "_id") { hasExplicitId = true; break; }
+        }
+        if (!hasExplicitId) { allCols.Add("_id"); }
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            allCols.Add(schema.columns[i].name);
+        }
+
+        // 无 WHERE 且纯 COUNT(*)：O(1) 直接返回活跃行数
+        if (spec.isCountOnly && spec.orGroups.Count == 0) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(rt.Count()));
+        }
+
+        List<RecordRow> matched = this.FetchMatchedRecordRowsLocked(rt, spec);
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(matched.Count));
+        }
+
+        // 排序（若无显式 ORDER BY，默认按物理槽位 _id 升序保持确定性）
+        if (spec.orderByCol.Length > 0) {
+            int sortType = ZanDbConnection.ResolveRecordColDataType(schema, spec.orderByCol);
+            ZanDbConnection.SortRecordRows(matched, spec.orderByCol, sortType, spec.orderDesc);
+        }
+
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = matched.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) {
+            end = start + spec.limit;
+        }
+
+        List<string> outCols = spec.selectAll || spec.projCols.Count == 0 ? allCols : spec.projCols;
+        List<string> outAliases = spec.selectAll || spec.projAliases.Count == 0 ? outCols : spec.projAliases;
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(outCols.Count);
+        for (int c = 0; c < outAliases.Count; c = c + 1) {
+            res.AddColumnName(outAliases[c]);
+        }
+
+        for (int r = start; r < end; r = r + 1) {
+            RecordRow row = matched[r];
+            List<string> cells = new List<string>();
+            for (int c = 0; c < outCols.Count; c = c + 1) {
+                cells.Add(ZanDbConnection.ExtractRecordCellText(row, schema, outCols[c]));
+            }
+            res.AddRow(cells);
+        }
+        return res;
+    }
+
+    // 智能索引下推：单合取分支优先命中 _id O(1) 物理寻址或 .zidx 二级哈希/范围索引。
+    internal List<RecordRow> FetchMatchedRecordRowsLocked(RecordTable rt, ZanSelectSpec spec) {
+        RecordSchema schema = rt.Schema();
+        List<RecordRow> matched = new List<RecordRow>();
+
+        if (spec.orGroups.Count == 1) {
+            List<ZanWhereAtom> grp = spec.orGroups[0];
+            for (int i = 0; i < grp.Count; i = i + 1) {
+                ZanWhereAtom a = grp[i];
+                if (a.col == "_id" && a.op == "=" && !a.valIsNull) {
+                    int targetId = ZanDbConnection.ParsePositiveInt(a.val, -1);
+                    if (targetId > 0) {
+                        RecordRow? hit = rt.Get(targetId);
+                        if (hit != null && ZanDbConnection.EvalRecordWhere(hit!, schema, spec.orGroups)) {
+                            matched.Add(hit!);
+                        }
+                    }
+                    return matched;
+                }
+                if (a.op == "=" && !a.valIsNull && rt.HasIndex(a.col)) {
+                    List<int> ids = rt.FindIdsByIndex(a.col, a.val);
+                    for (int k = 0; k < ids.Count; k = k + 1) {
+                        RecordRow? cand = rt.Get(ids[k]);
+                        if (cand != null && ZanDbConnection.EvalRecordWhere(cand!, schema, spec.orGroups)) {
+                            matched.Add(cand!);
+                        }
+                    }
+                    return matched;
+                }
+            }
+        }
+
+        bool canFastSlice = spec.orGroups.Count == 0 && spec.orderByCol.Length == 0 && !spec.isCountOnly && spec.limit >= 0;
+        int fastNeed = canFastSlice ? (spec.offset + spec.limit) : -1;
+
+        rt.Scan((int _rid, RecordRow r) => {
+            if (spec.orGroups.Count == 0 || ZanDbConnection.EvalRecordWhere(r, schema, spec.orGroups)) {
+                matched.Add(r);
+                if (fastNeed >= 0 && matched.Count >= fastNeed) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        return matched;
+    }
+
+    static DbResult SelectFromLocalCollectionLocked(Collection col, ZanSelectSpec spec) {
+        if (spec.isCountOnly && spec.orGroups.Count == 0) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(col.Count()));
+        }
+
+        List<JsonValue>? docs = null;
+        if (spec.orGroups.Count == 1 && spec.orGroups[0].Count >= 1) {
+            ZanWhereAtom a0 = spec.orGroups[0][0];
+            if (a0.col == "_id" && a0.op == "=" && !a0.valIsNull) {
+                docs = new List<JsonValue>();
+                int id = ZanDbConnection.ParsePositiveInt(a0.val, -1);
+                if (id > 0) {
+                    JsonValue? d = col.FindById(id);
+                    if (d != null) {
+                        d!.Set("_id", JsonValue.NewInt(id));
+                        docs!.Add(d!);
+                    }
+                }
+            } else if (a0.op == "=" && !a0.valIsNull && a0.col != "_doc") {
+                docs = col.FindByIndex(a0.col, a0.val);
+            }
+        }
+        if (docs == null) {
+            int maxScan = (spec.orGroups.Count == 0 && spec.orderByCol.Length == 0 && spec.limit > 0)
+                ? (spec.offset + spec.limit)
+                : 0;
+            docs = col.FindRange(0, 0, maxScan);
+        }
+
+        List<JsonValue> srcDocs = docs!;
+        List<JsonValue> filtered = new List<JsonValue>();
+        for (int i = 0; i < srcDocs.Count; i = i + 1) {
+            JsonValue d = srcDocs[i];
+            if (d != null && d.IsObject() && ZanDbConnection.EvalJsonWhere(d, spec.orGroups)) {
+                filtered.Add(d);
+            }
+        }
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(filtered.Count));
+        }
+
+        if (spec.orderByCol.Length > 0) {
+            ZanDbConnection.SortJsonDocs(filtered, spec.orderByCol, spec.orderDesc);
+        }
+
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = filtered.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) {
+            end = start + spec.limit;
+        }
+
+        return ZanDbConnection.ProjectCollectionDocsToResult(col.keyDict, filtered, start, end, spec, false, null);
+    }
+
+    DbResult LocalSearchCollectionTextLocked(string collName, string field, string queryText, int k) {
+        if (this.localDb == null || !this.localDb!.ListCollections().Contains(collName)) {
+            throw new DbException("文档集合不存在: " + collName, 1, DbProvider.SQLite);
+        }
+        Collection col = this.localDb!.GetCollection(collName);
+        List<Bm25Hit> hits = col.SearchText(field, queryText, k > 0 ? k : 20);
+        List<JsonValue> docs = new List<JsonValue>();
+        List<double> scores = new List<double>();
+        for (int i = 0; i < hits.Count; i = i + 1) {
+            JsonValue? d = col.FindById(hits[i].id);
+            if (d != null && d!.IsObject()) {
+                d!.Set("_id", JsonValue.NewInt(hits[i].id));
+                docs.Add(d!);
+                scores.Add(hits[i].score);
+            }
+        }
+        ZanSelectSpec dummy = new ZanSelectSpec();
+        return ZanDbConnection.ProjectCollectionDocsToResult(col.keyDict, docs, 0, docs.Count, dummy, true, scores);
+    }
+
+    internal static DbResult ProjectCollectionDocsToResult(
+            List<string>? keyDict, List<JsonValue> docs, int start, int end,
+            ZanSelectSpec spec, bool includeScore, List<double>? scores) {
+        List<string> dynFields = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        seen.Add("_id");
+        seen.Add("_score");
+        seen.Add("_doc");
+        if (keyDict != null) {
+            for (int i = 0; i < keyDict!.Count; i = i + 1) {
+                string fn = keyDict![i];
+                if (fn != null && fn.Length > 0 && seen.Add(fn)) { dynFields.Add(fn); }
+            }
+        }
+        for (int i = start; i < end && i < docs.Count; i = i + 1) {
+            JsonValue d = docs[i];
+            for (int k = 0; k < d.Count(); k = k + 1) {
+                string fn = d.KeyAt(k);
+                if (fn != null && fn.Length > 0 && seen.Add(fn)) { dynFields.Add(fn); }
+            }
+        }
+
+        List<string> cols = new List<string>();
+        if (!spec.selectAll && spec.projCols.Count > 0) {
+            for (int i = 0; i < spec.projCols.Count; i = i + 1) { cols.Add(spec.projCols[i]); }
+        } else {
+            cols.Add("_id");
+            if (includeScore) { cols.Add("_score"); }
+            for (int i = 0; i < dynFields.Count; i = i + 1) { cols.Add(dynFields[i]); }
+            cols.Add("_doc");
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(cols.Count);
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            string hdr = (!spec.selectAll && c < spec.projAliases.Count) ? spec.projAliases[c] : cols[c];
+            res.AddColumnName(hdr);
+        }
+
+        for (int r = start; r < end && r < docs.Count; r = r + 1) {
+            JsonValue doc = docs[r];
+            List<string> vals = new List<string>();
+            List<bool> nulls = new List<bool>();
+            for (int c = 0; c < cols.Count; c = c + 1) {
+                string cn = cols[c];
+                if (cn == "_score") {
+                    double sc = (scores != null && r < scores!.Count) ? scores![r] : 0.0;
+                    vals.Add(PerfMonitor.FormatRate2(sc));
+                    nulls.Add(false);
+                } else if (cn == "_doc") {
+                    vals.Add(ZanDbConnection.StripInternalDocIdJson(doc));
+                    nulls.Add(false);
+                } else {
+                    JsonValue? fv = doc.Get(cn);
+                    if (fv == null || fv!.IsNull()) {
+                        vals.Add("");
+                        nulls.Add(true);
+                    } else {
+                        vals.Add(ZanDbConnection.JsonValToDisplay(fv));
+                        nulls.Add(false);
+                    }
+                }
+            }
+            res.AddRowNulls(vals, nulls);
+        }
+        return res;
+    }
+
+    static string StripInternalDocIdJson(JsonValue doc) {
+        JsonValue clean = JsonValue.NewObject();
+        for (int i = 0; i < doc.Count(); i = i + 1) {
+            string k = doc.KeyAt(i);
+            if (k == "_id") { continue; }
+            JsonValue? v = doc.ValAt(i);
+            if (v != null) { clean.Put(k, v!.Clone()); }
+        }
+        return clean.ToJson();
+    }
+
+    DbResult SelectFromLocalVectorTableLocked(VectorTable vt, ZanSelectSpec spec) {
+        if (spec.isCountOnly && spec.orGroups.Count == 0) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(vt.Count()));
+        }
+
+        int totalSlots = vt.TotalRows();
+        int dims = vt.Dimensions();
+        List<int> ids = new List<int>();
+        List<float[]> vecs = new List<float[]>();
+
+        // _id = ? O(1) 快速通道
+        int onlyId = ZanDbConnection.TryExtractSingleIdEq(spec);
+        if (onlyId > 0) {
+            float[] v = vt.Get(onlyId);
+            if (v != null) {
+                ids.Add(onlyId);
+                vecs.Add(v);
+            }
+        } else {
+            for (int id = 1; id <= totalSlots; id = id + 1) {
+                float[] v = vt.Get(id);
+                if (v == null) { continue; }
+                if (spec.orGroups.Count > 0 && !ZanDbConnection.EvalVectorWhere(id, dims, v, spec.orGroups)) {
+                    continue;
+                }
+                ids.Add(id);
+                vecs.Add(v);
+            }
+        }
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(ids.Count));
+        }
+
+        if (spec.orderByCol == "_id" && spec.orderDesc) {
+            ids.Reverse();
+            vecs.Reverse();
+        }
+
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = ids.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) {
+            end = start + spec.limit;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("_id");
+        res.AddColumnName("dimensions");
+        res.AddColumnName("l2_norm");
+        res.AddColumnName("vector_json");
+
+        for (int i = start; i < end; i = i + 1) {
+            float[] vec = vecs[i];
+            res.AddRow(new List<string>{
+                Convert.ToString(ids[i]),
+                Convert.ToString(vec.Length),
+                PerfMonitor.FormatRate2(ZanDbConnection.VectorL2Norm(vec)),
+                ZanDbConnection.FormatVectorJson(vec)
+            });
+        }
+        return res;
+    }
+
+    DbResult LocalSearchVectorTableLocked(string vtName, string vecJson, int k) {
+        if (this.localDb == null || !this.localDb!.ListVectorTables().Contains(vtName)) {
+            throw new DbException("向量表不存在: " + vtName, 1, DbProvider.SQLite);
+        }
+        VectorTable vt = this.localDb!.GetVectorTable(vtName, new VectorIndexOptions(0, 0, true));
+        return this.LocalSearchVectorTableWithInstanceLocked(vt, vecJson, k);
+    }
+
+    DbResult LocalSearchVectorTableWithInstanceLocked(VectorTable vt, string vecJson, int k) {
+        float[] queryVec = ZanDbConnection.ParseFloatVectorJson(vecJson);
+        List<VectorHit> hits = vt.Search(queryVec, k > 0 ? k : 10, 64);
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("_id");
+        res.AddColumnName("_distance");
+        res.AddColumnName("dimensions");
+        res.AddColumnName("vector_json");
+        for (int i = 0; i < hits.Count; i = i + 1) {
+            float[] raw = vt.Get(hits[i].id);
+            res.AddRow(new List<string>{
+                Convert.ToString(hits[i].id),
+                Convert.ToString(hits[i].distance),
+                Convert.ToString(raw != null ? raw.Length : vt.Dimensions()),
+                raw != null ? ZanDbConnection.FormatVectorJson(raw) : "[]"
+            });
+        }
+        return res;
+    }
+
+    DbResult SelectFromLocalKvLocked(ZanStore kv, ZanSelectSpec spec) {
+        string eqKey = "";
+        string likePrefix = "";
+        bool includeInternal = false;
+        if (spec.orGroups.Count == 1) {
+            List<ZanWhereAtom> g = spec.orGroups[0];
+            for (int i = 0; i < g.Count; i = i + 1) {
+                if (g[i].col == "key" && g[i].op == "=" && !g[i].valIsNull) {
+                    eqKey = g[i].val;
+                    includeInternal = true;
+                } else if (g[i].col == "key" && (g[i].op == "LIKE" || g[i].op == "ILIKE") && !g[i].valIsNull) {
+                    includeInternal = true;
+                    int pct = g[i].val.IndexOf("%", 0);
+                    int und = g[i].val.IndexOf("_", 0);
+                    if (pct > 0 && (und < 0 || pct < und)) {
+                        likePrefix = g[i].val.Substring(0, pct);
+                    }
+                } else if (g[i].col == "category") {
+                    includeInternal = true;
+                }
+            }
+        }
+
+        List<KvEntry> scanned = new List<KvEntry>();
+        if (eqKey.Length > 0) {
+            if (kv.Contains(eqKey)) {
+                scanned.Add(new KvEntry(eqKey, kv.Get(eqKey)));
+            }
+        } else {
+            kv.ScanPrefix(likePrefix, 50000, scanned);
+        }
+
+        List<KvEntry> matched = new List<KvEntry>();
+        for (int i = 0; i < scanned.Count; i = i + 1) {
+            string k = scanned[i].key;
+            bool isSys = ZanDbConnection.IsInternalKvKey(k);
+            if (isSys && !includeInternal) { continue; }
+            string cat = isSys ? "internal" : "user";
+            string val = scanned[i].val != null ? scanned[i].val : "";
+            if (spec.orGroups.Count > 0 && !ZanDbConnection.EvalKvWhere(k, cat, val, spec.orGroups)) {
+                continue;
+            }
+            matched.Add(scanned[i]);
+        }
+
+        if (spec.isCountOnly) {
+            string cAlias = spec.projAliases.Count > 0 ? spec.projAliases[0] : "COUNT(*)";
+            return ZanDbConnection.SingleCellResult(cAlias, Convert.ToString(matched.Count));
+        }
+
+        if (spec.orderByCol == "key" && spec.orderDesc) {
+            matched.Reverse();
+        }
+
+        int start = spec.offset > 0 ? spec.offset : 0;
+        int end = matched.Count;
+        if (spec.limit >= 0 && start + spec.limit < end) {
+            end = start + spec.limit;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("key");
+        res.AddColumnName("category");
+        res.AddColumnName("bytes");
+        res.AddColumnName("value");
+        for (int i = start; i < end; i = i + 1) {
+            string k = matched[i].key;
+            string v = matched[i].val != null ? matched[i].val : "";
+            string cat = ZanDbConnection.IsInternalKvKey(k) ? "internal" : "user";
+            res.AddRow(new List<string>{ k, cat, Convert.ToString(v.Length), v });
+        }
+        return res;
+    }
+
+    // ---- EXPLAIN 执行计划剖析 ----
+
+    async DbResult BuildExplainPlanLockedAsync(List<ZanSqlTok> toks, int p) {
+        DbResult plan = new DbResult();
+        plan.SetColumnCount(4);
+        plan.AddColumnName("step");
+        plan.AddColumnName("engine_model");
+        plan.AddColumnName("access_path");
+        plan.AddColumnName("detail");
+
+        ZanSqlTok first = ZanDbConnection.TokAt(toks, p);
+        if (!first.IsKw("SELECT")) {
+            plan.AddRow(new List<string>{ "1", "ZanDB Engine", "DIRECT_MUTATION_OR_ADMIN", "语句类型: " + first.text });
+            return plan;
+        }
+        bool noFrom = false;
+        string sv = "";
+        string sa = "";
+        ZanSelectSpec spec = ZanDbConnection.ParseSelectSpec(toks, p + 1, out noFrom, out sv, out sa);
+        if (noFrom) {
+            plan.AddRow(new List<string>{ "1", "ZanDB Engine", "CONSTANT_SCALAR", "零 I/O 常量投影" });
+            return plan;
+        }
+
+        string tbl = spec.tableName;
+        if (tbl == "__zandb_kv__") {
+            plan.AddRow(new List<string>{ "1", "ZanStore (LSM KV)", "LSM_MEMTABLE_AND_SEGMENT_SCAN", "按键字典序扫描 Memtable + BlockCache 段块" });
+            return plan;
+        }
+
+        if (!this.isRemote && this.localDb != null) {
+            if (this.localDb!.ListRecordTables().Contains(tbl)) {
+                RecordTable rt = this.localDb!.GetRecordTable(tbl, null);
+                string access = "SEQUENTIAL_SLOT_SCAN (.ztab)";
+                string note = "顺序扫描定长二进制槽位（跳过墓碑位）";
+                if (ZanDbConnection.TryExtractSingleIdEq(spec) > 0) {
+                    access = "PK_PHYSICAL_SLOT_O1 (_id)";
+                    note = "O(1) 物理偏移直读: HEADER(64) + (_id - 1) * " + Convert.ToString(rt.Schema().rowBytes) + "B";
+                } else if (spec.orGroups.Count == 1) {
+                    for (int i = 0; i < spec.orGroups[0].Count; i = i + 1) {
+                        string cn = spec.orGroups[0][i].col;
+                        if (spec.orGroups[0][i].op == "=" && rt.HasIndex(cn)) {
+                            access = "RECORD_HASH_INDEX (.zidx)";
+                            note = "命中二级索引 \"" + cn + "\" -> O(1) 回表读取";
+                            break;
+                        }
+                    }
+                }
+                plan.AddRow(new List<string>{ "1", "RecordTable (" + tbl + ")", access, note });
+                return plan;
+            }
+            if (this.localDb!.ListVectorTables().Contains(tbl)) {
+                string access = spec.nearVectorJson.Length > 0 ? "HNSW_DUAL_PATH_ANN (.zhnsw + appendBuf)" : "VECTOR_SLOT_SCAN (.zvec)";
+                string note = spec.nearVectorJson.Length > 0 ? "HNSW 多层近邻图搜索 + 增量缓冲 Top-K 融合" : "按 1-based 向量槽位扫描";
+                plan.AddRow(new List<string>{ "1", "VectorTable (" + tbl + ")", access, note });
+                return plan;
+            }
+            if (this.localDb!.ListCollections().Contains(tbl)) {
+                Collection col = this.localDb!.GetCollection(tbl);
+                string access = "COLLECTION_STREAM_SCAN";
+                string note = "流式扫描 c:" + tbl + ":* 文档空间";
+                if (spec.matchQuery.Length > 0) {
+                    access = "BM25_INVERTED_FULLTEXT";
+                    note = "BM25 倒排全文索引召回: field=" + spec.matchField + ", query=\"" + spec.matchQuery + "\"";
+                } else if (ZanDbConnection.TryExtractSingleIdEq(spec) > 0) {
+                    access = "COLLECTION_KEY_O1 (_id)";
+                    note = "主键直查 c:" + tbl + ":<padId>";
+                } else if (spec.orGroups.Count == 1 && spec.orGroups[0].Count > 0 && col.HasIndex(spec.orGroups[0][0].col)) {
+                    access = "COLLECTION_SECONDARY_INDEX";
+                    note = "命中文档二级索引 i:" + tbl + ":" + spec.orGroups[0][0].col;
+                }
+                plan.AddRow(new List<string>{ "1", "Collection (" + tbl + ")", access, note });
+                return plan;
+            }
+        }
+
+        plan.AddRow(new List<string>{ "1", this.isRemote ? "ZanDB Server RPC" : "ZanDB", "REMOTE_DISPATCH", "目标对象: " + tbl });
+        return plan;
+    }
+}

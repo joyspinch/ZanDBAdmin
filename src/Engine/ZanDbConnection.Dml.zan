@@ -1,0 +1,828 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.ZanDb;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// ZanDbConnection 多模数据变更（INSERT / UPDATE / DELETE / TRUNCATE）与多模 DDL（CREATE / ALTER / DROP）分片。
+public partial class ZanDbConnection {
+    // ---- INSERT / UPDATE / DELETE / TRUNCATE ----
+
+    async DbResult ExecuteInsertLockedAsync(List<ZanSqlTok> toks, int p, bool isUpsert) {
+        bool isIgnore = false;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("OR")) {
+            p = p + 1;
+            if (ZanDbConnection.TokAt(toks, p).IsKw("REPLACE")) { isUpsert = true; }
+            else if (ZanDbConnection.TokAt(toks, p).IsKw("IGNORE")) { isIgnore = true; }
+            p = p + 1;
+        }
+        if (ZanDbConnection.TokAt(toks, p).IsKw("INTO")) { p = p + 1; }
+        string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+
+        List<string> cols = new List<string>();
+        if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+            p = p + 1;
+            while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                cols.Add(ZanDbConnection.ParseObjectName(toks, ref p));
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                else { break; }
+            }
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+        }
+
+        if (!ZanDbConnection.TokAt(toks, p).IsKw("VALUES")) {
+            throw new DbException("INSERT 语句缺少 VALUES 子句", 1, DbProvider.SQLite);
+        }
+        p = p + 1;
+
+        List<List<string>> rowsVals = new List<List<string>>();
+        List<List<bool>> rowsNulls = new List<List<bool>>();
+        while (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+            p = p + 1;
+            List<string> oneV = new List<string>();
+            List<bool> oneN = new List<bool>();
+            while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                bool isN = false;
+                string v = ZanDbConnection.ReadScalarLiteral(toks, ref p, out isN);
+                oneV.Add(v);
+                oneN.Add(isN);
+                if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                else { break; }
+            }
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+            rowsVals.Add(oneV);
+            rowsNulls.Add(oneN);
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+            else { break; }
+        }
+
+        if (ZanDbConnection.TokAt(toks, p).IsKw("ON") && ZanDbConnection.TokAt(toks, p + 1).IsKw("CONFLICT")) {
+            if (ZanDbConnection.TokAt(toks, p + 2).IsKw("DO") && ZanDbConnection.TokAt(toks, p + 3).IsKw("NOTHING")) {
+                isIgnore = true;
+            } else {
+                isUpsert = true;
+            }
+        }
+
+        if (this.isRemote) {
+            this.lastAffected = await this.ExecuteRemoteInsertLockedAsync(tbl, cols, rowsVals, rowsNulls, isUpsert);
+            return DbResult.Empty();
+        }
+
+        if (this.localDb == null || this.localDb!.IsReadOnly()) {
+            throw new DbException("只读 ZanDB 连接不支持 INSERT", 1, DbProvider.SQLite);
+        }
+        ZanDatabase db = this.localDb!;
+
+        if (tbl == "__zandb_kv__") {
+            int kvAdded = 0;
+            for (int r = 0; r < rowsVals.Count; r = r + 1) {
+                string k = "";
+                string v = "";
+                List<string> rv = rowsVals[r];
+                if (cols.Count == 0 && rv.Count >= 2) {
+                    k = rv[0];
+                    v = rv[rv.Count - 1];
+                } else {
+                    for (int c = 0; c < cols.Count && c < rv.Count; c = c + 1) {
+                        if (cols[c] == "key") { k = rv[c]; }
+                        else if (cols[c] == "value") { v = rv[c]; }
+                    }
+                }
+                if (k.Length == 0) { throw new DbException("__zandb_kv__ 插入行的 key 不能为空", 1, DbProvider.SQLite); }
+                if (isIgnore && db.Kv().Contains(k)) {
+                    continue;
+                }
+                db.Kv().Put(k, v);
+                kvAdded = kvAdded + 1;
+            }
+            this.lastAffected = kvAdded;
+            return DbResult.Empty();
+        }
+
+        if (db.ListRecordTables().Contains(tbl)) {
+            RecordTable rt = db.GetRecordTable(tbl, null);
+            RecordSchema schema = rt.Schema();
+            if (cols.Count == 0) {
+                for (int i = 0; i < schema.columns.Count; i = i + 1) { cols.Add(schema.columns[i].name); }
+            }
+            int added = 0;
+            for (int r = 0; r < rowsVals.Count; r = r + 1) {
+                RecordRow row = rt.NewRow();
+                int explicitId = -1;
+                List<string> rv = rowsVals[r];
+                List<bool> rn = rowsNulls[r];
+                for (int c = 0; c < cols.Count && c < rv.Count; c = c + 1) {
+                    if (cols[c] == "_id") {
+                        if (!rn[c] && rv[c].Trim().Length > 0) {
+                            explicitId = ZanDbConnection.ParsePositiveInt(rv[c], -1);
+                        }
+                        continue;
+                    }
+                    for (int sc = 0; sc < schema.columns.Count; sc = sc + 1) {
+                        if (schema.columns[sc].name == cols[c]) {
+                            ZanDbConnection.ApplyRecordCellText(row, schema.columns[sc], rv[c], rn[c]);
+                            break;
+                        }
+                    }
+                }
+                if (explicitId > 0 && rt.Get(explicitId) != null) {
+                    if (isIgnore) { continue; }
+                    if (isUpsert) {
+                        if (rt.Update(explicitId, row)) { added = added + 1; }
+                        continue;
+                    }
+                }
+                int newId = rt.Add(row);
+                if (newId > 0) {
+                    added = added + 1;
+                } else if (!isIgnore) {
+                    throw new DbException("ZanDB RecordTable 写入冲突或失败: " + rt.GetError(), 1, DbProvider.SQLite);
+                }
+            }
+            this.lastAffected = added;
+            return DbResult.Empty();
+        }
+
+        if (db.ListVectorTables().Contains(tbl)) {
+            VectorTable vt = db.GetVectorTable(tbl, new VectorIndexOptions(0, 0, true));
+            int added = 0;
+            for (int r = 0; r < rowsVals.Count; r = r + 1) {
+                List<string> rv = rowsVals[r];
+                string vecJson = "";
+                if (cols.Count == 0 && rv.Count > 0) {
+                    vecJson = rv[rv.Count - 1];
+                } else {
+                    for (int c = 0; c < cols.Count && c < rv.Count; c = c + 1) {
+                        if (cols[c] == "vector_json" || cols[c] == "vector") { vecJson = rv[c]; }
+                    }
+                }
+                float[] vec = ZanDbConnection.ParseFloatVectorJson(vecJson);
+                vt.Add(vec);
+                added = added + 1;
+            }
+            this.lastAffected = added;
+            return DbResult.Empty();
+        }
+
+        // Collection（存在或首次插入自动激活）
+        Collection col = db.GetCollection(tbl);
+        int docAdded = 0;
+        for (int r = 0; r < rowsVals.Count; r = r + 1) {
+            int explicitId = -1;
+            JsonValue doc = ZanDbConnection.BuildDocFromColumns(cols, rowsVals[r], rowsNulls[r], out explicitId);
+            if (explicitId > 0) {
+                col.Upsert(explicitId, doc);
+            } else {
+                col.Insert(doc);
+            }
+            docAdded = docAdded + 1;
+        }
+        this.lastAffected = docAdded;
+        return DbResult.Empty();
+    }
+
+    internal static JsonValue BuildDocFromColumns(
+            List<string> cols, List<string> vals, List<bool> nulls, out int explicitId) {
+        explicitId = -1;
+        JsonValue doc = JsonValue.NewObject();
+        if (cols.Count == 0 && vals.Count == 1) {
+            JsonValue? parsed = JsonValue.Parse(vals[0]);
+            if (parsed != null && parsed!.IsObject()) { return parsed!; }
+        }
+        // 先查找是否有 _doc JSON 基底
+        for (int i = 0; i < cols.Count && i < vals.Count; i = i + 1) {
+            if (cols[i] == "_doc" && !nulls[i] && vals[i].Trim().Length > 0) {
+                try {
+                    JsonValue? baseDoc = JsonValue.Parse(vals[i]);
+                    if (baseDoc != null && baseDoc!.IsObject()) {
+                        doc = baseDoc!;
+                    }
+                } catch (Exception ex) {
+                    throw new DbException("_doc 字段不是合法的 JSON 对象: " + ex.Message, 1, DbProvider.SQLite);
+                }
+            }
+        }
+        for (int i = 0; i < cols.Count && i < vals.Count; i = i + 1) {
+            string cn = cols[i];
+            if (cn == "_doc" || cn == "_score") { continue; }
+            if (cn == "_id") {
+                if (!nulls[i] && vals[i].Trim().Length > 0) {
+                    explicitId = ZanDbConnection.ParsePositiveInt(vals[i], -1);
+                }
+                continue;
+            }
+            doc.Set(cn, ZanDbConnection.SmartParseScalarToJson(vals[i], nulls[i]));
+        }
+        return doc;
+    }
+
+    async DbResult ExecuteUpdateLockedAsync(List<ZanSqlTok> toks, int p) {
+        string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+        if (!ZanDbConnection.TokAt(toks, p).IsKw("SET")) {
+            throw new DbException("UPDATE 语句缺少 SET 子句", 1, DbProvider.SQLite);
+        }
+        p = p + 1;
+
+        List<string> setCols = new List<string>();
+        List<string> setVals = new List<string>();
+        List<bool> setNulls = new List<bool>();
+        while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof
+            && !ZanDbConnection.TokAt(toks, p).IsKw("WHERE") && !ZanDbConnection.TokAt(toks, p).IsPunct(";")) {
+            string cn = ZanDbConnection.ParseObjectName(toks, ref p);
+            if (!ZanDbConnection.TokAt(toks, p).IsPunct("=") && ZanDbConnection.TokAt(toks, p).text != "=") {
+                throw new DbException("UPDATE SET 子句缺少 '='", 1, DbProvider.SQLite);
+            }
+            p = p + 1;
+            bool isN = false;
+            string v = ZanDbConnection.ReadScalarLiteral(toks, ref p, out isN);
+            setCols.Add(cn);
+            setVals.Add(v);
+            setNulls.Add(isN);
+            if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+            else { break; }
+        }
+
+        ZanSelectSpec filterSpec = new ZanSelectSpec();
+        filterSpec.tableName = tbl;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("WHERE")) {
+            p = p + 1;
+            ZanDbConnection.ParseWhereDisjunction(toks, ref p, filterSpec);
+        }
+
+        if (this.isRemote) {
+            this.lastAffected = await this.ExecuteRemoteUpdateLockedAsync(tbl, setCols, setVals, setNulls, filterSpec);
+            return DbResult.Empty();
+        }
+
+        if (this.localDb == null || this.localDb!.IsReadOnly()) {
+            throw new DbException("只读 ZanDB 连接不支持 UPDATE", 1, DbProvider.SQLite);
+        }
+        ZanDatabase db = this.localDb!;
+
+        if (tbl == "__zandb_kv__") {
+            ZanStore kv = db.Kv();
+            DbResult targets = this.SelectFromLocalKvLocked(kv, filterSpec);
+            int upd = 0;
+            for (int r = 0; r < targets.RowCount(); r = r + 1) {
+                string oldKey = targets.GetString(r, 0);
+                string newKey = oldKey;
+                string newVal = targets.GetString(r, 3);
+                for (int c = 0; c < setCols.Count; c = c + 1) {
+                    if (setCols[c] == "key") { newKey = setVals[c]; }
+                    else if (setCols[c] == "value") { newVal = setVals[c]; }
+                }
+                if (newKey != oldKey) { kv.Delete(oldKey); }
+                kv.Put(newKey, newVal);
+                upd = upd + 1;
+            }
+            this.lastAffected = upd;
+            return DbResult.Empty();
+        }
+
+        if (db.ListRecordTables().Contains(tbl)) {
+            RecordTable rt = db.GetRecordTable(tbl, null);
+            RecordSchema schema = rt.Schema();
+            List<RecordRow> targets = this.FetchMatchedRecordRowsLocked(rt, filterSpec);
+            int upd = 0;
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                RecordRow row = targets[i];
+                for (int c = 0; c < setCols.Count; c = c + 1) {
+                    if (setCols[c] == "_id") { continue; }
+                    for (int sc = 0; sc < schema.columns.Count; sc = sc + 1) {
+                        if (schema.columns[sc].name == setCols[c]) {
+                            ZanDbConnection.ApplyRecordCellText(row, schema.columns[sc], setVals[c], setNulls[c]);
+                            break;
+                        }
+                    }
+                }
+                if (rt.Update(row.id, row)) {
+                    upd = upd + 1;
+                }
+            }
+            this.lastAffected = upd;
+            return DbResult.Empty();
+        }
+
+        if (db.ListCollections().Contains(tbl)) {
+            Collection col = db.GetCollection(tbl);
+            List<JsonValue> allDocs = col.FindRange(0, 0, 0);
+            int upd = 0;
+            for (int i = 0; i < allDocs.Count; i = i + 1) {
+                JsonValue doc = allDocs[i];
+                if (!ZanDbConnection.EvalJsonWhere(doc, filterSpec.orGroups)) { continue; }
+                JsonValue? idVal = doc.Get("_id");
+                int id = idVal != null ? idVal!.AsInt(0) : 0;
+                if (id <= 0) { continue; }
+
+                JsonValue nextDoc = JsonValue.NewObject();
+                for (int k = 0; k < doc.Count(); k = k + 1) {
+                    string dk = doc.KeyAt(k);
+                    if (dk != "_id") {
+                        JsonValue? dv = doc.ValAt(k);
+                        if (dv != null) { nextDoc.Put(dk, dv!.Clone()); }
+                    }
+                }
+                ZanDbConnection.ApplyJsonPatchColumns(nextDoc, setCols, setVals, setNulls);
+                if (col.Update(id, nextDoc)) {
+                    upd = upd + 1;
+                }
+            }
+            this.lastAffected = upd;
+            return DbResult.Empty();
+        }
+
+        if (db.ListVectorTables().Contains(tbl)) {
+            throw new DbException("VectorTable 采用不可变定长向量槽位 + HNSW 图索引：请通过 DELETE 删除旧向量后 INSERT 新向量", 1, DbProvider.SQLite);
+        }
+
+        throw new DbException("ZanDB 中不存在对象: " + tbl, 1, DbProvider.SQLite);
+    }
+
+    internal static void ApplyJsonPatchColumns(JsonValue targetDoc, List<string> setCols, List<string> setVals, List<bool> setNulls) {
+        // 若显式修改了 _doc，先以新 _doc 替换主体
+        for (int i = 0; i < setCols.Count; i = i + 1) {
+            if (setCols[i] == "_doc" && !setNulls[i]) {
+                JsonValue? parsed = null;
+                try { parsed = JsonValue.Parse(setVals[i]); }
+                catch (Exception ex) { throw new DbException("_doc 不是合法 JSON 对象: " + ex.Message, 1, DbProvider.SQLite); }
+                if (parsed == null || !parsed!.IsObject()) {
+                    throw new DbException("_doc 必须是 JSON 对象 {...}", 1, DbProvider.SQLite);
+                }
+                // 清空旧键并复制新 _doc
+                List<string> oldKeys = new List<string>();
+                for (int k = 0; k < targetDoc.Count(); k = k + 1) { oldKeys.Add(targetDoc.KeyAt(k)); }
+                for (int k = 0; k < oldKeys.Count; k = k + 1) { targetDoc.Remove(oldKeys[k]); }
+                for (int k = 0; k < parsed!.Count(); k = k + 1) {
+                    string nk = parsed!.KeyAt(k);
+                    if (nk != "_id") {
+                        JsonValue? nv = parsed!.ValAt(k);
+                        if (nv != null) { targetDoc.Put(nk, nv!.Clone()); }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < setCols.Count; i = i + 1) {
+            string cn = setCols[i];
+            if (cn == "_id" || cn == "_doc" || cn == "_score") { continue; }
+            targetDoc.Set(cn, ZanDbConnection.SmartParseScalarToJson(setVals[i], setNulls[i]));
+        }
+    }
+
+    async DbResult ExecuteDeleteLockedAsync(List<ZanSqlTok> toks, int p) {
+        if (ZanDbConnection.TokAt(toks, p).IsKw("FROM")) { p = p + 1; }
+        string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+        ZanSelectSpec filterSpec = new ZanSelectSpec();
+        filterSpec.tableName = tbl;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("WHERE")) {
+            p = p + 1;
+            ZanDbConnection.ParseWhereDisjunction(toks, ref p, filterSpec);
+        }
+
+        if (this.isRemote) {
+            this.lastAffected = await this.ExecuteRemoteDeleteLockedAsync(tbl, filterSpec);
+            return DbResult.Empty();
+        }
+
+        if (this.localDb == null || this.localDb!.IsReadOnly()) {
+            throw new DbException("只读 ZanDB 连接不支持 DELETE", 1, DbProvider.SQLite);
+        }
+        ZanDatabase db = this.localDb!;
+
+        if (tbl == "__zandb_kv__") {
+            ZanStore kv = db.Kv();
+            DbResult targets = this.SelectFromLocalKvLocked(kv, filterSpec);
+            int del = 0;
+            for (int r = 0; r < targets.RowCount(); r = r + 1) {
+                if (kv.Delete(targets.GetString(r, 0))) { del = del + 1; }
+            }
+            this.lastAffected = del;
+            return DbResult.Empty();
+        }
+
+        if (db.ListRecordTables().Contains(tbl)) {
+            RecordTable rt = db.GetRecordTable(tbl, null);
+            List<RecordRow> targets = this.FetchMatchedRecordRowsLocked(rt, filterSpec);
+            int del = 0;
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                if (rt.Delete(targets[i].id)) { del = del + 1; }
+            }
+            this.lastAffected = del;
+            return DbResult.Empty();
+        }
+
+        if (db.ListCollections().Contains(tbl)) {
+            Collection col = db.GetCollection(tbl);
+            List<JsonValue> allDocs = col.FindRange(0, 0, 0);
+            int del = 0;
+            for (int i = 0; i < allDocs.Count; i = i + 1) {
+                if (!ZanDbConnection.EvalJsonWhere(allDocs[i], filterSpec.orGroups)) { continue; }
+                JsonValue? idVal = allDocs[i].Get("_id");
+                int id = idVal != null ? idVal!.AsInt(0) : 0;
+                if (id > 0 && col.DeleteById(id)) { del = del + 1; }
+            }
+            this.lastAffected = del;
+            return DbResult.Empty();
+        }
+
+        if (db.ListVectorTables().Contains(tbl)) {
+            VectorTable vt = db.GetVectorTable(tbl, new VectorIndexOptions(0, 0, true));
+            int singleId = ZanDbConnection.TryExtractSingleIdEq(filterSpec);
+            int del = 0;
+            if (singleId > 0) {
+                if (vt.Get(singleId) != null) { vt.Remove(singleId); del = 1; }
+            } else {
+                int total = vt.TotalRows();
+                int dims = vt.Dimensions();
+                for (int id = 1; id <= total; id = id + 1) {
+                    float[] v = vt.Get(id);
+                    if (v != null && ZanDbConnection.EvalVectorWhere(id, dims, v, filterSpec.orGroups)) {
+                        vt.Remove(id);
+                        del = del + 1;
+                    }
+                }
+            }
+            this.lastAffected = del;
+            return DbResult.Empty();
+        }
+
+        throw new DbException("ZanDB 中不存在对象: " + tbl, 1, DbProvider.SQLite);
+    }
+
+    async DbResult ExecuteTruncateLockedAsync(List<ZanSqlTok> toks, int p) {
+        if (ZanDbConnection.TokAt(toks, p).IsKw("TABLE")) { p = p + 1; }
+        string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+        List<ZanSqlTok> synth = new List<ZanSqlTok>{
+            new ZanSqlTok(ZanSqlTok.KindWord, "FROM"),
+            new ZanSqlTok(ZanSqlTok.KindIdent, tbl),
+            new ZanSqlTok(ZanSqlTok.KindEof, "")
+        };
+        return await this.ExecuteDeleteLockedAsync(synth, 0);
+    }
+
+    // ---- 多模 DDL（CREATE TABLE / COLLECTION / VECTOR TABLE / INDEX、ALTER TABLE、DROP） ----
+
+    internal static void MapSqlTypeToRecordType(string rawType, int parenLen, out int outDataType, out int outFixedLen) {
+        string u = rawType != null ? rawType.Trim().ToUpper() : "VARSTR";
+        outFixedLen = 0;
+        if (u == "INT32" || u == "INT" || u == "INTEGER" || u == "SMALLINT" || u == "TINYINT") {
+            outDataType = RecordDataType.Int32;
+            return;
+        }
+        if (u == "INT64" || u == "BIGINT" || u == "LONG" || u == "TIMESTAMP" || u == "DATETIME") {
+            outDataType = RecordDataType.Int64;
+            return;
+        }
+        if (u == "FLOAT32" || u == "FLOAT" || u == "REAL") {
+            outDataType = RecordDataType.Float32;
+            return;
+        }
+        if (u == "FLOAT64" || u == "DOUBLE" || u == "DECIMAL" || u == "NUMERIC") {
+            outDataType = RecordDataType.Float64;
+            return;
+        }
+        if (u == "BOOL" || u == "BOOLEAN" || u == "BIT") {
+            outDataType = RecordDataType.Bool;
+            return;
+        }
+        if (u == "BLOB" || u == "BYTEA" || u == "BINARY" || u == "VARBINARY") {
+            outDataType = RecordDataType.Blob;
+            return;
+        }
+        if (u == "FIXEDSTR" || u == "CHAR") {
+            outDataType = RecordDataType.FixedStr;
+            outFixedLen = parenLen > 0 ? (parenLen <= 16384 ? parenLen : 16384) : 64;
+            return;
+        }
+        outDataType = RecordDataType.VarStr;
+    }
+
+    async DbResult ExecuteCreateDdlLockedAsync(List<ZanSqlTok> toks, int p) {
+        bool isUnique = false;
+        bool isFullText = false;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("UNIQUE")) { isUnique = true; p = p + 1; }
+        else if (ZanDbConnection.TokAt(toks, p).IsKw("FULLTEXT")) { isFullText = true; p = p + 1; }
+
+        ZanSqlTok kindTok = ZanDbConnection.TokAt(toks, p);
+        p = p + 1;
+
+        if (kindTok.IsKw("COLLECTION")) {
+            if (ZanDbConnection.TokAt(toks, p).IsKw("IF") && ZanDbConnection.TokAt(toks, p + 1).IsKw("NOT") && ZanDbConnection.TokAt(toks, p + 2).IsKw("EXISTS")) {
+                p = p + 3;
+            }
+            string cname = ZanDbConnection.ParseObjectName(toks, ref p);
+            if (cname.Length == 0) { throw new DbException("CREATE COLLECTION 缺少集合名", 1, DbProvider.SQLite); }
+            if (this.isRemote) {
+                // 远程集合在创建索引或插入文档时即持久化注册：确保建立 _tag 元数据索引以立即可见
+                await this.RemoteEnsureCollectionIndexLockedAsync(cname, "category", false);
+                this.lastAffected = 1;
+                return DbResult.Empty();
+            }
+            if (this.localDb == null || this.localDb!.IsReadOnly()) {
+                throw new DbException("只读 ZanDB 连接不支持 CREATE COLLECTION", 1, DbProvider.SQLite);
+            }
+            Collection col = this.localDb!.GetCollection(cname);
+            // 持久化一条索引元数据键使空集合也在 ListCollections() 中立即可见
+            col.EnsureIndex("_created");
+            this.lastAffected = 1;
+            return DbResult.Empty();
+        }
+
+        if (kindTok.IsKw("VECTOR") && ZanDbConnection.TokAt(toks, p).IsKw("TABLE")) {
+            p = p + 1;
+            if (ZanDbConnection.TokAt(toks, p).IsKw("IF") && ZanDbConnection.TokAt(toks, p + 1).IsKw("NOT") && ZanDbConnection.TokAt(toks, p + 2).IsKw("EXISTS")) {
+                p = p + 3;
+            }
+            string vname = ZanDbConnection.ParseObjectName(toks, ref p);
+            int dims = 128;
+            int metric = 0;
+            bool quant = false;
+            if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+                p = p + 1;
+                while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                    ZanSqlTok k = ZanDbConnection.TokAt(toks, p);
+                    p = p + 1;
+                    if (ZanDbConnection.TokAt(toks, p).text == "=") { p = p + 1; }
+                    if (k.IsKw("DIMENSIONS") || k.IsKw("DIM") || k.IsKw("DIMS")) {
+                        bool nN = false;
+                        dims = ZanDbConnection.ParsePositiveInt(ZanDbConnection.ReadScalarLiteral(toks, ref p, out nN), 128);
+                    } else if (k.IsKw("METRIC")) {
+                        bool mN = false;
+                        string mv = ZanDbConnection.ReadScalarLiteral(toks, ref p, out mN).ToUpper();
+                        metric = (mv == "L2" || mv == "1" || mv == "EUCLIDEAN") ? 1 : 0;
+                    } else if (k.IsKw("QUANTIZE")) {
+                        bool qN = false;
+                        string qv = ZanDbConnection.ReadScalarLiteral(toks, ref p, out qN).ToUpper();
+                        quant = (qv == "TRUE" || qv == "1" || qv == "SQ8");
+                    }
+                    if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                }
+            }
+            VectorIndexOptions opts = new VectorIndexOptions(dims, metric, quant);
+            if (this.isRemote) {
+                await this.RemoteCreateVectorTableLockedAsync(vname, opts);
+                this.lastAffected = 1;
+                return DbResult.Empty();
+            }
+            if (this.localDb == null || this.localDb!.IsReadOnly()) {
+                throw new DbException("只读 ZanDB 连接不支持 CREATE VECTOR TABLE", 1, DbProvider.SQLite);
+            }
+            VectorTable vt = this.localDb!.GetVectorTable(vname, opts);
+            if (vt == null || !vt.IsOpen()) {
+                throw new DbException("创建 VectorTable 失败: " + (vt != null ? vt.GetError() : vname), 1, DbProvider.SQLite);
+            }
+            this.lastAffected = 1;
+            return DbResult.Empty();
+        }
+
+        if (kindTok.IsKw("INDEX")) {
+            if (ZanDbConnection.TokAt(toks, p).IsKw("IF") && ZanDbConnection.TokAt(toks, p + 1).IsKw("NOT") && ZanDbConnection.TokAt(toks, p + 2).IsKw("EXISTS")) {
+                p = p + 3;
+            }
+            string _idxName = ZanDbConnection.ParseObjectName(toks, ref p);
+            if (ZanDbConnection.TokAt(toks, p).IsKw("ON")) { p = p + 1; }
+            string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+            List<string> idxCols = new List<string>();
+            if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+                p = p + 1;
+                while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                    string ic = ZanDbConnection.ParseObjectName(toks, ref p);
+                    if (ZanDbConnection.TokAt(toks, p).IsKw("ASC") || ZanDbConnection.TokAt(toks, p).IsKw("DESC")) { p = p + 1; }
+                    if (ic.Length > 0) { idxCols.Add(ic); }
+                    if (ZanDbConnection.TokAt(toks, p).IsPunct(",")) { p = p + 1; }
+                    else { break; }
+                }
+            }
+            if (idxCols.Count == 0) {
+                throw new DbException("CREATE INDEX 至少需要一个字段名", 1, DbProvider.SQLite);
+            }
+            if (this.isRemote) {
+                await this.RemoteCreateIndexLockedAsync(tbl, idxCols[0], isUnique, isFullText);
+                this.lastAffected = 1;
+                return DbResult.Empty();
+            }
+            if (this.localDb == null || this.localDb!.IsReadOnly()) {
+                throw new DbException("只读 ZanDB 连接不支持 CREATE INDEX", 1, DbProvider.SQLite);
+            }
+            if (this.localDb!.ListRecordTables().Contains(tbl)) {
+                RecordTable rt = this.localDb!.GetRecordTable(tbl, null);
+                if (idxCols.Count == 1) {
+                    if (isUnique) { rt.EnsureUniqueIndex(idxCols[0]); }
+                    else { rt.EnsureIndex(idxCols[0]); }
+                } else {
+                    string[] arr = idxCols.ToArray();
+                    if (isUnique) { rt.EnsureUniqueCompositeIndex(arr); }
+                    else { rt.EnsureCompositeIndex(arr); }
+                }
+                this.lastAffected = 1;
+                return DbResult.Empty();
+            }
+            Collection col = this.localDb!.GetCollection(tbl);
+            if (isFullText) { col.EnsureFullTextIndex(idxCols[0]); }
+            else { col.EnsureIndex(idxCols[0]); }
+            this.lastAffected = 1;
+            return DbResult.Empty();
+        }
+
+        if (kindTok.IsKw("TABLE")) {
+            bool ifNotExists = false;
+            if (ZanDbConnection.TokAt(toks, p).IsKw("IF") && ZanDbConnection.TokAt(toks, p + 1).IsKw("NOT") && ZanDbConnection.TokAt(toks, p + 2).IsKw("EXISTS")) {
+                ifNotExists = true;
+                p = p + 3;
+            }
+            string tname = ZanDbConnection.ParseObjectName(toks, ref p);
+            if (!RecordTable.IsValidTableName(tname)) {
+                throw new DbException("ZanDB RecordTable 名称需为 1..64 位 ASCII 字母、数字、'_' 或 '-': " + tname, 1, DbProvider.SQLite);
+            }
+            if (!ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+                throw new DbException("CREATE TABLE 缺少列定义括号 '('", 1, DbProvider.SQLite);
+            }
+            p = p + 1;
+
+            RecordSchema schema = new RecordSchema();
+            JsonValue remoteColsJson = JsonValue.NewArray();
+            int addedCols = 0;
+
+            while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                ZanSqlTok headTok = ZanDbConnection.TokAt(toks, p);
+                // 跳过表级约束 PRIMARY KEY (...) / FOREIGN KEY (...) / UNIQUE (...) / CONSTRAINT ...
+                if (headTok.IsKw("PRIMARY") || headTok.IsKw("FOREIGN") || headTok.IsKw("UNIQUE") || headTok.IsKw("CONSTRAINT") || headTok.IsKw("CHECK")) {
+                    int depth = 0;
+                    while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof) {
+                        if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) { depth = depth + 1; }
+                        else if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                            if (depth == 0) { break; }
+                            depth = depth - 1;
+                        } else if (depth == 0 && ZanDbConnection.TokAt(toks, p).IsPunct(",")) {
+                            p = p + 1;
+                            break;
+                        }
+                        p = p + 1;
+                    }
+                    continue;
+                }
+
+                string colName = ZanDbConnection.ParseObjectName(toks, ref p);
+                string typeWord = "VARSTR";
+                if (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof
+                    && !ZanDbConnection.TokAt(toks, p).IsPunct(",") && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                    typeWord = ZanDbConnection.TokAt(toks, p).text;
+                    p = p + 1;
+                    if (typeWord.ToUpper() == "DOUBLE" && ZanDbConnection.TokAt(toks, p).IsKw("PRECISION")) {
+                        p = p + 1;
+                    }
+                }
+                int parenLen = 0;
+                if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+                    p = p + 1;
+                    bool lN = false;
+                    parenLen = ZanDbConnection.ParsePositiveInt(ZanDbConnection.ReadScalarLiteral(toks, ref p, out lN), 0);
+                    while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof && !ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                        p = p + 1;
+                    }
+                    if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) { p = p + 1; }
+                }
+
+                // 跳过列级修饰词 PRIMARY KEY / NOT NULL / DEFAULT ... / AUTOINCREMENT
+                int d2 = 0;
+                while (ZanDbConnection.TokAt(toks, p).kind != ZanSqlTok.KindEof) {
+                    if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) { d2 = d2 + 1; }
+                    else if (ZanDbConnection.TokAt(toks, p).IsPunct(")")) {
+                        if (d2 == 0) { break; }
+                        d2 = d2 - 1;
+                    } else if (d2 == 0 && ZanDbConnection.TokAt(toks, p).IsPunct(",")) {
+                        p = p + 1;
+                        break;
+                    }
+                    p = p + 1;
+                }
+
+                // _id 已由 RecordTable 原生提供，不重复写入 RecordSchema
+                if (colName == "_id") { continue; }
+
+                int dt = 0;
+                int flen = 0;
+                ZanDbConnection.MapSqlTypeToRecordType(typeWord, parenLen, out dt, out flen);
+                ZanDbConnection.AddColumnToRecordSchema(schema, remoteColsJson, colName, dt, flen);
+                addedCols = addedCols + 1;
+            }
+
+            if (addedCols == 0) {
+                ZanDbConnection.AddColumnToRecordSchema(schema, remoteColsJson, "value", RecordDataType.VarStr, 0);
+            }
+
+            if (this.isRemote) {
+                await this.RemoteCreateRecordTableLockedAsync(tname, remoteColsJson);
+                this.lastAffected = 1;
+                return DbResult.Empty();
+            }
+            if (this.localDb == null || this.localDb!.IsReadOnly()) {
+                throw new DbException("只读 ZanDB 连接不支持 CREATE TABLE", 1, DbProvider.SQLite);
+            }
+            if (ifNotExists && this.localDb!.ListRecordTables().Contains(tname)) {
+                return DbResult.Empty();
+            }
+            RecordTable rt = this.localDb!.GetRecordTable(tname, schema);
+            if (rt == null || !rt.IsOpen()) {
+                throw new DbException("创建 ZanDB RecordTable 失败: " + (rt != null ? rt.GetError() : tname), 1, DbProvider.SQLite);
+            }
+            this.lastAffected = 1;
+            return DbResult.Empty();
+        }
+
+        throw new DbException("不支持的 CREATE 对象类型: " + kindTok.text, 1, DbProvider.SQLite);
+    }
+
+    static void AddColumnToRecordSchema(RecordSchema schema, JsonValue remoteArr, string colName, int dt, int flen) {
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("name", colName);
+        if (dt == RecordDataType.Int32) { schema.AddInt32(colName); item.PutStr("type", "int32"); }
+        else if (dt == RecordDataType.Int64) { schema.AddInt64(colName); item.PutStr("type", "int64"); }
+        else if (dt == RecordDataType.Float32) { schema.AddFloat32(colName); item.PutStr("type", "float32"); }
+        else if (dt == RecordDataType.Float64) { schema.AddFloat64(colName); item.PutStr("type", "float64"); }
+        else if (dt == RecordDataType.Bool) { schema.AddBool(colName); item.PutStr("type", "bool"); }
+        else if (dt == RecordDataType.Blob) { schema.AddBlob(colName); item.PutStr("type", "blob"); }
+        else if (dt == RecordDataType.FixedStr) {
+            int safeLen = flen > 0 ? flen : 64;
+            schema.AddFixedStr(colName, safeLen);
+            item.PutStr("type", "fixedstr");
+            item.PutInt("fixed_len", safeLen);
+        } else {
+            schema.AddVarStr(colName);
+            item.PutStr("type", "varstr");
+        }
+        remoteArr.Append(item);
+    }
+
+    DbResult ExecuteAlterDdlLocked(List<ZanSqlTok> toks, int p) {
+        if (this.isRemote || this.localDb == null || this.localDb!.IsReadOnly()) {
+            throw new DbException("当前 ZanDB 连接不支持在线 ALTER TABLE（远程服务或只读连接）", 1, DbProvider.SQLite);
+        }
+        if (ZanDbConnection.TokAt(toks, p).IsKw("TABLE")) { p = p + 1; }
+        string tbl = ZanDbConnection.ParseObjectName(toks, ref p);
+        if (!this.localDb!.ListRecordTables().Contains(tbl)) {
+            throw new DbException("仅 RecordTable 需要 ALTER TABLE ADD COLUMN（Collection 文档集合天生无模式，可直接写入新字段）", 1, DbProvider.SQLite);
+        }
+        if (!ZanDbConnection.TokAt(toks, p).IsKw("ADD")) {
+            throw new DbException("ZanDB RecordTable 在线演进目前支持 ALTER TABLE <t> ADD COLUMN <col> <TYPE>", 1, DbProvider.SQLite);
+        }
+        p = p + 1;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("COLUMN")) { p = p + 1; }
+        string colName = ZanDbConnection.ParseObjectName(toks, ref p);
+        string typeWord = ZanDbConnection.TokAt(toks, p).text;
+        p = p + 1;
+        int parenLen = 0;
+        if (ZanDbConnection.TokAt(toks, p).IsPunct("(")) {
+            p = p + 1;
+            bool lN = false;
+            parenLen = ZanDbConnection.ParsePositiveInt(ZanDbConnection.ReadScalarLiteral(toks, ref p, out lN), 0);
+        }
+        int dt = 0;
+        int flen = 0;
+        ZanDbConnection.MapSqlTypeToRecordType(typeWord, parenLen, out dt, out flen);
+        RecordTable rt = this.localDb!.GetRecordTable(tbl, null);
+        rt.AddColumn(colName, dt, flen);
+        if (rt.Schema().FindColumn(colName) == null) {
+            throw new DbException("ALTER TABLE ADD COLUMN 失败: " + rt.GetError(), 1, DbProvider.SQLite);
+        }
+        this.lastAffected = 1;
+        return DbResult.Empty();
+    }
+
+    async DbResult ExecuteDropDdlLockedAsync(List<ZanSqlTok> toks, int p) {
+        if (this.isRemote || this.localDb == null || this.localDb!.IsReadOnly()) {
+            throw new DbException("远程 ZanDB Server 或只读连接已拦截物理 DROP 操作", 1, DbProvider.SQLite);
+        }
+        ZanSqlTok kind = ZanDbConnection.TokAt(toks, p);
+        p = p + 1;
+        if (kind.IsKw("VECTOR") && ZanDbConnection.TokAt(toks, p).IsKw("TABLE")) {
+            p = p + 1;
+        }
+        bool ifExists = false;
+        if (ZanDbConnection.TokAt(toks, p).IsKw("IF") && ZanDbConnection.TokAt(toks, p + 1).IsKw("EXISTS")) {
+            ifExists = true;
+            p = p + 2;
+        }
+        string name = ZanDbConnection.ParseObjectName(toks, ref p);
+        if (kind.IsKw("INDEX")) {
+            throw new DbException("ZanDB .zidx 二级索引随表生命周期托管，无需单独 DROP INDEX", 1, DbProvider.SQLite);
+        }
+
+        ZanDatabase db = this.localDb!;
+        bool dropped = false;
+        if (db.ListRecordTables().Contains(name)) {
+            dropped = db.DropRecordTable(name);
+        } else if (db.ListCollections().Contains(name)) {
+            dropped = db.DropCollection(name);
+        } else if (db.ListVectorTables().Contains(name)) {
+            dropped = db.DropVectorTable(name);
+        } else if (!ifExists) {
+            throw new DbException("要删除的 ZanDB 对象不存在: " + name, 1, DbProvider.SQLite);
+        }
+        this.lastAffected = dropped ? 1 : 0;
+        return DbResult.Empty();
+    }
+}

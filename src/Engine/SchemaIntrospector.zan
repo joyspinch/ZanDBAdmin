@@ -60,7 +60,12 @@ public class SchemaIntrospector {
             return session.catalog != null ? session.catalog : cat;
         }
 
-        if (kind == EngineKind.SQLite) {
+        if (EngineKind.IsZanDb(kind)) {
+            ZanDbConnection? zc = session.sqlConn as ZanDbConnection;
+            if (zc != null) {
+                await zc!.IntrospectCatalogAsync(cat);
+            }
+        } else if (kind == EngineKind.SQLite) {
             await SchemaIntrospector.LoadSqliteCatalogAsync(session, cat);
         } else if (EngineKind.IsMySqlFamily(kind)) {
             await SchemaIntrospector.LoadMySqlCatalogAsync(session, cat);
@@ -124,6 +129,24 @@ public class SchemaIntrospector {
         if (EngineKind.IsRedis(session.profile.engine)) { return false; }
         if (!(await SchemaIntrospector.EnsureSqlIntrospectReadyAsync(session))) { return false; }
         int kind = session.profile.engine;
+        if (EngineKind.IsZanDb(kind)) {
+            if (table.columns.Count == 0) {
+                ZanDbConnection? zc = session.sqlConn as ZanDbConnection;
+                if (zc != null) {
+                    SchemaCatalog tmpCat = new SchemaCatalog();
+                    await zc!.IntrospectCatalogAsync(tmpCat);
+                    TableMeta? fresh = tmpCat.FindObject(table.name);
+                    if (fresh != null) {
+                        table.columns = fresh!.columns;
+                        table.indexes = fresh!.indexes;
+                        table.ddl = fresh!.ddl;
+                        table.sqlSchema = fresh!.sqlSchema;
+                    }
+                }
+            }
+            table.detailLoaded = true;
+            return true;
+        }
 
         TableMeta scratch = new TableMeta(table.name, table.kind);
         scratch.dbName = table.dbName;

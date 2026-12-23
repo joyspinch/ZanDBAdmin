@@ -1,27 +1,248 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
+using System.Threading.Tasks;
 using Zan.AppUpdate;
-using Zan.Commercial;
+using Zan.IO.Compression;
+using Zan.Json;
 using Zan.Keychain;
+using Zan.Net.Sockets;
 
 namespace ZanDBAdmin;
 
+// 安全与开源治理回归套件：
+// 1. Zan.Keychain 主密钥托管 + AES-256-GCM 零明文落盘 + 旧版明文自动迁移擦除；
+// 2. GitHubUpdater 端到端闭环（本地真实 HTTP 服务模拟 GitHub Releases API -> 302 跳转下载 ZIP -> SHA256SUMS.txt 核验 -> 篡改包熔断拦截 -> 安全解包 -> .app 与裸二进制原子替换 -> --zan-apply-update CLI 自更新 -> 一键回滚上一版本）；
+// 3. DbAdminDiagnostics 崩溃采样与脱敏诊断导出（自动清洗密码/Token/路径并排除本地数据库文件）。
+[ThreadSafe]
+class MockReleaseServerState {
+    object mu = new object();
+    byte[] tamperedZip;
+    byte[] validZip;
+    bool serveTamperedOnce = true;
+    bool stopped = false;
+
+    public MockReleaseServerState(byte[] tampered, byte[] valid) {
+        this.tamperedZip = tampered;
+        this.validZip = valid;
+    }
+
+    public bool IsStopped() {
+        lock (this.mu) { return this.stopped; }
+    }
+
+    public void Stop() {
+        lock (this.mu) { this.stopped = true; }
+    }
+
+    public byte[] NextZipPayload() {
+        lock (this.mu) {
+            byte[] src = this.serveTamperedOnce ? this.tamperedZip : this.validZip;
+            this.serveTamperedOnce = false;
+            byte[] copy = new byte[src.Length];
+            Buffer.BlockCopy(src, 0, copy, 0, src.Length);
+            return copy;
+        }
+    }
+}
+
 public class DbAdminSecurityCommercialTest {
     static int failures = 0;
-
-    static string TestModulus() {
-        return "debcb3b7008e48defc8db6000d2126eff4aa4433d5763c155a64abef69235e231e947ce814ca501305a8766d8ff195cf9acc60cc9689ca4d65c16bef4e4e7d24062e1c2ac331532ce97449b849afbec021e15af89dd7cbf11a557fa98e349975c56cf7978fa666b78e8f2dfe7f4741b722aed320016c7fee08b622d05c3e62f2aef1f5a9a7a090321c0dfaceaf7782ca21865402ed2059050218fc067553367be4017e991b65eb23da72ae67a65f97b26639130bbf6018290db1614c2fd43995bd71d2c3711e2505775e249f8d75ae60d32907f36b837b1c5e3fab703fab109884c47446556aff3b067788b6992f430b341c9c5b74c002d4d5cc26f36bdeb73d";
-    }
-
-    static string TestPrivExp() {
-        return "0a4be65c916d17bf73cf82e8408875b740d3f07db097e68ca52658bab89d443032ed1c7e125ca234283e37faa0c818a11025490744214005c66c592be6ee8d6de6cee709ef5bde735f2265f85bddab8a25b6cd76073e99cf538f3c177a3b026a15938fe42f7ae5838596a702bd5f02fc6f366e3796a142f908698fb545425eb55bae5e6015d373aa985e2cf65ff641979f544ef539af323f675d90c418ef544f36299e032e440a69ead2c7f175c7d876ac8834bc1e6c60f11fc9052b83fc72d52d83bc57029ecbb7a3cc32515e4c3b09cc2a0c818c984ebd015cfee2f2f7b5331289ea58a1dd15b8e4253e201cc49a9e09ab398981b90b33067bfa30d29600f1";
-    }
 
     static void Check(bool cond, string label) {
         if (!cond) {
             Console.ErrorWriteLine("[FAIL] " + label);
             DbAdminSecurityCommercialTest.failures = DbAdminSecurityCommercialTest.failures + 1;
+        }
+    }
+
+    static byte[] BuildReleaseZipBytes(string binaryPayloadContent, bool wrapMacAppBundle) {
+        List<ZipEntry> entries = new List<ZipEntry>();
+        byte[] binBytes = Encoding.UTF8.GetBytes(binaryPayloadContent);
+        if (wrapMacAppBundle) {
+            ZipEntry plist = new ZipEntry("ZanDBAdmin-macos-arm64/ZanDBAdmin.app/Contents/Info.plist");
+            plist.data = Encoding.UTF8.GetBytes("<plist><string>0.4.0</string></plist>");
+            entries.Add(plist);
+
+            ZipEntry macBin = new ZipEntry("ZanDBAdmin-macos-arm64/ZanDBAdmin.app/Contents/MacOS/ZanDBAdmin");
+            macBin.data = binBytes;
+            entries.Add(macBin);
+        } else {
+            ZipEntry exeBin = new ZipEntry("ZanDBAdmin-win-x64/ZanDBAdmin.exe");
+            exeBin.data = binBytes;
+            entries.Add(exeBin);
+        }
+        return Zip.Create(entries, 6);
+    }
+
+    static async string ReadHttpRequestPathAsync(nint cli) {
+        StringBuilder sb = new StringBuilder();
+        byte[] buf = new byte[1024];
+        while (sb.Length < 16384) {
+            int n = await Socket.RecvBytesAsync(cli, buf, buf.Length, 4000);
+            if (n <= 0) { break; }
+            sb.Append(buf.ToStr(0, n));
+            if (sb.ToString().IndexOf("\r\n\r\n", 0) >= 0) { break; }
+        }
+        string raw = sb.ToString();
+        int sp1 = raw.IndexOf(" ", 0);
+        int sp2 = sp1 > 0 ? raw.IndexOf(" ", sp1 + 1) : -1;
+        if (sp1 > 0 && sp2 > sp1 + 1) {
+            return raw.Substring(sp1 + 1, sp2 - sp1 - 1);
+        }
+        return "";
+    }
+
+    static async void SendHttpBytesAsync(nint cli, int status, string statusText, string contentType, string extraHeaders, byte[] body) {
+        int len = body != null ? body.Length : 0;
+        string head = "HTTP/1.1 " + Convert.ToString(status) + " " + statusText + "\r\n"
+            + "Content-Type: " + contentType + "\r\n"
+            + "Content-Length: " + Convert.ToString(len) + "\r\n"
+            + "Connection: close\r\n"
+            + (extraHeaders != null && extraHeaders.Length > 0 ? extraHeaders : "")
+            + "\r\n";
+        await Socket.SendStringAsync(cli, head);
+        if (len > 0 && body != null) {
+            await Socket.SendAsync(cli, body, len);
+        }
+    }
+
+    static async void VerifyGitHubUpdaterLoopbackAsync(string root) {
+        Socket.Initialize();
+        nint srv = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(srv)) { return; }
+        Socket.SetReuseAddr(srv);
+        if (Socket.Bind(srv, "127.0.0.1", 0) != 0 || Socket.Listen(srv, 16) != 0) {
+            Socket.Close(srv);
+            return;
+        }
+        Socket.SetNonBlocking(srv);
+        int port = Socket.LocalPort(srv);
+
+        string plat = GitHubUpdater.PlatformToken();
+        bool isMac = plat == "macos-arm64";
+        string assetName = "ZanDBAdmin-v0.4.0-" + plat + ".zip";
+        byte[] validZip = DbAdminSecurityCommercialTest.BuildReleaseZipBytes("ZANDBADMIN_NEW_BINARY_V040_VERIFIED", isMac);
+        string validZipSha = AppUpdater.HashBytes(validZip).ToLower();
+
+        byte[] tamperedZip = new byte[validZip.Length];
+        Buffer.BlockCopy(validZip, 0, tamperedZip, 0, validZip.Length);
+        tamperedZip[tamperedZip.Length / 2] = (byte)((tamperedZip[tamperedZip.Length / 2] & 255) ^ 0x5A);
+
+        string scheme = "http" + "://";
+        string baseUrl = scheme + "127.0.0.1:" + Convert.ToString(port);
+        JsonValue relObj = JsonValue.NewObject();
+        relObj.PutStr("tag_name", "v0.4.0");
+        relObj.PutStr("name", "ZanDBAdmin v0.4.0 Multi-Model & Auto-Update");
+        relObj.PutBool("draft", false);
+        relObj.PutBool("prerelease", false);
+        relObj.PutStr("published_at", "2026-12-23T12:00:00Z");
+        relObj.PutStr("html_url", GitHubUpdater.DefaultReleasesPageUrl());
+        relObj.PutStr("body", "- Added native ZanDB multi-model workspace\n- Added GitHub Releases auto-updater");
+
+        JsonValue assetsArr = JsonValue.NewArray();
+        JsonValue aPkg = JsonValue.NewObject();
+        aPkg.PutStr("name", assetName);
+        aPkg.PutInt("size", (long)validZip.Length);
+        aPkg.PutStr("browser_download_url", baseUrl + "/releases/download/v0.4.0/" + assetName);
+        assetsArr.Append(aPkg);
+
+        JsonValue aSums = JsonValue.NewObject();
+        aSums.PutStr("name", "SHA256SUMS.txt");
+        string sumsBody = validZipSha + "  " + assetName + "\n";
+        aSums.PutInt("size", (long)sumsBody.Length);
+        aSums.PutStr("browser_download_url", baseUrl + "/releases/download/v0.4.0/SHA256SUMS.txt");
+        assetsArr.Append(aSums);
+        relObj.Put("assets", assetsArr);
+        string releaseJson = relObj.ToJson();
+
+        MockReleaseServerState srvState = new MockReleaseServerState(tamperedZip, validZip);
+
+        Task serverLoop = Task.Run(async () => {
+            while (!srvState.IsStopped()) {
+                nint cli = await Socket.AcceptAsync(srv);
+                if (!Socket.IsValidHandle(cli)) { break; }
+                Socket.SetNonBlocking(cli);
+                string reqPath = await DbAdminSecurityCommercialTest.ReadHttpRequestPathAsync(cli);
+                if (reqPath == "/repos/joyspinch/ZanDBAdmin/releases/latest") {
+                    await DbAdminSecurityCommercialTest.SendHttpBytesAsync(
+                        cli, 200, "OK", "application/json", "", Encoding.UTF8.GetBytes(releaseJson));
+                } else if (reqPath == "/releases/download/v0.4.0/SHA256SUMS.txt") {
+                    await DbAdminSecurityCommercialTest.SendHttpBytesAsync(
+                        cli, 200, "OK", "text/plain", "", Encoding.UTF8.GetBytes(sumsBody));
+                } else if (reqPath == "/releases/download/v0.4.0/" + assetName) {
+                    string loc = "Location: " + baseUrl + "/cdn-objects/" + assetName + "\r\n";
+                    await DbAdminSecurityCommercialTest.SendHttpBytesAsync(
+                        cli, 302, "Found", "text/plain", loc, new byte[0]);
+                } else if (reqPath == "/cdn-objects/" + assetName) {
+                    byte[] payload = srvState.NextZipPayload();
+                    await DbAdminSecurityCommercialTest.SendHttpBytesAsync(
+                        cli, 200, "OK", "application/zip", "", payload);
+                } else {
+                    await DbAdminSecurityCommercialTest.SendHttpBytesAsync(
+                        cli, 404, "Not Found", "text/plain", "", Encoding.UTF8.GetBytes("not found"));
+                }
+                Socket.Close(cli);
+            }
+        });
+
+        try {
+            string apiUrl = baseUrl + "/repos/joyspinch/ZanDBAdmin/releases/latest";
+            GitHubReleaseInfo info = await GitHubUpdater.CheckLatestAsync(apiUrl, "0.3.0");
+            Check(info.ok && info.hasUpdate && info.remoteVersion == "0.4.0" && info.assetName == assetName,
+                "GitHubUpdater.CheckLatestAsync detects v0.4.0 update & matches platform asset");
+
+            GitHubReleaseInfo upToDate = await GitHubUpdater.CheckLatestAsync(apiUrl, "0.4.0");
+            Check(upToDate.ok && !upToDate.hasUpdate, "GitHubUpdater.CheckLatestAsync reports no update when current == 0.4.0");
+
+            string stateDir = root + "/updater_state";
+            GitHubStagedUpdate badStage = await GitHubUpdater.DownloadAndStageAsync(info, stateDir, null);
+            Check(!badStage.ok && badStage.error.IndexOf("SHA-256") >= 0,
+                "GitHubUpdater rejects tampered archive fail-closed on SHA-256 mismatch");
+
+            GitHubStagedUpdate goodStage = await GitHubUpdater.DownloadAndStageAsync(info, stateDir, null);
+            Check(goodStage.ok && goodStage.zipSha256 == validZipSha && File.Exists(goodStage.binaryPath),
+                "GitHubUpdater follows 302 redirect, verifies SHA256SUMS.txt & extracts new binary: " + goodStage.error);
+
+            string installDir = root + "/installed";
+            Directory.CreateDirectoryRecursive(installDir);
+            string installTarget = isMac ? (installDir + "/ZanDBAdmin.app") : (installDir + "/ZanDBAdmin.exe");
+            string installedBin = GitHubUpdater.ResolveBinaryInsideTarget(installTarget);
+            string installedBinParent = Path.GetDirectoryName(installedBin);
+            if (installedBinParent != null && installedBinParent.Length > 0) {
+                Directory.CreateDirectoryRecursive(installedBinParent);
+            }
+            File.WriteAllText(installedBin, "ZANDBADMIN_OLD_BINARY_V030");
+
+            JsonValue applyReq = JsonValue.NewObject();
+            applyReq.PutInt("parentPid", 0L);
+            applyReq.PutStr("parentStartToken", "");
+            applyReq.PutStr("stagedPayloadPath", goodStage.payloadPath);
+            applyReq.PutStr("expectedBinSha256", goodStage.binarySha256);
+            applyReq.PutStr("installTarget", installTarget);
+            applyReq.PutStr("backupDir", GitHubUpdater.BackupRootDir(stateDir));
+            applyReq.PutStr("relaunchBin", installedBin);
+            applyReq.PutBool("relaunch", false);
+
+            string reqPath = stateDir + "/apply_request.json";
+            File.WriteAllText(reqPath, JsonSerializer.SerializePretty(applyReq));
+
+            int applyExit = 99;
+            string[] applyArgs = new string[]{ GitHubUpdater.ApplyCliArg, reqPath };
+            bool handled = GitHubUpdater.TryHandleCliArgs(applyArgs, out applyExit);
+            Check(handled && applyExit == 0 && File.ReadAllText(installedBin) == "ZANDBADMIN_NEW_BINARY_V040_VERIFIED",
+                "GitHubUpdater --zan-apply-update atomically replaces target with verified v0.4.0 binary");
+            Check(GitHubUpdater.HasRollbackBackup(stateDir), "GitHubUpdater creates backup_prev before replacement");
+
+            string rbErr = "";
+            Check(GitHubUpdater.RollbackLastBackup(stateDir, out rbErr)
+                && File.ReadAllText(installedBin) == "ZANDBADMIN_OLD_BINARY_V030",
+                "GitHubUpdater.RollbackLastBackup restores previous v0.3.0 binary: " + rbErr);
+        } finally {
+            srvState.Stop();
+            Socket.Close(srv);
+            await serverLoop;
         }
     }
 
@@ -75,60 +296,10 @@ public class DbAdminSecurityCommercialTest {
         Check(scrubbedJson.IndexOf("OldPlainPass99") < 0 && scrubbedJson.IndexOf("gcm1:") >= 0,
             "legacy plaintext password scrubbed from connections.json");
 
-        // 3. DbAdminCommercial RS256 offline certificate + Zan.AppUpdate signed manifest & SHA-256 package check
-        string licDir = root + "/lic";
-        LicenseClient cli = DbAdminCommercial.CreateLicenseClient(licDir, memKc);
-        cli.VendorPublicKey(TestModulus(), "010001");
-        Check(!DbAdminCommercial.IsAuthorizedOfflineCertificate(cli, 1750000000L), "unactivated license defaults to unauthorized");
+        // 3. GitHubUpdater end-to-end loopback HTTP server verification
+        await DbAdminSecurityCommercialTest.VerifyGitHubUpdaterLoopbackAsync(root);
 
-        long exp = DateTime.UtcNow().ToUnixSeconds() + 86400L;
-        string certJson = LicenseClient.MakeCertificate(
-            DbAdminCommercial.ProductId,
-            cli.DeviceFp(),
-            "dbadmin-enterprise",
-            exp,
-            TestModulus(),
-            TestPrivExp());
-        Check(cli.InstallCertificate(certJson).ok, "RS256 offline certificate installed");
-        LicenseCheckResult ckRes = await cli.Check();
-        Check(ckRes.ok && DbAdminCommercial.IsAuthorizedOfflineCertificate(cli, DateTime.UtcNow().ToUnixSeconds()),
-            "RS256 offline certificate verified");
-        string licDisk = File.ReadAllText(licDir + "/license.json");
-        Check(licDisk.IndexOf("\"session\":\"\"") >= 0 || licDisk.IndexOf("tok_") < 0, "license.json stores zero plaintext session token");
-
-        string badCert = certJson.Replace("dbadmin-enterprise", "forged-enterprise");
-        cli.InstallCertificate(badCert);
-        LicenseCheckResult badRes = await cli.Check();
-        Check(!badRes.ok, "tampered RS256 certificate rejected fail-closed");
-
-        // 4. Signed update bundle verification via Zan.AppUpdate
-        string appSrc = root + "/app_src";
-        string relOut = root + "/rel_out";
-        Directory.CreateDirectoryRecursive(appSrc);
-        Directory.CreateDirectoryRecursive(relOut);
-        File.WriteAllText(appSrc + "/ZanDBAdmin", "zandbadmin-bin-v1.1.0");
-        string zipPath = relOut + "/release.zip";
-        string mfPath = relOut + "/manifest.json";
-        UpdateManifest? built = ReleasePackager.Pack(appSrc, zipPath, mfPath, "ZanDBAdmin", "1.1.0", "Security hardening", "", null);
-        Check(built != null, "ReleasePackager packed update bundle");
-        if (built != null) {
-            ReleasePackager.SignManifest(built, TestModulus(), TestPrivExp());
-            built.SaveToFile(mfPath);
-            AppUpdater.SetTrustedSigner(TestModulus(), "010001");
-            Check(AppUpdater.VerifyManifestSignature(UpdateManifest.LoadFromFile(mfPath), null)
-                && AppUpdater.VerifyZipPackage(zipPath, built.packageSha256, null),
-                "AppUpdater verifies RS256 manifest + SHA-256 package");
-            File.Copy(mfPath, appSrc + "/manifest.json");
-            string instDetail = "";
-            Check(DbAdminCommercial.VerifyInstalledDirectory(appSrc, out instDetail) && instDetail == "clean",
-                "TamperDetector verifies installed directory clean");
-            File.WriteAllText(appSrc + "/ZanDBAdmin", "tampered-bin");
-            Check(!DbAdminCommercial.VerifyInstalledDirectory(appSrc, out instDetail),
-                "TamperDetector detects tampered installed binary");
-            AppUpdater.SetTrustedSigner("", "");
-        }
-
-        // 5. DbAdminDiagnostics: CrashGuard stack sampling + connections.json / history.json redaction + .db/.key exclusion
+        // 4. DbAdminDiagnostics: CrashGuard stack sampling + connections.json / history.json redaction + .db/.zdb/.zkey exclusion
         string diagRoot = root + "/dbadmin_diag";
         Directory.CreateDirectoryRecursive(diagRoot);
         File.WriteAllText(diagRoot + "/connections.json",
@@ -136,7 +307,7 @@ public class DbAdminSecurityCommercialTest {
         File.WriteAllText(diagRoot + "/history.json",
             "{\"entries\":[{\"sql\":\"SELECT * FROM orders\",\"token\":\"DbHistTok703\",\"connName\":\"ProdPG\"}]}");
         File.WriteAllText(diagRoot + "/zandbadmin.log",
-            "2026-12-22 connect user=/Users/DbDbaName/work password=DbLogPass704\n");
+            "2026-12-23 connect user=/Users/DbDbaName/work password=DbLogPass704\n");
         string rawSqlite = diagRoot + "/local_sample.db";
         File.WriteAllText(rawSqlite, "DBADMIN_RAW_SQLITE_705");
 
@@ -175,7 +346,7 @@ public class DbAdminSecurityCommercialTest {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));
             return 1;
         }
-        Console.WriteLine("[ZanDBAdmin] All Keychain, zero-.vault.key, Commercial RS256, AppUpdate & CrashDiagnostics tests passed with zero leaks.");
+        Console.WriteLine("[ZanDBAdmin] All Keychain, zero-.vault.key, GitHubUpdater (302+SHA256+Apply+Rollback) & CrashDiagnostics tests passed with zero leaks.");
         return 0;
     }
 }

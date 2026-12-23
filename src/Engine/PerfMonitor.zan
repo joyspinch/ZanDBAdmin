@@ -168,6 +168,22 @@ public partial class PerfMonitor {
 
         if (EngineKind.IsRedis(kind)) {
             await PerfMonitor.CollectRedisAsync(sess, snap, baseRec);
+        } else if (EngineKind.IsZanDb(kind)) {
+            IDbConnection? zConn = sess.sqlConn;
+            if (zConn == null || !zConn!.IsConnected()) {
+                zConn = await sess.AcquireMonitorSqlConnectionAsync();
+            }
+            if (zConn == null || !zConn!.IsConnected()) {
+                snap.statusSummary = "ZanDB 监控连接不可用，请检查数据库状态";
+                snap.metricsTable = PerfMonitor.NewMetricsTable();
+                snap.sessionsTable = DbResult.Empty();
+                snap.storageTable = DbResult.Empty();
+                snap.hotspotTable = DbResult.Empty();
+                snap.serverSlowTable = DbResult.Empty();
+                snap.trendTable = DbResult.Empty();
+                return snap;
+            }
+            await PerfMonitor.CollectZanDbAsync(sess, zConn!, snap, baseRec);
         } else {
             IDbConnection? monConn = await sess.AcquireMonitorSqlConnectionAsync();
             if (monConn == null || !monConn!.IsConnected()) {

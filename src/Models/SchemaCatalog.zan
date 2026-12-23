@@ -71,8 +71,25 @@ public class TableMeta {
         return this.kind == "REDIS_DB";
     }
 
+    public bool IsZanDbMultiModelTag() {
+        if (this.sqlSchema == null || this.sqlSchema.Length == 0) { return false; }
+        string u = this.sqlSchema.ToUpper();
+        return u == "DOCUMENT" || u == "VECTOR" || u == "KV" || u == "RECORD";
+    }
+
+    public string ObjectTypeBadge() {
+        if (this.IsView()) { return " [视图]"; }
+        if (this.sqlSchema != null && this.sqlSchema.Length > 0) {
+            string u = this.sqlSchema.ToUpper();
+            if (u == "DOCUMENT") { return " [集合]"; }
+            if (u == "VECTOR") { return " [向量]"; }
+            if (u == "KV") { return " [KV]"; }
+        }
+        return "";
+    }
+
     // 返回传给 Dialect.QuoteIdentifier 的表引用名：
-    // - 单库引擎（SQLite / Firebird / 单 Schema PG）返回裸表名（如 "orders"）；
+    // - 单库引擎（SQLite / ZanDB / Firebird / 单 Schema PG）返回裸表名（如 "orders"）；
     // - 多库引擎（MySQL / MariaDB / TDengine / 多 Schema PG）返回 "db.table"；
     // - SQL Server 多库返回 "db.dbo.table"，Dialect.QuoteIdentifier 自动逐段安全转义。
     public string QualifiedSqlName() {
@@ -82,13 +99,14 @@ public class TableMeta {
         if (this.name.IndexOf(".", 0) >= 0) {
             return this.name;
         }
+        bool hasSqlSchema = this.sqlSchema != null && this.sqlSchema.Length > 0 && !this.IsZanDbMultiModelTag();
         if (this.dbName != null && this.dbName.Length > 0) {
-            if (this.sqlSchema != null && this.sqlSchema.Length > 0) {
+            if (hasSqlSchema) {
                 return this.dbName + "." + this.sqlSchema + "." + this.name;
             }
             return this.dbName + "." + this.name;
         }
-        if (this.sqlSchema != null && this.sqlSchema.Length > 0 && this.sqlSchema.ToLower() != "dbo") {
+        if (hasSqlSchema && this.sqlSchema.ToLower() != "dbo") {
             return this.sqlSchema + "." + this.name;
         }
         return this.name;

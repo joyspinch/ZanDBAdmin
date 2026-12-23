@@ -1,0 +1,330 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using Zan.Data;
+using Zan.Data.ZanDb;
+using Zan.Data.ZanDb.Server;
+using Zan.Net.Sockets;
+
+namespace ZanDBAdmin;
+
+// ZanDB 原生多模引擎（本地嵌入式 ZanDatabase + .zkey 页加密 + OpenReadOnly 无锁只读 + 远程 ZanDbServer TCP 19740 + 多模检索与性能巡检）全链路冒烟回归套件。
+public class SmokeZanDbVerify {
+    static bool CanBindLoopback() {
+        Socket.Initialize();
+        nint probe = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(probe)) { return false; }
+        Socket.SetReuseAddr(probe);
+        bool ok = (Socket.Bind(probe, "127.0.0.1", 0) == 0 && Socket.Listen(probe, 1) == 0);
+        Socket.Close(probe);
+        return ok;
+    }
+
+    public static async bool RunAllAsync(string tmpRoot) {
+        string dir = tmpRoot + "/zandb_smoke";
+        Directory.CreateDirectoryRecursive(dir);
+
+        // 1. zandb:// 与 zandb-server:// URL 解析及脱敏导出回归
+        ConnectionProfile pLocalUri = new ConnectionProfile();
+        string err1 = "";
+        if (!ConnectionUriParser.TryParseUri("zandb:///tmp/demo_app.zdb?readonly=true", pLocalUri, out err1)
+            || pLocalUri.engine != EngineKind.ZanDB
+            || pLocalUri.filePath != "/tmp/demo_app.zdb"
+            || !pLocalUri.readOnly) {
+            Console.WriteLine("FAIL: ConnectionUriParser zandb:// local parse failed: " + err1);
+            return false;
+        }
+
+        ConnectionProfile pSrvUri = new ConnectionProfile();
+        string err2 = "";
+        if (!ConnectionUriParser.TryParseUri("zandb-server://ops_cli:tok_0123456789abcdef0123@127.0.0.1:19740", pSrvUri, out err2)
+            || pSrvUri.engine != EngineKind.ZanDBServer
+            || pSrvUri.port != 19740
+            || pSrvUri.user != "ops_cli"
+            || pSrvUri.password != "tok_0123456789abcdef0123") {
+            Console.WriteLine("FAIL: ConnectionUriParser zandb-server:// parse failed: " + err2);
+            return false;
+        }
+        string safeSrvUri = ConnectionUriParser.ToUri(pSrvUri, false);
+        if (safeSrvUri.IndexOf("tok_0123", 0) >= 0 || !safeSrvUri.StartsWith("zandb-server://ops_cli@127.0.0.1:19740")) {
+            Console.WriteLine("FAIL: ConnectionUriParser zandb-server:// safe export leaked token: " + safeSrvUri);
+            return false;
+        }
+
+        // 2. 本地嵌入式 ZanDB 四位一体多模读写、BM25 全文检索、HNSW 向量近邻检索、ZanStore KV、CrudEngine 暂存提交与性能巡检
+        ConnectionProfile sampleProf = SampleDatabase.CreateZanDbSampleProfile(dir);
+        DbSession zSess = new DbSession(sampleProf);
+        if (!(await zSess.ConnectAsync())) {
+            Console.WriteLine("FAIL: ZanDB sample local connect failed: " + zSess.lastError);
+            return false;
+        }
+        await SchemaIntrospector.RefreshCatalogAsync(zSess);
+        if (zSess.catalog.tables.Count < 4
+            || zSess.catalog.FindObject("products") == null
+            || zSess.catalog.FindObject("knowledge_docs") == null
+            || zSess.catalog.FindObject("doc_embeddings") == null
+            || zSess.catalog.FindObject("__zandb_kv__") == null) {
+            Console.WriteLine("FAIL: ZanDB catalog introspection missing expected multi-model objects");
+            zSess.Close();
+            return false;
+        }
+        TableMeta docMeta = zSess.catalog.FindObject("knowledge_docs")!;
+        if (docMeta.ObjectTypeBadge() != " [集合]" || docMeta.QualifiedSqlName() != "knowledge_docs") {
+            Console.WriteLine("FAIL: ZanDB TableMeta badge or QualifiedSqlName regression: " + docMeta.QualifiedSqlName());
+            zSess.Close();
+            return false;
+        }
+
+        // 2.1 RecordTable .zidx 二级索引点查 + TablePlus 草稿提交 + VACUUM
+        QueryOutcome qProd = await zSess.RunCommandAsync("SELECT _id, sku, title, stock FROM \"products\" WHERE sku = 'ZDB-1002';");
+        if (!qProd.ok || qProd.result == null || qProd.result!.RowCount() != 1
+            || qProd.result!.GetString(0, 2) != "Zan Vector HNSW Accelerator") {
+            Console.WriteLine("FAIL: ZanDB RecordTable indexed SELECT failed: " + qProd.error);
+            zSess.Close();
+            return false;
+        }
+        TableMeta prodMeta = zSess.catalog.FindObject("products")!;
+        BrowseChangeSet prodStage = new BrowseChangeSet();
+        prodStage.StageCellEdit(qProd.result!, 0, 3, "24", false);
+        QueryOutcome stageCommit = await CrudEngine.CommitStagedChangesAsync(zSess, prodMeta, qProd.result!, prodStage);
+        QueryOutcome qProdVerify = await zSess.RunCommandAsync("SELECT stock FROM \"products\" WHERE _id = 2;");
+        if (!stageCommit.ok || !qProdVerify.ok || qProdVerify.result!.GetInt(0, 0) != 24) {
+            Console.WriteLine("FAIL: CrudEngine staged commit on ZanDB RecordTable failed: " + stageCommit.error);
+            zSess.Close();
+            return false;
+        }
+
+        // 2.2 Collection BM25 全文检索 (MATCH) + JSON 文档更新
+        QueryOutcome qBm25 = await zSess.RunCommandAsync(
+            "SELECT _id, _score, title FROM \"knowledge_docs\" WHERE content MATCH 'HNSW 近邻' LIMIT 5;");
+        if (!qBm25.ok || qBm25.result == null || qBm25.result!.RowCount() < 1) {
+            Console.WriteLine("FAIL: ZanDB Collection BM25 MATCH search failed: " + qBm25.error);
+            zSess.Close();
+            return false;
+        }
+        QueryOutcome updDoc = await zSess.RunCommandAsync(
+            "UPDATE \"knowledge_docs\" SET topic = 'core_engine' WHERE _id = 1;");
+        QueryOutcome checkDoc = await zSess.RunCommandAsync(
+            "SELECT topic FROM \"knowledge_docs\" WHERE _id = 1;");
+        if (!updDoc.ok || !checkDoc.ok || checkDoc.result!.GetString(0, 0) != "core_engine") {
+            Console.WriteLine("FAIL: ZanDB Collection UPDATE by _id failed");
+            zSess.Close();
+            return false;
+        }
+
+        // 2.3 VectorTable HNSW 近邻检索 (NEAR) + EXPLAIN 执行计划剖析
+        QueryOutcome qNear = await zSess.RunCommandAsync(
+            "SELECT _id, _distance, dimensions FROM \"doc_embeddings\" NEAR '[0.91, 0.19, 0.04, 0.35]' LIMIT 2;");
+        QueryOutcome qExp = await PerfMonitor.ExplainAsync(
+            zSess, "SELECT * FROM \"doc_embeddings\" NEAR '[0.91, 0.19, 0.04, 0.35]' LIMIT 2");
+        if (!qNear.ok || qNear.result == null || qNear.result!.RowCount() != 2
+            || qNear.result!.GetInt(0, 0) != 1
+            || !qExp.ok || qExp.result == null || qExp.result!.RowCount() == 0) {
+            Console.WriteLine("FAIL: ZanDB VectorTable HNSW NEAR or EXPLAIN failed: " + qNear.error);
+            zSess.Close();
+            return false;
+        }
+
+        // 2.4 ZanStore KV 命令与 __zandb_kv__ 关系视图互操作 + ZANDB INTEGRITY_CHECK / STATS
+        QueryOutcome kvPut = await zSess.RunCommandAsync("KV PUT 'app:smoke:flag' 'ready_v030';");
+        QueryOutcome kvGet = await zSess.RunCommandAsync("KV GET 'app:smoke:flag';");
+        QueryOutcome zInt = await zSess.RunCommandAsync("ZANDB INTEGRITY_CHECK;");
+        if (!kvPut.ok || !kvGet.ok || kvGet.result == null || kvGet.result!.GetString(0, 2) != "ready_v030"
+            || !zInt.ok || zInt.result == null || zInt.result!.GetString(0, 0) != "OK") {
+            Console.WriteLine("FAIL: ZanDB KV PUT/GET or INTEGRITY_CHECK failed");
+            zSess.Close();
+            return false;
+        }
+
+        // 2.5 ZanDB 性能监测器全量 6 表快照与健康报告导出
+        PerfMonitor mon = new PerfMonitor();
+        PerfSnapshot zSnap = await mon.CollectAsync(zSess);
+        string zReport = PerfMonitor.ExportDiagnosticReportMarkdown(zSnap, mon.GetHistorySnapshot(sampleProf.id));
+        if (zSnap.metricsTable == null || zSnap.metricsTable!.RowCount() < 6
+            || zSnap.storageTable == null || zSnap.storageTable!.RowCount() < 4
+            || zSnap.hotspotTable == null || zSnap.hotspotTable!.RowCount() < 2
+            || zReport.IndexOf("BlockCache", 0) < 0) {
+            Console.WriteLine("FAIL: PerfMonitor.CollectZanDbAsync incomplete");
+            zSess.Close();
+            return false;
+        }
+
+        // 2.6 OpenReadOnly 无锁并发只读打开（主读写连接保持打开的同时，第二会话无锁只读并发查询 + 写拦截）
+        ConnectionProfile roProf = sampleProf.Clone();
+        roProf.id = "zandb-concurrent-ro";
+        roProf.readOnly = true;
+        DbSession roSess = new DbSession(roProf);
+        if (!(await roSess.ConnectAsync())) {
+            Console.WriteLine("FAIL: ZanDB OpenReadOnly concurrent connect failed while RW open: " + roSess.lastError);
+            zSess.Close();
+            return false;
+        }
+        QueryOutcome roRead = await roSess.RunCommandAsync("SELECT COUNT(*) FROM \"products\";");
+        QueryOutcome roBlocked = await roSess.RunCommandAsync("KV PUT 'app:ro:block' '1';");
+        roSess.Close();
+        if (!roRead.ok || roRead.result!.GetLong(0, 0) != 3L || roBlocked.ok) {
+            Console.WriteLine("FAIL: ZanDB OpenReadOnly read or write-block failed");
+            zSess.Close();
+            return false;
+        }
+
+        // 3. SQLite <-> ZanDB 跨引擎结构与批量数据迁移验证
+        ConnectionProfile sqliteSrcProf = SampleDatabase.CreateDefaultProfile(dir);
+        DbSession sqliteSrc = new DbSession(sqliteSrcProf);
+        if (!(await sqliteSrc.ConnectAsync())) {
+            zSess.Close();
+            Console.WriteLine("FAIL: SQLite source connect failed in ZanDB migration test");
+            return false;
+        }
+        await SchemaIntrospector.RefreshCatalogAsync(sqliteSrc);
+        MigrationPlan migPlan = new MigrationPlan();
+        migPlan.mode = MigrationPlan.ModeCreateAndCopy;
+        migPlan.conflictPolicy = MigrationPlan.ConflictSkip;
+        migPlan.verifyRowCount = true;
+        migPlan.tableNames.Add("users");
+        MigrationReport migRep = await DataMigrator.MigrateAsync(sqliteSrc, zSess, migPlan, null);
+        sqliteSrc.Close();
+        zSess.Close();
+        if (!migRep.ok || migRep.totalRowsTransferred != 5L) {
+            Console.WriteLine("FAIL: SQLite -> ZanDB cross-engine migration failed: " + migRep.summary);
+            return false;
+        }
+
+        // 4. .zkey AES-256 页级加密库创建、错误口令拦截与正确口令重开校验
+        ConnectionProfile encProf = new ConnectionProfile();
+        encProf.id = "zandb-enc-1";
+        encProf.name = "加密ZanDB";
+        encProf.engine = EngineKind.ZanDB;
+        encProf.filePath = dir + "/encrypted_vault.zdb";
+        encProf.password = "ZanPageAes#2026";
+        DbSession encSess = new DbSession(encProf);
+        if (!(await encSess.ConnectAsync())) {
+            Console.WriteLine("FAIL: Encrypted ZanDB (.zkey) create failed: " + encSess.lastError);
+            return false;
+        }
+        await encSess.RunCommandAsync("CREATE TABLE \"secrets\" (\"code\" FIXEDSTR(16), \"payload\" VARSTR);");
+        await encSess.RunCommandAsync("INSERT INTO \"secrets\" (\"code\", \"payload\") VALUES ('K1', 'TopCipherPayload');");
+        encSess.Close();
+
+        if (!File.Exists(encProf.filePath + ".zkey")) {
+            Console.WriteLine("FAIL: Encrypted ZanDB did not emit .zkey keyfile");
+            return false;
+        }
+        ConnectionProfile wrongPwProf = encProf.Clone();
+        wrongPwProf.password = "WrongPassword!";
+        DbSession wrongSess = new DbSession(wrongPwProf);
+        bool wrongOpened = await wrongSess.ConnectAsync();
+        wrongSess.Close();
+        if (wrongOpened) {
+            Console.WriteLine("FAIL: Encrypted ZanDB accepted wrong .zkey password");
+            return false;
+        }
+
+        DbSession reopenEnc = new DbSession(encProf);
+        if (!(await reopenEnc.ConnectAsync())) {
+            Console.WriteLine("FAIL: Encrypted ZanDB reopen with valid password failed: " + reopenEnc.lastError);
+            return false;
+        }
+        QueryOutcome qEnc = await reopenEnc.RunCommandAsync("SELECT payload FROM \"secrets\" WHERE code = 'K1';");
+        reopenEnc.Close();
+        if (!qEnc.ok || qEnc.result == null || qEnc.result!.GetString(0, 0) != "TopCipherPayload") {
+            Console.WriteLine("FAIL: Encrypted ZanDB decrypted query mismatch");
+            return false;
+        }
+
+        // 5. 远程 ZanDbServer (TCP RPC + Token 鉴权) 全链路端到端验证
+        if (SmokeZanDbVerify.CanBindLoopback()) {
+            if (!(await SmokeZanDbVerify.VerifyRemoteZanDbServerAsync(dir))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static async bool VerifyRemoteZanDbServerAsync(string dir) {
+        // 先选一个空闲本地端口，随后立即启动真实 ZanDbServer
+        nint probe = Socket.CreateTcp();
+        Socket.SetReuseAddr(probe);
+        if (Socket.Bind(probe, "127.0.0.1", 0) != 0) {
+            Socket.Close(probe);
+            return true;
+        }
+        int port = Socket.LocalPort(probe);
+        Socket.Close(probe);
+
+        string srvDbPath = SampleDatabase.EnsureSampleZanDb(dir + "/remote_srv");
+        string token = "zandb_remote_token_2026_secure_99";
+        ZanDbServerOptions srvOpts = new ZanDbServerOptions();
+        srvOpts.path = srvDbPath;
+        srvOpts.host = "127.0.0.1";
+        srvOpts.port = port;
+        srvOpts.token = token;
+        ZanDbServer srv = new ZanDbServer(srvOpts);
+        srv.Start();
+        long srvLoop = Task.Run(srv.RunAsync());
+
+        // 等待服务端进入监听就绪态
+        Thread.Sleep(60);
+
+        bool ok = true;
+        try {
+            // 错误 Token 必须认证失败
+            ConnectionProfile badTokProf = new ConnectionProfile();
+            badTokProf.engine = EngineKind.ZanDBServer;
+            badTokProf.host = "127.0.0.1";
+            badTokProf.port = port;
+            badTokProf.user = "zandbadmin";
+            badTokProf.password = "wrong_remote_token_00000000";
+            DbSession badSess = new DbSession(badTokProf);
+            if (await badSess.ConnectAsync()) {
+                Console.WriteLine("FAIL: ZanDbServer accepted invalid auth token");
+                badSess.Close();
+                ok = false;
+            }
+
+            if (ok) {
+                ConnectionProfile rProf = new ConnectionProfile();
+                rProf.id = "remote-zandb-1";
+                rProf.name = "远程ZanDB节点";
+                rProf.engine = EngineKind.ZanDBServer;
+                rProf.host = "127.0.0.1";
+                rProf.port = port;
+                rProf.user = "dba_console";
+                rProf.password = token;
+                rProf.keepAliveSec = 30;
+
+                DbSession rSess = new DbSession(rProf);
+                if (!(await rSess.ConnectAsync())) {
+                    Console.WriteLine("FAIL: ZanDbServer valid connect failed: " + rSess.lastError);
+                    ok = false;
+                } else {
+                    await SchemaIntrospector.RefreshCatalogAsync(rSess);
+                    QueryOutcome rSel = await rSess.RunCommandAsync("SELECT sku, title FROM \"products\" WHERE sku = 'ZDB-1001';");
+                    QueryOutcome rNear = await rSess.RunCommandAsync(
+                        "SELECT _id, _distance FROM \"doc_embeddings\" NEAR '[0.92, 0.18, 0.05, 0.34]' LIMIT 2;");
+                    QueryOutcome rIns = await rSess.RunCommandAsync(
+                        "INSERT INTO \"knowledge_docs\" (\"title\", \"topic\", \"content\") VALUES ('Remote RPC Doc', 'rpc', 'Inserted over ZanDbClient TCP');");
+                    int kaPings = await rSess.KeepAliveTickAsync(rSess.lastMainTouchMs + 35000L);
+                    PerfMonitor rMon = new PerfMonitor();
+                    PerfSnapshot rSnap = await rMon.CollectAsync(rSess);
+
+                    if (rSess.catalog.tables.Count < 3
+                        || !rSel.ok || rSel.result == null || rSel.result!.RowCount() != 1
+                        || !rNear.ok || rNear.result == null || rNear.result!.RowCount() != 2
+                        || !rIns.ok || kaPings < 1
+                        || rSnap.metricsTable == null || rSnap.metricsTable!.RowCount() < 5) {
+                        Console.WriteLine("FAIL: ZanDbServer remote query/NEAR/INSERT/KeepAlive/PerfMonitor verification failed");
+                        ok = false;
+                    }
+                    rSess.Close();
+                }
+            }
+        } finally {
+            try { await srv.StopAsync(); } catch (Exception) { }
+            await Task.WhenAll(new List<long>{ srvLoop });
+        }
+        return ok;
+    }
+}

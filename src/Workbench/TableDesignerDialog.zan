@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using Zan.Gui;
 using Zan.Gui.Markup.Forms;
-using Zan.Gui.Tasks;
 using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
@@ -120,12 +119,22 @@ public class TableDesignerDialog {
         colScroll.Add(this.colsHost);
         body.Add(colScroll);
 
-        this.AddColumnRow("id", "INTEGER", "", true, true);
-        this.AddColumnRow("name", "VARCHAR(120)", "", false, true);
-        this.AddColumnRow("status", "VARCHAR(32)", "'active'", false, true);
-        this.AddColumnRow("created_at", "TIMESTAMP", "", false, false);
+        bool isZanDb = EngineKind.IsZanDb(this.session.profile.engine);
+        if (isZanDb) {
+            this.AddColumnRow("code", "FIXEDSTR(32)", "", false, true);
+            this.AddColumnRow("name", "VARSTR", "", false, true);
+            this.AddColumnRow("status", "FIXEDSTR(16)", "'active'", false, true);
+            this.AddColumnRow("created_at", "INT64", "0", false, false);
+        } else {
+            this.AddColumnRow("id", "INTEGER", "", true, true);
+            this.AddColumnRow("name", "VARCHAR(120)", "", false, true);
+            this.AddColumnRow("status", "VARCHAR(32)", "'active'", false, true);
+            this.AddColumnRow("created_at", "TIMESTAMP", "", false, false);
+        }
 
-        Label prevLbl = new Label("跨方言实时 CREATE TABLE DDL 预览");
+        Label prevLbl = new Label(isZanDb
+            ? "ZanDB RecordTable (.ztab) CREATE TABLE DDL 预览（_id 槽位主键已原生内置）"
+            : "跨方言实时 CREATE TABLE DDL 预览");
         prevLbl.AddClass("db-eyebrow");
         body.Add(prevLbl);
 
@@ -163,9 +172,10 @@ public class TableDesignerDialog {
         fg.ResponsiveBreakpoint = 280;
         fg.LabelWidth(84);
 
+        bool isZanDb = EngineKind.IsZanDb(this.session.profile.engine);
         Input colName = new Input("字段名（例如：remark）");
-        Input colType = new Input("例如：VARCHAR(200) / INTEGER / TEXT");
-        colType.SetText("VARCHAR(128)");
+        Input colType = new Input(isZanDb ? "例如：VARSTR / FIXEDSTR(64) / INT32 / INT64 / FLOAT64" : "例如：VARCHAR(200) / INTEGER / TEXT");
+        colType.SetText(isZanDb ? "VARSTR" : "VARCHAR(128)");
         Input colDef = new Input("可选，如 '' 或 0 或 CURRENT_TIMESTAMP");
         Checkbox chkNotNull = new Checkbox("NOT NULL（非空约束）");
 
@@ -194,13 +204,23 @@ public class TableDesignerDialog {
         };
 
         List<string> presets = new List<string>();
-        presets.Add("INTEGER");
-        presets.Add("BIGINT");
-        presets.Add("VARCHAR(128)");
-        presets.Add("TEXT");
-        presets.Add("DECIMAL(10,2)");
-        presets.Add("BOOLEAN");
-        presets.Add("TIMESTAMP");
+        if (isZanDb) {
+            presets.Add("VARSTR");
+            presets.Add("FIXEDSTR(64)");
+            presets.Add("INT32");
+            presets.Add("INT64");
+            presets.Add("FLOAT64");
+            presets.Add("BOOL");
+            presets.Add("BLOB");
+        } else {
+            presets.Add("INTEGER");
+            presets.Add("BIGINT");
+            presets.Add("VARCHAR(128)");
+            presets.Add("TEXT");
+            presets.Add("DECIMAL(10,2)");
+            presets.Add("BOOLEAN");
+            presets.Add("TIMESTAMP");
+        }
         for (int i = 0; i < presets.Count; i = i + 1) {
             string tp = presets[i];
             Button b = new Button(tp).Ghost().Small();

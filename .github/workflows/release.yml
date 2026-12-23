@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.3.0)'
+        required: true
+        default: '0.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    name: Build Cross-Platform Bundles & Publish GitHub Release
+    runs-on: macos-14
+    steps:
+      - name: Checkout ZanDBAdmin
+        uses: actions/checkout@v4
+        with:
+          path: ZanDBAdmin
+
+      - name: Resolve Release Version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Open-Source Compliance
+        working-directory: ZanDBAdmin
+        run: python3 scripts/verify_compliance.py
+
+      - name: Checkout Zan Toolchain & Packages
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.ZAN_SDK_REPO || 'joyspinch/zan-lang' }}
+          token: ${{ secrets.ZAN_SDK_TOKEN || github.token }}
+          path: zan-lang
+
+      - name: Install LLVM / LLD Cross-Compilation Toolchain
+        run: |
+          brew install llvm lld cmake ninja sqlite
+
+      - name: Build zanc Compiler (if not prebuilt)
+        run: |
+          if [[ ! -x zan-lang/build/zanc ]]; then
+            cmake -S zan-lang -B zan-lang/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build zan-lang/build --target zanc
+          fi
+
+      - name: Package macOS arm64 (.app) & Windows x64 (.exe) + SHA256SUMS.txt
+        working-directory: ZanDBAdmin
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bash scripts/build.sh
+          ./build/ZanDBAdmin --smoke
+          bash scripts/publish.sh all
+          ./dist/ZanDBAdmin-macos-arm64/ZanDBAdmin.app/Contents/MacOS/ZanDBAdmin --version
+          cat ./dist/SHA256SUMS.txt
+
+      - name: Publish Assets & Checksums to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ZanDBAdmin ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            ZanDBAdmin/dist/ZanDBAdmin-v${{ steps.meta.outputs.version }}-macos-arm64.zip
+            ZanDBAdmin/dist/ZanDBAdmin-v${{ steps.meta.outputs.version }}-win-x64.zip
+            ZanDBAdmin/dist/SHA256SUMS.txt

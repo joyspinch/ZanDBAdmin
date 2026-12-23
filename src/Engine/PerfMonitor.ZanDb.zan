@@ -1,0 +1,473 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+using Zan.Data.ZanDb;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// PerfMonitor 原生 ZanDB 多模引擎（本地嵌入式 ZanDatabase & 远程 ZanDbServer）全维度性能采集与健康审计分片：
+// - Tab 0 核心指标：BlockCache 实时命中率/容量、ZanStore LSM 段数、WAL 日志体积、Memtable 缓冲项、全局 Revision 写入速率、AES-256(.zkey) 与读写模式；
+// - Tab 1 会话与连接：本地独占锁 / 无锁只读模式 / 远程 ZanDbServer TCP 会话与自动保活状态；
+// - Tab 2 多模存储分布：RecordTable (.ztab/.zblob/.zidx 有效行/墓碑率/行宽)、VectorTable (.zvec/.zhnsw HNSW 已索引/增量缓冲/量化)、Collection (JSON/BM25 集合)、ZanStore KV；
+// - Tab 3 热点与结构体检：二级索引 / HNSW 图 / BM25 索引覆盖明细与本地 IntegrityCheck 物理校验结果；
+// - Tab 4 高开销与运维建议：墓碑膨胀需要 VACUUM、LSM 段数过多需要 MERGE_SEGMENTS、WAL 积压需要 CHECKPOINT 的确定性运维指令；
+// - 确定性 DBA 健康规则引擎：零 AI，精准输出 ZANDB CHECKPOINT / MERGE_SEGMENTS / VACUUM 优化建议。
+public partial class PerfMonitor {
+    static long SafeJsonLong(JsonValue? obj, string key, long fallback) {
+        if (obj == null || !obj!.IsObject()) { return fallback; }
+        JsonValue? v = obj!.Get(key);
+        if (v == null) { return fallback; }
+        string s = v!.AsString("");
+        if (s != null && s.Length > 0) {
+            return PerfMonitor.SafeLong(s);
+        }
+        return (long)v!.AsInt((int)fallback);
+    }
+
+    static double SafeJsonDouble(JsonValue? obj, string key, double fallback) {
+        if (obj == null || !obj!.IsObject()) { return fallback; }
+        JsonValue? v = obj!.Get(key);
+        if (v == null) { return fallback; }
+        return v!.AsDouble(fallback);
+    }
+
+    static long SafeFileSize(string path) {
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return 0L; }
+        try {
+            byte[] b = File.ReadAllBytes(path);
+            return b != null ? (long)b.Length : 0L;
+        } catch (Exception) {
+            return 0L;
+        }
+    }
+
+    static long MeasureLocalZanDbDiskBytes(string basePath, List<string> recNames, List<string> vecNames) {
+        if (basePath == null || basePath.Length == 0) { return 0L; }
+        long total = 0L;
+        total = total + PerfMonitor.SafeFileSize(basePath);
+        total = total + PerfMonitor.SafeFileSize(basePath + ".m0");
+        total = total + PerfMonitor.SafeFileSize(basePath + ".m1");
+        total = total + PerfMonitor.SafeFileSize(basePath + ".zkey");
+        for (int i = 0; i < recNames.Count; i = i + 1) {
+            string pfx = basePath + "." + recNames[i];
+            total = total + PerfMonitor.SafeFileSize(pfx + ".ztab");
+            total = total + PerfMonitor.SafeFileSize(pfx + ".zblob");
+            total = total + PerfMonitor.SafeFileSize(pfx + ".zidx");
+            total = total + PerfMonitor.SafeFileSize(pfx + ".zwal");
+        }
+        for (int i = 0; i < vecNames.Count; i = i + 1) {
+            string pfx = basePath + "." + vecNames[i];
+            total = total + PerfMonitor.SafeFileSize(pfx + ".zvec");
+            total = total + PerfMonitor.SafeFileSize(pfx + ".zhnsw");
+        }
+        return total;
+    }
+
+    internal static async void CollectZanDbAsync(
+            DbSession sess, IDbConnection conn, PerfSnapshot snap, PerfCounterBaseline baseRec) {
+        ZanDbConnection? zc = conn as ZanDbConnection;
+        DbResult kvTbl = PerfMonitor.NewMetricsTable();
+        if (zc == null || !zc!.IsConnected()) {
+            snap.statusSummary = "ZanDB 连接未就绪";
+            snap.metricsTable = kvTbl;
+            return;
+        }
+
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        JsonValue? stats = await zc!.FetchStatsJsonAsync();
+        long rtt = DateTime.GetCurrentUnixMilliseconds() - t0;
+        snap.pingRttMs = rtt >= 0L ? rtt : 0L;
+
+        bool isRemote = zc!.isRemote;
+        JsonValue? kvObj = (stats != null && stats!.IsObject()) ? stats!.Get("kv") : null;
+        long segments = PerfMonitor.SafeJsonLong(kvObj, "segments", 0L);
+        long logBytes = PerfMonitor.SafeJsonLong(kvObj, "logBytes", 0L);
+        long revision = PerfMonitor.SafeJsonLong(kvObj, "revision", 0L);
+        long memtableCount = PerfMonitor.SafeJsonLong(kvObj, "memtableCount", 0L);
+        long cacheBytes = PerfMonitor.SafeJsonLong(kvObj, "cacheBytes", 0L);
+        long cacheCap = PerfMonitor.SafeJsonLong(kvObj, "cacheCap", 0L);
+        long cacheHits = PerfMonitor.SafeJsonLong(kvObj, "cacheHits", 0L);
+        long cacheMisses = PerfMonitor.SafeJsonLong(kvObj, "cacheMisses", 0L);
+
+        long totalCacheReq = cacheHits + cacheMisses;
+        if (totalCacheReq > 0L) {
+            snap.cacheHitRatePct = ((double)cacheHits * 100.0) / (double)totalCacheReq;
+        } else {
+            // 冷启动尚未触发页读取时，BlockCache 处于 100% 就绪无缺页态
+            snap.cacheHitRatePct = 100.0;
+        }
+
+        long dHits = 0L;
+        long dMiss = 0L;
+        if (baseRec.TryGetCounterDelta("zdb_hits", cacheHits, out dHits)
+            && baseRec.TryGetCounterDelta("zdb_miss", cacheMisses, out dMiss)) {
+            long dTot = dHits + dMiss;
+            if (dTot > 0L) {
+                snap.realtimeHitRatePct = ((double)dHits * 100.0) / (double)dTot;
+            }
+        }
+        baseRec.Put("zdb_hits", cacheHits);
+        baseRec.Put("zdb_miss", cacheMisses);
+
+        double revPerSec = 0.0;
+        if (baseRec.TryGetDeltaPerSec("zdb_rev", revision, snap.collectedAtMs, out revPerSec)) {
+            snap.opsPerSec = revPerSec;
+            snap.throughputText = PerfMonitor.FormatRate1(revPerSec) + " rev/s";
+        } else {
+            snap.opsPerSec = 0.0;
+            snap.throughputText = "Rev #" + Convert.ToString(revision);
+        }
+        baseRec.Put("zdb_rev", revision);
+
+        snap.activeConnections = 1 + sess.OpenTabTransactionCount();
+        snap.maxConnections = isRemote ? 256 : 1;
+        snap.connUsagePct = isRemote ? ((snap.activeConnections * 100) / 256) : (0 - 1);
+
+        List<string> recNames = new List<string>();
+        List<string> vecNames = new List<string>();
+        JsonValue? rtArr = (stats != null && stats!.IsObject()) ? stats!.Get("recordTables") : null;
+        JsonValue? vtArr = (stats != null && stats!.IsObject()) ? stats!.Get("vectorTables") : null;
+        JsonValue? colArr = (stats != null && stats!.IsObject()) ? stats!.Get("collections") : null;
+
+        if (rtArr != null && rtArr!.IsArray()) {
+            for (int i = 0; i < rtArr!.Count(); i = i + 1) {
+                JsonValue? it = rtArr!.At(i);
+                if (it != null && it!.IsObject()) {
+                    JsonValue? nv = it!.Get("name");
+                    if (nv != null) { recNames.Add(nv!.AsString("")); }
+                }
+            }
+        }
+        if (vtArr != null && vtArr!.IsArray()) {
+            for (int i = 0; i < vtArr!.Count(); i = i + 1) {
+                JsonValue? it = vtArr!.At(i);
+                if (it != null && it!.IsObject()) {
+                    JsonValue? nv = it!.Get("name");
+                    if (nv != null) { vecNames.Add(nv!.AsString("")); }
+                }
+            }
+        }
+        int colCount = (colArr != null && colArr!.IsArray()) ? colArr!.Count() : 0;
+
+        long diskBytes = 0L;
+        if (!isRemote && zc!.dbPath.Length > 0) {
+            diskBytes = PerfMonitor.MeasureLocalZanDbDiskBytes(zc!.dbPath, recNames, vecNames);
+        }
+        if (diskBytes > 0L) {
+            snap.memoryOrSize = PerfMonitor.FormatBytes(diskBytes);
+            snap.kpiMemSub = "BlockCache " + PerfMonitor.FormatBytes(cacheBytes)
+                + (cacheCap > 0L ? (" / " + PerfMonitor.FormatBytes(cacheCap)) : "");
+        } else {
+            snap.memoryOrSize = PerfMonitor.FormatBytes(cacheBytes + logBytes);
+            snap.kpiMemSub = "WAL " + PerfMonitor.FormatBytes(logBytes) + " · 段 " + Convert.ToString(segments);
+        }
+        if (cacheCap > 0L) {
+            snap.memUsagePct = (int)((cacheBytes * 100L) / cacheCap);
+        }
+
+        snap.kpiConnsSub = isRemote
+            ? ("ZanDB Server " + zc!.remoteHost + ":" + Convert.ToString(zc!.remotePort))
+            : (zc!.openedReadOnly ? "本地无锁只读 (OpenReadOnly)" : "本地嵌入式独占读写");
+        snap.kpiHitSub = "Hits " + Convert.ToString(cacheHits) + " / Miss " + Convert.ToString(cacheMisses);
+        snap.kpiTpsSub = "Record " + Convert.ToString(recNames.Count)
+            + " · Doc " + Convert.ToString(colCount)
+            + " · Vec " + Convert.ToString(vecNames.Count);
+
+        // ---- Tab 0: 核心指标表 ----
+        PerfMonitor.AddMetricRow(kvTbl, "引擎架构", "运行模式",
+            isRemote ? "ZanDB Server (TCP RPC)" : "ZanDB Embedded (本地多模)",
+            zc!.openedReadOnly ? "READ-ONLY" : "READ-WRITE", "正常",
+            isRemote ? (zc!.remoteHost + ":" + Convert.ToString(zc!.remotePort)) : zc!.dbPath);
+        PerfMonitor.AddMetricRow(kvTbl, "安全与加密", "页级透明加密 (.zkey)",
+            zc!.hasEncryption ? "AES-256 已启用" : "明文页存储",
+            "-", "正常", zc!.hasEncryption ? "PageFile 全链路页级加密保护" : "可在新建连接时设置口令启用 .zkey 加密");
+        PerfMonitor.AddMetricRow(kvTbl, "ZanStore LSM", "全局事务修订号 (Revision)",
+            Convert.ToString(revision),
+            revPerSec > 0.0 ? (PerfMonitor.FormatRate1(revPerSec) + " /s") : "稳定",
+            "正常", "单调递增的 MVCC / LSM 写入版本计数");
+        PerfMonitor.AddMetricRow(kvTbl, "ZanStore LSM", "磁盘不可变段数 (Segments)",
+            Convert.ToString(segments),
+            segments > 16L ? "偏多" : "紧凑",
+            segments > 24L ? "关注" : "正常",
+            segments > 16L ? "可执行 ZANDB MERGE_SEGMENTS 合并段文件提升读吞吐" : "LSM 段数量处于健康区间");
+        PerfMonitor.AddMetricRow(kvTbl, "ZanStore LSM", "WAL 预写日志体积 (logBytes)",
+            PerfMonitor.FormatBytes(logBytes),
+            "Memtable " + Convert.ToString(memtableCount) + " 项",
+            logBytes > 33554432L ? "关注" : "正常",
+            logBytes > 33554432L ? "WAL 超过 32 MB，建议执行 ZANDB CHECKPOINT 刷盘截断" : "WAL 日志体积健康");
+        PerfMonitor.AddMetricRow(kvTbl, "BlockCache", "页缓存占用 / 上限",
+            PerfMonitor.FormatBytes(cacheBytes) + (cacheCap > 0L ? (" / " + PerfMonitor.FormatBytes(cacheCap)) : ""),
+            snap.memUsagePct >= 0 ? (Convert.ToString(snap.memUsagePct) + "%") : "-",
+            "正常", "ZanStore 内存块缓存实时驻留容量");
+        PerfMonitor.AddMetricRow(kvTbl, "BlockCache", "缓存累计命中率",
+            PerfSnapshot.FormatPct1(snap.cacheHitRatePct),
+            "Hits " + Convert.ToString(cacheHits) + " / Miss " + Convert.ToString(cacheMisses),
+            (totalCacheReq > 50L && snap.cacheHitRatePct < 80.0) ? "关注" : "正常",
+            "累计页缓存命中表现");
+        if (!isRemote && diskBytes > 0L) {
+            PerfMonitor.AddMetricRow(kvTbl, "物理文件", "多模库磁盘总占用",
+                PerfMonitor.FormatBytes(diskBytes),
+                Convert.ToString(recNames.Count + vecNames.Count) + " 个伴生表组件",
+                "正常", "汇总 .zdb + .m0/.m1 + .ztab/.zblob/.zidx/.zwal + .zvec/.zhnsw");
+        }
+        snap.metricsTable = kvTbl;
+
+        // ---- Tab 1: 会话与通道状态 ----
+        DbResult sessTbl = new DbResult();
+        sessTbl.SetColumnCount(6);
+        sessTbl.AddColumnName("会话 ID");
+        sessTbl.AddColumnName("客户端 / 模式");
+        sessTbl.AddColumnName("端点 / 路径");
+        sessTbl.AddColumnName("事务状态");
+        sessTbl.AddColumnName("保活 / 重连");
+        sessTbl.AddColumnName("诊断说明");
+
+        List<string> sRow = new List<string>();
+        sRow.Add(isRemote ? zc!.remoteClientId : "local-main");
+        sRow.Add(isRemote ? "ZanDbClient (TCP)" : (zc!.openedReadOnly ? "Embedded OpenReadOnly" : "Embedded Primary RW"));
+        sRow.Add(isRemote ? (zc!.remoteHost + ":" + Convert.ToString(zc!.remotePort)) : zc!.dbPath);
+        sRow.Add(sess.inTransaction ? "IN TRANSACTION" : "AUTOCOMMIT");
+        sRow.Add("PING " + Convert.ToString(sess.keepAlivePingCount) + " · 重连 " + Convert.ToString(sess.autoReconnectCount));
+        sRow.Add("当前工作台活跃多模主会话 (RTT " + Convert.ToString(snap.pingRttMs) + " ms)");
+        sessTbl.AddRow(sRow);
+        snap.sessionsTable = sessTbl;
+
+        // ---- Tab 2: 多模存储与墓碑/向量分布 ----
+        DbResult storeTbl = new DbResult();
+        storeTbl.SetColumnCount(7);
+        storeTbl.AddColumnName("对象名称");
+        storeTbl.AddColumnName("引擎模型");
+        storeTbl.AddColumnName("有效行 / 文档");
+        storeTbl.AddColumnName("总槽位 / 维度");
+        storeTbl.AddColumnName("墓碑 / 待索引缓冲");
+        storeTbl.AddColumnName("物理空间 / 行宽");
+        storeTbl.AddColumnName("健康状态");
+
+        DbResult advTbl = new DbResult();
+        advTbl.SetColumnCount(5);
+        advTbl.AddColumnName("诊断级别");
+        advTbl.AddColumnName("目标对象");
+        advTbl.AddColumnName("发现问题");
+        advTbl.AddColumnName("推荐运维指令");
+        advTbl.AddColumnName("预期收益");
+
+        // 1) RecordTables
+        if (rtArr != null && rtArr!.IsArray()) {
+            for (int i = 0; i < rtArr!.Count(); i = i + 1) {
+                JsonValue? it = rtArr!.At(i);
+                if (it == null || !it!.IsObject()) { continue; }
+                JsonValue? nv = it!.Get("name");
+                string rname = nv != null ? nv!.AsString("") : "";
+                bool loaded = it!.Get("loaded") != null && it!.Get("loaded")!.AsBool(false);
+                // 若本地冷表尚未打开，从 session.catalog 补充行数信息
+                TableMeta? catMeta = (sess.catalog != null) ? sess.catalog.FindObject(rname) : null;
+                long activeRows = loaded
+                    ? PerfMonitor.SafeJsonLong(it, "activeRows", 0L)
+                    : (catMeta != null && catMeta!.rowCountEstimate >= 0L ? catMeta!.rowCountEstimate : 0L);
+                long totalRows = loaded ? PerfMonitor.SafeJsonLong(it, "totalRows", activeRows) : activeRows;
+                long tombs = loaded ? PerfMonitor.SafeJsonLong(it, "tombstones", 0L) : 0L;
+                double tombRatio = loaded ? (PerfMonitor.SafeJsonDouble(it, "tombstoneRatio", 0.0) * 100.0) : 0.0;
+                long rowBytes = loaded ? PerfMonitor.SafeJsonLong(it, "rowBytes", 0L) : 0L;
+
+                long fileBytes = 0L;
+                if (!isRemote && zc!.dbPath.Length > 0) {
+                    string pfx = zc!.dbPath + "." + rname;
+                    fileBytes = PerfMonitor.SafeFileSize(pfx + ".ztab")
+                        + PerfMonitor.SafeFileSize(pfx + ".zblob")
+                        + PerfMonitor.SafeFileSize(pfx + ".zidx")
+                        + PerfMonitor.SafeFileSize(pfx + ".zwal");
+                }
+
+                string stText = "健康";
+                if (totalRows >= 20L && tombRatio >= 30.0) {
+                    stText = "墓碑偏高 (" + PerfSnapshot.FormatPct1(tombRatio) + ")";
+                    string vacCmd = "ZANDB VACUUM \"" + rname + "\";";
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                        "RecordTable「" + rname + "」墓碑槽位占比达 " + PerfSnapshot.FormatPct1(tombRatio)
+                        + "，建议执行 `" + vacCmd + "` 紧凑回收 .ztab/.zblob 空间");
+                    advTbl.AddRow(new List<string>{
+                        "WARN", rname, "删除墓碑 " + Convert.ToString(tombs) + " 行 (" + PerfSnapshot.FormatPct1(tombRatio) + ")",
+                        vacCmd, "物理收缩定长槽位与变长 Blob 堆并重建二级索引"
+                    });
+                }
+
+                storeTbl.AddRow(new List<string>{
+                    rname,
+                    "RecordTable (.ztab)",
+                    Convert.ToString(activeRows),
+                    "总槽位 " + Convert.ToString(totalRows),
+                    "墓碑 " + Convert.ToString(tombs) + " (" + PerfSnapshot.FormatPct1(tombRatio) + ")",
+                    (fileBytes > 0L ? (PerfMonitor.FormatBytes(fileBytes) + " · ") : "")
+                        + (rowBytes > 0L ? ("行宽 " + Convert.ToString(rowBytes) + "B") : "按需加载"),
+                    stText
+                });
+            }
+        }
+
+        // 2) Collections
+        if (colArr != null && colArr!.IsArray()) {
+            for (int i = 0; i < colArr!.Count(); i = i + 1) {
+                JsonValue? cv = colArr!.At(i);
+                string cname = cv != null ? cv!.AsString("") : "";
+                if (cname.Length == 0) { continue; }
+                TableMeta? cm = (sess.catalog != null) ? sess.catalog.FindObject(cname) : null;
+                long docCnt = (cm != null && cm!.rowCountEstimate >= 0L) ? cm!.rowCountEstimate : 0L;
+                int idxCnt = (cm != null) ? cm!.indexes.Count : 0;
+                storeTbl.AddRow(new List<string>{
+                    cname,
+                    "Collection (JSON/BM25)",
+                    Convert.ToString(docCnt),
+                    "动态字段 " + Convert.ToString(cm != null && cm!.columns.Count > 2 ? cm!.columns.Count - 2 : 0),
+                    "索引 " + Convert.ToString(idxCnt) + " 个",
+                    "托管于 ZanStore LSM",
+                    "健康"
+                });
+            }
+        }
+
+        // 3) VectorTables
+        if (vtArr != null && vtArr!.IsArray()) {
+            for (int i = 0; i < vtArr!.Count(); i = i + 1) {
+                JsonValue? it = vtArr!.At(i);
+                if (it == null || !it!.IsObject()) { continue; }
+                JsonValue? nv = it!.Get("name");
+                string vname = nv != null ? nv!.AsString("") : "";
+                bool loaded = it!.Get("loaded") != null && it!.Get("loaded")!.AsBool(false);
+                TableMeta? vm = (sess.catalog != null) ? sess.catalog.FindObject(vname) : null;
+                long activeVecs = loaded
+                    ? PerfMonitor.SafeJsonLong(it, "activeRows", 0L)
+                    : (vm != null && vm!.rowCountEstimate >= 0L ? vm!.rowCountEstimate : 0L);
+                long indexedRows = loaded ? PerfMonitor.SafeJsonLong(it, "indexedRows", activeVecs) : activeVecs;
+                long pending = loaded ? PerfMonitor.SafeJsonLong(it, "pendingAppend", 0L) : 0L;
+                long dims = loaded ? PerfMonitor.SafeJsonLong(it, "dimensions", 0L) : 0L;
+                bool quant = loaded && it!.Get("quantize") != null && it!.Get("quantize")!.AsBool(false);
+
+                long vecBytes = 0L;
+                if (!isRemote && zc!.dbPath.Length > 0) {
+                    vecBytes = PerfMonitor.SafeFileSize(zc!.dbPath + "." + vname + ".zvec")
+                        + PerfMonitor.SafeFileSize(zc!.dbPath + "." + vname + ".zhnsw");
+                }
+
+                string vst = "健康";
+                if (pending >= 256L) {
+                    vst = "增量缓冲待刷盘 (" + Convert.ToString(pending) + ")";
+                    snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                        "VectorTable「" + vname + "」有 " + Convert.ToString(pending)
+                        + " 条新增向量位于增量缓冲，建议执行 `ZANDB CHECKPOINT;` 持久化 .zhnsw HNSW 图快照");
+                    advTbl.AddRow(new List<string>{
+                        "WARN", vname, "HNSW 增量缓冲 " + Convert.ToString(pending) + " 条",
+                        "ZANDB CHECKPOINT;", "将增量缓冲合并写入 .zhnsw 近邻图快照加速 NEAR 检索"
+                    });
+                }
+
+                storeTbl.AddRow(new List<string>{
+                    vname,
+                    "VectorTable (HNSW)",
+                    Convert.ToString(activeVecs),
+                    Convert.ToString(dims) + " 维 (" + (quant ? "SQ8 量化" : "FP32") + ")",
+                    "已索引 " + Convert.ToString(indexedRows) + " · 缓冲 " + Convert.ToString(pending),
+                    vecBytes > 0L ? PerfMonitor.FormatBytes(vecBytes) : "HNSW 图存储",
+                    vst
+                });
+            }
+        }
+
+        // 4) ZanStore KV
+        TableMeta? kvMeta = (sess.catalog != null) ? sess.catalog.FindObject("__zandb_kv__") : null;
+        if (kvMeta != null) {
+            storeTbl.AddRow(new List<string>{
+                "__zandb_kv__",
+                "ZanStore (LSM KV)",
+                Convert.ToString(kvMeta!.rowCountEstimate >= 0L ? kvMeta!.rowCountEstimate : 0L),
+                "段 " + Convert.ToString(segments),
+                "Memtable " + Convert.ToString(memtableCount),
+                "WAL " + PerfMonitor.FormatBytes(logBytes),
+                "健康"
+            });
+        }
+        snap.storageTable = storeTbl;
+
+        // ---- Tab 3: 多模索引拓扑与物理完整性巡检 ----
+        DbResult hotTbl = new DbResult();
+        hotTbl.SetColumnCount(5);
+        hotTbl.AddColumnName("所属对象");
+        hotTbl.AddColumnName("索引 / 校验项");
+        hotTbl.AddColumnName("类型");
+        hotTbl.AddColumnName("覆盖字段 / 状态");
+        hotTbl.AddColumnName("详情说明");
+
+        if (sess.catalog != null) {
+            for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+                TableMeta tm = sess.catalog.tables[i];
+                for (int ix = 0; ix < tm.indexes.Count; ix = ix + 1) {
+                    IndexMeta im = tm.indexes[ix];
+                    string idxKind = tm.sqlSchema == "VECTOR"
+                        ? "HNSW 近邻图"
+                        : (im.name.StartsWith("ft_") ? "BM25 全文倒排" : (im.unique ? "UNIQUE (.zidx)" : "二级索引 (.zidx)"));
+                    hotTbl.AddRow(new List<string>{
+                        tm.name, im.name, idxKind, im.columns, im.definition
+                    });
+                }
+            }
+        }
+
+        if (!isRemote && zc!.localDb != null && zc!.localDb!.IsOpen() && !sess.inTransaction) {
+            List<string> issues = zc!.RunLocalIntegrityCheck();
+            if (issues.Count == 0) {
+                hotTbl.AddRow(new List<string>{
+                    "(整库物理校验)", "IntegrityCheck", "CRC / 槽位 / 索引一致性", "OK (0 异常)",
+                    "ZanStore LSM 段、RecordTable .ztab/.zidx 与 VectorTable .zvec 校验全部通过"
+                });
+            } else {
+                for (int i = 0; i < issues.Count; i = i + 1) {
+                    hotTbl.AddRow(new List<string>{
+                        "(整库物理校验)", "IntegrityCheck #" + Convert.ToString(i + 1), "物理一致性告警", "ERROR", issues[i]
+                    });
+                }
+                snap.AddAdvisory(PerfSnapshot.HealthCrit,
+                    "ZanDB IntegrityCheck 检测到 " + Convert.ToString(issues.Count) + " 项物理或索引不一致：" + issues[0]);
+                advTbl.AddRow(new List<string>{
+                    "CRIT", "(整库)", issues[0], "ZANDB INTEGRITY_CHECK;", "请先备份数据并检查损坏表或重建索引"
+                });
+            }
+        }
+        snap.hotspotTable = hotTbl;
+
+        // ---- 全局 LSM / WAL 健康规则审计 ----
+        if (segments > 24L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "ZanStore LSM 段文件已达 " + Convert.ToString(segments) + " 个，建议在查询编辑器执行 `ZANDB MERGE_SEGMENTS;` 归并段文件");
+            advTbl.AddRow(new List<string>{
+                "WARN", "ZanStore LSM", "不可变段数量 " + Convert.ToString(segments) + " > 24",
+                "ZANDB MERGE_SEGMENTS;", "降低点查与范围扫描的跨段读放大"
+            });
+        }
+        if (logBytes > 33554432L) {
+            snap.AddAdvisory(PerfSnapshot.HealthWarn,
+                "ZanDB WAL 日志已达 " + PerfMonitor.FormatBytes(logBytes) + "，建议执行 `ZANDB CHECKPOINT;` 刷盘回收日志");
+            advTbl.AddRow(new List<string>{
+                "WARN", "ZanStore WAL", "预写日志达 " + PerfMonitor.FormatBytes(logBytes),
+                "ZANDB CHECKPOINT;", "将 Memtable 与各表 .zwal 落盘并截断日志"
+            });
+        }
+        if (advTbl.RowCount() == 0) {
+            advTbl.AddRow(new List<string>{
+                "OK", "(整库健康)", "未发现墓碑膨胀、段碎片或 WAL 积压",
+                "ZANDB STATS;", "所有多模存储组件均处于最佳运行状态"
+            });
+        }
+        snap.serverSlowCount = snap.advisories.Count > 0 ? (long)snap.advisories.Count : 0L;
+        snap.serverSlowTable = advTbl;
+
+        string modeSummary = isRemote
+            ? ("ZanDB Server " + zc!.remoteHost + ":" + Convert.ToString(zc!.remotePort))
+            : ("ZanDB 本地多模库" + (zc!.hasEncryption ? " (AES-256)" : ""));
+        snap.statusSummary = modeSummary
+            + " · Record " + Convert.ToString(recNames.Count)
+            + " / Collection " + Convert.ToString(colCount)
+            + " / Vector " + Convert.ToString(vecNames.Count)
+            + " · BlockCache 命中 " + PerfSnapshot.FormatPct1(snap.cacheHitRatePct);
+    }
+}

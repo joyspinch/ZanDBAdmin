@@ -1,0 +1,700 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Zan.Data;
+using Zan.Data.Search;
+using Zan.Data.ZanDb;
+using Zan.Data.ZanDb.Server;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+// ZanDB 原生多模数据库统一连接适配器（实现 IDbConnection）：
+// 同时支持：
+// 1. 本地嵌入式 ZanDatabase（.zdb 主存 + .ztab/.zblob/.zidx 结构化记录表 + Collection JSON/BM25 全文集合 + .zvec/.zhnsw HNSW 向量表 + ZanStore LSM KV + .zkey AES-256 透明页加密 + OpenReadOnly 无锁并发只读）；
+// 2. 远程 ZanDbServer 服务（ZanDbClient TCP 19740 协议、Token 鉴权、幂等写请求 ID、Ping 心跳保活）。
+[ThreadSafe]
+public partial class ZanDbConnection : IDbConnection {
+    public bool isRemote = false;
+    public ZanDatabase? localDb = null;
+    public ZanDbClient? remoteClient = null;
+    public string dbPath = "";
+    public string remoteHost = "";
+    public int remotePort = 19740;
+    public string remoteClientId = "zandbadmin";
+    public bool openedReadOnly = false;
+    public bool hasEncryption = false;
+    public bool connected = false;
+    public string lastError = "";
+    public int lastAffected = 0;
+
+    // 远程服务端对象类型缓存（"TABLE" | "DOCUMENT" | "VECTOR"）
+    Dictionary<string, string> remoteObjKinds = new Dictionary<string, string>();
+    Dictionary<string, List<ColumnMeta>> remoteTableCols = new Dictionary<string, List<ColumnMeta>>();
+    long writeReqSeq = 0L;
+
+    object gateLock = new object();
+    bool gateBusy = false;
+    Queue<AsyncGate>? gateWaiters = null;
+
+    public ZanDbConnection() { }
+
+    async bool AcquireGateAsync() {
+        AsyncGate? g = null;
+        lock (this.gateLock) {
+            if (!this.gateBusy) {
+                this.gateBusy = true;
+                return true;
+            }
+            g = new AsyncGate();
+            if (this.gateWaiters == null) {
+                this.gateWaiters = new Queue<AsyncGate>();
+            }
+            this.gateWaiters!.Enqueue(g);
+        }
+        bool acquired = false;
+        try {
+            await g!.Wait();
+            acquired = true;
+            return true;
+        } finally {
+            g!.Close();
+            if (!acquired) {
+                bool removed = false;
+                lock (this.gateLock) {
+                    if (this.gateWaiters != null) {
+                        int n = this.gateWaiters!.Count();
+                        for (int i = 0; i < n; i = i + 1) {
+                            AsyncGate cur = this.gateWaiters!.Dequeue();
+                            if (cur == g) { removed = true; }
+                            else { this.gateWaiters!.Enqueue(cur); }
+                        }
+                    }
+                }
+                if (!removed) { this.ReleaseGate(); }
+            }
+        }
+    }
+
+    void ReleaseGate() {
+        lock (this.gateLock) {
+            if (this.gateWaiters != null && this.gateWaiters!.Count() > 0) {
+                AsyncGate next = this.gateWaiters!.Dequeue();
+                next.Signal();
+            } else {
+                this.gateBusy = false;
+            }
+        }
+    }
+
+    public static ZanDbConnection OpenLocal(string rawPath, string password, bool readOnlyMode) {
+        ZanDbConnection conn = new ZanDbConnection();
+        conn.isRemote = false;
+        string path = rawPath != null ? rawPath.Trim() : "";
+        if (path.Length == 0) {
+            conn.lastError = "请指定本地 ZanDB 数据库文件路径（例如 /path/to/app.zdb）";
+            return conn;
+        }
+        string parentDir = Path.GetDirectoryName(path);
+        if (!readOnlyMode && parentDir != null && parentDir.Length > 0 && !Directory.Exists(parentDir)) {
+            try {
+                Directory.CreateDirectoryRecursive(parentDir);
+            } catch (Exception dirEx) {
+                conn.lastError = "无法创建 ZanDB 父目录: " + dirEx.Message;
+                return conn;
+            }
+        }
+
+        string pw = password != null ? password : "";
+        bool zkeyExists = File.Exists(path + ".zkey");
+        bool dbExists = File.Exists(path) || File.Exists(path + ".m0") || zkeyExists;
+        conn.dbPath = path;
+        conn.hasEncryption = zkeyExists || pw.Length > 0;
+
+        try {
+            ZanDatabase? db = null;
+            if (readOnlyMode) {
+                if (!dbExists) {
+                    conn.lastError = "只读无锁模式下目标 ZanDB 文件不存在: " + path;
+                    return conn;
+                }
+                db = (pw.Length > 0 || zkeyExists)
+                    ? ZanDatabase.OpenReadOnly(path, pw)
+                    : ZanDatabase.OpenReadOnly(path);
+                conn.openedReadOnly = true;
+            } else {
+                db = (pw.Length > 0 || zkeyExists)
+                    ? ZanDatabase.Open(path, pw, ZanStore.DUR_GROUP)
+                    : ZanDatabase.Open(path);
+                conn.openedReadOnly = false;
+            }
+
+            if (db == null || !db.IsOpen()) {
+                string reason = db != null ? db.GetError() : "unknown error";
+                if (db != null) { try { db.Close(); } catch (Exception) { } }
+                conn.lastError = ZanDbConnection.FormatLocalOpenError(path, reason, zkeyExists, pw.Length > 0, readOnlyMode);
+                return conn;
+            }
+            conn.localDb = db;
+            conn.connected = true;
+            return conn;
+        } catch (Exception ex) {
+            conn.lastError = ZanDbConnection.FormatLocalOpenError(path, ex.Message, zkeyExists, pw.Length > 0, readOnlyMode);
+            return conn;
+        }
+    }
+
+    static string FormatLocalOpenError(string path, string rawErr, bool zkeyExists, bool hasPw, bool readOnlyMode) {
+        string detail = rawErr != null ? rawErr.Trim() : "";
+        string low = detail.ToLower();
+        if (zkeyExists && !hasPw) {
+            return "该 ZanDB 库已启用 .zkey 页级加密，请在“加密口令”栏输入数据库口令 [" + path + "]";
+        }
+        if (low.IndexOf("password", 0) >= 0 || low.IndexOf("cipher", 0) >= 0 || low.IndexOf("decrypt", 0) >= 0 || low.IndexOf("zkey", 0) >= 0) {
+            return "ZanDB 加密口令校验失败 (.zkey)：请核对数据库口令是否正确" + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+        if (!readOnlyMode && (low.IndexOf("lock", 0) >= 0 || low.IndexOf("busy", 0) >= 0)) {
+            return "该 ZanDB 库正被另一写进程独占持有 (.lock)：如需在线并发查看，请在连接属性中勾选“只读无锁并发打开 (OpenReadOnly)”"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+        return "无法打开本地 ZanDB 数据库 (" + path + ")" + (detail.Length > 0 ? ("：" + detail) : "");
+    }
+
+    public static string SanitizeClientId(string rawUser) {
+        string u = (rawUser != null && rawUser.Trim().Length > 0) ? rawUser.Trim() : "zandbadmin";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < u.Length && sb.Length < 48; i = i + 1) {
+            int c = u[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95;
+            if (ok) {
+                byte[] b = new byte[1];
+                b[0] = (byte)c;
+                sb.Append(b.ToStr(0, 1));
+            } else {
+                sb.Append("_");
+            }
+        }
+        string clean = sb.ToString();
+        return clean.Length > 0 ? clean : "zandbadmin";
+    }
+
+    public static async ZanDbConnection OpenRemoteAsync(string rawHost, int port, string rawClientId, string token) {
+        ZanDbConnection conn = new ZanDbConnection();
+        conn.isRemote = true;
+        string host = DbSession.NormalizeTcpHost(rawHost);
+        int effPort = port > 0 ? port : 19740;
+        conn.remoteHost = host;
+        conn.remotePort = effPort;
+        conn.remoteClientId = ZanDbConnection.SanitizeClientId(rawClientId);
+
+        string tok = token != null ? token : "";
+        if (tok.Length < 16 || tok.Length > 512) {
+            conn.lastError = "ZanDB Server 访问令牌 (Token) 长度须为 16 ~ 512 字节（请在密码/Token 栏填入服务端配置的 token）";
+            return conn;
+        }
+
+        try {
+            ZanDbClient cli = new ZanDbClient(host, effPort, tok, conn.remoteClientId);
+            cli.SetTimeout(10000);
+            JsonValue resp = await cli.PingAsync();
+            string errMsg = "";
+            if (!ZanDbConnection.IsEnvelopeOk(resp, out errMsg)) {
+                try { cli.Close(); } catch (Exception) { }
+                conn.lastError = errMsg.Length > 0 ? errMsg : "ZanDB Server 握手校验失败";
+                return conn;
+            }
+            conn.remoteClient = cli;
+            conn.connected = true;
+            return conn;
+        } catch (Exception ex) {
+            conn.lastError = ex.Message;
+            return conn;
+        }
+    }
+
+    internal string NextWriteRequestId() {
+        this.writeReqSeq = this.writeReqSeq + 1L;
+        return "zadm-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds())
+            + "-" + Convert.ToString(this.writeReqSeq);
+    }
+
+    internal static bool IsEnvelopeOk(JsonValue? resp, out string errMsg) {
+        errMsg = "";
+        if (resp == null || !resp.IsObject()) {
+            errMsg = "ZanDB Server 返回空响应";
+            return false;
+        }
+        JsonValue? okVal = resp.Get("ok");
+        if (okVal != null && okVal.AsBool(false)) {
+            return true;
+        }
+        JsonValue? errObj = resp.Get("error");
+        if (errObj != null && errObj.IsObject()) {
+            JsonValue? c = errObj.Get("code");
+            JsonValue? m = errObj.Get("message");
+            string code = c != null ? c.AsString("") : "";
+            string msg = m != null ? m.AsString("") : "";
+            errMsg = (code.Length > 0 ? ("[" + code + "] ") : "") + msg;
+            if (code == "unauthorized") {
+                errMsg = "ZanDB Server 认证失败 (unauthorized)：Token 不匹配";
+            }
+            return false;
+        }
+        errMsg = "ZanDB Server 请求失败";
+        return false;
+    }
+
+    public async bool PingAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected) { return false; }
+            if (!this.isRemote) {
+                return this.localDb != null && this.localDb!.IsOpen();
+            }
+            if (this.remoteClient == null) { return false; }
+            try {
+                JsonValue resp = await this.remoteClient!.PingAsync();
+                string err = "";
+                if (ZanDbConnection.IsEnvelopeOk(resp, out err)) {
+                    return true;
+                }
+                this.lastError = err;
+                return false;
+            } catch (Exception ex) {
+                this.lastError = ex.Message;
+                return false;
+            }
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async JsonValue? FetchStatsJsonAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected) { return null; }
+            if (!this.isRemote) {
+                return (this.localDb != null && this.localDb!.IsOpen()) ? this.localDb!.Stats() : null;
+            }
+            if (this.remoteClient == null) { return null; }
+            JsonValue env = await this.remoteClient!.StatsAsync();
+            string err = "";
+            if (!ZanDbConnection.IsEnvelopeOk(env, out err)) {
+                this.lastError = err;
+                return null;
+            }
+            return env.Get("result");
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public List<string> RunLocalIntegrityCheck() {
+        if (this.isRemote || this.localDb == null || !this.localDb!.IsOpen()) {
+            return new List<string>();
+        }
+        return this.localDb!.IntegrityCheck();
+    }
+
+    // ---- 元数据自省（RecordTable + Collection + VectorTable + ZanStore KV） ----
+
+    public static string RecordTypeLabel(int dataType, int fixedLen) {
+        if (dataType == RecordDataType.Int32) { return "INT32"; }
+        if (dataType == RecordDataType.Int64) { return "INT64"; }
+        if (dataType == RecordDataType.Float32) { return "FLOAT32"; }
+        if (dataType == RecordDataType.Float64) { return "FLOAT64"; }
+        if (dataType == RecordDataType.FixedStr) { return "FIXEDSTR(" + Convert.ToString(fixedLen) + ")"; }
+        if (dataType == RecordDataType.Bool) { return "BOOL"; }
+        if (dataType == RecordDataType.VarStr) { return "VARSTR"; }
+        if (dataType == RecordDataType.Blob) { return "BLOB"; }
+        return "VARSTR";
+    }
+
+    public async bool IntrospectCatalogAsync(SchemaCatalog cat) {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected || cat == null) { return false; }
+            if (this.isRemote) {
+                return await this.IntrospectRemoteCatalogLockedAsync(cat);
+            }
+            return this.IntrospectLocalCatalogLocked(cat);
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            return false;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    bool IntrospectLocalCatalogLocked(SchemaCatalog cat) {
+        if (this.localDb == null || !this.localDb!.IsOpen()) { return false; }
+        ZanDatabase db = this.localDb!;
+        cat.multiDbTree = false;
+        cat.currentDatabase = this.dbPath;
+        cat.databases.Add("main");
+
+        string modeTag = db.IsReadOnly() ? "RO" : "RW";
+        string encTag = this.hasEncryption ? " · AES-256(.zkey)" : "";
+        cat.serverVersion = "ZanDB 1.0 (" + modeTag + encTag + " · rev " + Convert.ToString(db.GetRevision()) + ")";
+
+        // 1. RecordTables (.ztab 二进制结构化表)
+        List<string> rts = db.ListRecordTables();
+        for (int i = 0; i < rts.Count; i = i + 1) {
+            string tname = rts[i];
+            RecordTable rt = db.GetRecordTable(tname, null);
+            TableMeta tm = new TableMeta(tname, "TABLE");
+            tm.sqlSchema = "";
+            if (rt != null && rt.IsOpen()) {
+                tm.rowCountEstimate = (long)rt.Count();
+                ZanDbConnection.PopulateLocalRecordTableMeta(rt, tm);
+            }
+            tm.detailLoaded = true;
+            cat.AddTable(tm);
+        }
+
+        // 2. Collections (JSON 文档 + BM25 全文检索集合)
+        List<string> cols = db.ListCollections();
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            string cname = cols[i];
+            Collection col = db.GetCollection(cname);
+            TableMeta tm = new TableMeta(cname, "TABLE");
+            tm.sqlSchema = "DOCUMENT";
+            if (col != null) {
+                tm.rowCountEstimate = (long)col.Count();
+                ZanDbConnection.PopulateLocalCollectionMeta(col, tm);
+            }
+            tm.detailLoaded = true;
+            cat.AddTable(tm);
+        }
+
+        // 3. VectorTables (.zvec + .zhnsw HNSW 向量表)
+        List<string> vts = db.ListVectorTables();
+        for (int i = 0; i < vts.Count; i = i + 1) {
+            string vname = vts[i];
+            VectorTable vt = db.GetVectorTable(vname, new VectorIndexOptions(0, 0, true));
+            TableMeta tm = new TableMeta(vname, "TABLE");
+            tm.sqlSchema = "VECTOR";
+            if (vt != null && vt.IsOpen()) {
+                tm.rowCountEstimate = (long)vt.Count();
+                ZanDbConnection.PopulateLocalVectorTableMeta(vt, tm);
+            }
+            tm.detailLoaded = true;
+            cat.AddTable(tm);
+        }
+
+        // 4. 底层 ZanStore 用户键值空间视图 (__zandb_kv__)
+        long userKvCount = ZanDbConnection.CountUserKvEntries(db.Kv());
+        TableMeta kvMeta = new TableMeta("__zandb_kv__", "TABLE");
+        kvMeta.sqlSchema = "KV";
+        kvMeta.rowCountEstimate = userKvCount;
+        kvMeta.columns.Add(new ColumnMeta("key", "VARSTR", false, true, "", "ZanStore LSM 字典序主键"));
+        kvMeta.columns.Add(new ColumnMeta("category", "FIXEDSTR(16)", false, false, "'user'", "键空间分类"));
+        kvMeta.columns.Add(new ColumnMeta("bytes", "INT32", false, false, "0", "UTF-8 值字节数"));
+        kvMeta.columns.Add(new ColumnMeta("value", "VARSTR", false, false, "''", "键值内容（支持 JSON 检视与原地编辑）"));
+        kvMeta.ddl = "-- ZanStore LSM 底层键值引擎视图（支持直接增删改查或执行 KV GET/PUT/DEL/SCAN）\n"
+            + "-- 示例: SELECT * FROM \"__zandb_kv__\" WHERE key LIKE 'app:%' LIMIT 100;\n"
+            + "CREATE KV STORE \"__zandb_kv__\" (key VARSTR PRIMARY KEY, value VARSTR);";
+        kvMeta.detailLoaded = true;
+        cat.AddTable(kvMeta);
+        return true;
+    }
+
+    static bool IsInternalKvKey(string k) {
+        if (k == null || k.Length == 0) { return true; }
+        return k.StartsWith("c:") || k.StartsWith("i:") || k.StartsWith("m:")
+            || k.StartsWith("_rec:") || k.StartsWith("_vec:") || k.StartsWith("_service:");
+    }
+
+    static long CountUserKvEntries(ZanStore kv) {
+        if (kv == null) { return 0L; }
+        List<KvEntry> all = new List<KvEntry>();
+        kv.ScanPrefix("", 50000, all);
+        long cnt = 0L;
+        for (int i = 0; i < all.Count; i = i + 1) {
+            if (!ZanDbConnection.IsInternalKvKey(all[i].key)) {
+                cnt = cnt + 1L;
+            }
+        }
+        return cnt;
+    }
+
+    static void PopulateLocalRecordTableMeta(RecordTable rt, TableMeta tm) {
+        tm.columns.Clear();
+        tm.indexes.Clear();
+        RecordSchema schema = rt.Schema();
+        bool hasExplicitUnderscoreId = false;
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            if (schema.columns[i].name == "_id") { hasExplicitUnderscoreId = true; break; }
+        }
+        if (!hasExplicitUnderscoreId) {
+            tm.columns.Add(new ColumnMeta("_id", "INT32", false, true, "", "1-based 物理槽位主键 (O(1) 寻址)"));
+        }
+
+        StringBuilder ddl = new StringBuilder();
+        ddl.Append("-- ZanDB RecordTable (.ztab 定长槽位 + .zblob 变长堆 + .zwal 预写日志)\n");
+        ddl.Append("-- 行宽: " + Convert.ToString(schema.rowBytes) + " B · 有效行: "
+            + Convert.ToString(rt.Count()) + " / 总槽位: " + Convert.ToString(rt.TotalRows())
+            + " · 墓碑: " + Convert.ToString(rt.tombstones.Count) + "\n");
+        ddl.Append("CREATE TABLE \"" + tm.name + "\" (\n");
+        ddl.Append("  \"_id\" INT32 PRIMARY KEY");
+
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            RecordColumn col = schema.columns[i];
+            string tp = ZanDbConnection.RecordTypeLabel(col.dataType, col.fixedLen);
+            string cmt = "offset=" + Convert.ToString(col.offset) + "B";
+            if (rt.HasIndex(col.name)) {
+                cmt = cmt + (rt.IsUniqueIndex(col.name) ? " · UNIQUE(.zidx)" : " · INDEX(.zidx)");
+            }
+            tm.columns.Add(new ColumnMeta(col.name, tp, false, col.name == "_id", "", cmt));
+            if (col.name != "_id") {
+                ddl.Append(",\n  \"" + col.name + "\" " + tp);
+            }
+        }
+        ddl.Append("\n);");
+
+        if (rt.indexes != null) {
+            foreach (string idxName in rt.indexes.Keys) {
+                bool uniq = rt.IsUniqueIndex(idxName);
+                string colsDesc = idxName;
+                if (rt.compositeIndexes != null && rt.compositeIndexes.ContainsKey(idxName)) {
+                    List<string> parts = rt.compositeIndexes[idxName];
+                    StringBuilder csb = new StringBuilder();
+                    for (int k = 0; k < parts.Count; k = k + 1) {
+                        if (k > 0) { csb.Append(", "); }
+                        csb.Append(parts[k]);
+                    }
+                    colsDesc = csb.ToString();
+                }
+                string idxDdl = "CREATE " + (uniq ? "UNIQUE " : "") + "INDEX \"idx_" + tm.name + "_" + idxName
+                    + "\" ON \"" + tm.name + "\" (" + colsDesc + ");";
+                tm.indexes.Add(new IndexMeta(idxName, uniq, colsDesc, idxDdl));
+                ddl.Append("\n" + idxDdl);
+            }
+        }
+        tm.ddl = ddl.ToString();
+    }
+
+    static void PopulateLocalCollectionMeta(Collection col, TableMeta tm) {
+        tm.columns.Clear();
+        tm.indexes.Clear();
+        tm.columns.Add(new ColumnMeta("_id", "INT32", false, true, "", "文档自增主键 (c:" + tm.name + ":id)"));
+
+        List<JsonValue> sample = col.FindRange(0, 0, 16);
+        List<string> fields = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        seen.Add("_id");
+        seen.Add("_doc");
+
+        if (col.keyDict != null) {
+            for (int i = 0; i < col.keyDict.Count; i = i + 1) {
+                string k = col.keyDict[i];
+                if (k != null && k.Length > 0 && seen.Add(k)) {
+                    fields.Add(k);
+                }
+            }
+        }
+        for (int i = 0; i < sample.Count; i = i + 1) {
+            JsonValue d = sample[i];
+            if (d != null && d.IsObject()) {
+                for (int k = 0; k < d.Count(); k = k + 1) {
+                    string fn = d.KeyAt(k);
+                    if (fn != null && fn.Length > 0 && seen.Add(fn)) {
+                        fields.Add(fn);
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            string fn = fields[i];
+            bool idxed = col.HasIndex(fn);
+            tm.columns.Add(new ColumnMeta(fn, "JSON_FIELD", true, false, "", idxed ? "已建二级索引" : "动态文档字段"));
+        }
+        tm.columns.Add(new ColumnMeta("_doc", "JSON", false, false, "{}", "完整 JSON 文档（支持原地修改或新增任意字段）"));
+
+        StringBuilder ddl = new StringBuilder();
+        ddl.Append("-- ZanDB Collection (无模式 JSON 文档集合 + 二级覆盖索引 + BM25 全文 / 向量混合检索)\n");
+        ddl.Append("CREATE COLLECTION \"" + tm.name + "\";");
+
+        JsonValue idxList = col.ListSearchIndexes();
+        if (idxList != null && idxList.IsArray()) {
+            for (int i = 0; i < idxList.Count(); i = i + 1) {
+                JsonValue? it = idxList.At(i);
+                if (it == null || !it.IsObject()) { continue; }
+                JsonValue? tVal = it.Get("type");
+                JsonValue? fVal = it.Get("field");
+                string tp = tVal != null ? tVal.AsString("field") : "field";
+                string fld = fVal != null ? fVal.AsString("") : "";
+                if (fld.Length == 0) { continue; }
+                string idxLabel = tp == "text" ? ("ft_" + fld) : (tp == "vector" ? ("vec_" + fld) : ("idx_" + fld));
+                string idxDef = tp == "text"
+                    ? ("CREATE FULLTEXT INDEX \"" + idxLabel + "\" ON \"" + tm.name + "\" (\"" + fld + "\");")
+                    : ("CREATE INDEX \"" + idxLabel + "\" ON \"" + tm.name + "\" (\"" + fld + "\");");
+                tm.indexes.Add(new IndexMeta(idxLabel, false, fld, idxDef));
+                ddl.Append("\n" + idxDef);
+            }
+        }
+        tm.ddl = ddl.ToString();
+    }
+
+    static void PopulateLocalVectorTableMeta(VectorTable vt, TableMeta tm) {
+        tm.columns.Clear();
+        tm.indexes.Clear();
+        int dims = vt.Dimensions();
+        int metric = vt.options != null ? vt.options.metric : 0;
+        bool quant = vt.options != null ? vt.options.quantize : false;
+        string metricName = metric == 1 ? "L2" : "COSINE";
+
+        tm.columns.Add(new ColumnMeta("_id", "INT32", false, true, "", "1-based 向量物理槽位 ID"));
+        tm.columns.Add(new ColumnMeta("dimensions", "INT32", false, false, Convert.ToString(dims), "向量维度 (" + metricName + ")"));
+        tm.columns.Add(new ColumnMeta("l2_norm", "FLOAT64", false, false, "0", "向量欧氏范数 ||v||"));
+        tm.columns.Add(new ColumnMeta("vector_json", "VARSTR", false, false, "[]", "float32 向量 JSON 数组"));
+
+        string hnswDef = "HNSW(M=" + Convert.ToString(vt.options != null ? vt.options.m : 16)
+            + ", ef=" + Convert.ToString(vt.options != null ? vt.options.efConstruction : 100)
+            + ", metric=" + metricName + ", quantize=" + (quant ? "SQ8" : "FP32") + ")";
+        tm.indexes.Add(new IndexMeta("hnsw_graph", false, "vector_json", hnswDef));
+
+        tm.ddl = "-- ZanDB VectorTable (.zvec 列式向量存储 + .zhnsw HNSW 近邻图快照)\n"
+            + "-- 已索引: " + Convert.ToString(vt.IndexedRows()) + " · 增量缓冲: " + Convert.ToString(vt.PendingAppendCount())
+            + " · 有效行: " + Convert.ToString(vt.Count()) + "\n"
+            + "-- 近邻检索示例: SELECT * FROM \"" + tm.name + "\" NEAR '[0.1, 0.2, ...]' LIMIT 10;\n"
+            + "CREATE VECTOR TABLE \"" + tm.name + "\" (\n"
+            + "  DIMENSIONS " + Convert.ToString(dims) + ",\n"
+            + "  METRIC " + metricName + ",\n"
+            + "  QUANTIZE " + (quant ? "TRUE" : "FALSE") + "\n"
+            + ");";
+    }
+
+    // ---- IDbConnection 标准接口实现 ----
+
+    public async DbResult QueryAsync(string sql) {
+        return await this.QueryAsync(sql, new DbParams());
+    }
+
+    public async DbResult QueryAsync(string sql, DbParams prms) {
+        await this.AcquireGateAsync();
+        try {
+            return await this.ExecuteSqlCoreLockedAsync(sql, prms);
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async int ExecuteAsync(string sql) {
+        return await this.ExecuteAsync(sql, new DbParams());
+    }
+
+    public async int ExecuteAsync(string sql, DbParams prms) {
+        await this.AcquireGateAsync();
+        try {
+            await this.ExecuteSqlCoreLockedAsync(sql, prms);
+            return this.lastAffected;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async string ExecuteScalarAsync(string sql) {
+        DbResult r = await this.QueryAsync(sql);
+        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
+    }
+
+    public async string ExecuteScalarAsync(string sql, DbParams prms) {
+        DbResult r = await this.QueryAsync(sql, prms);
+        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
+    }
+
+    public DbResult Query(string sql) { return await this.QueryAsync(sql); }
+    public DbResult Query(string sql, DbParams prms) { return await this.QueryAsync(sql, prms); }
+    public int Execute(string sql) { return await this.ExecuteAsync(sql); }
+    public int Execute(string sql, DbParams prms) { return await this.ExecuteAsync(sql, prms); }
+    public string ExecuteScalar(string sql) { return await this.ExecuteScalarAsync(sql); }
+    public string ExecuteScalar(string sql, DbParams prms) { return await this.ExecuteScalarAsync(sql, prms); }
+
+    public async bool BeginTransactionAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected) { throw new DbException("ZanDB 连接未打开", 1, DbProvider.SQLite); }
+            if (this.isRemote) {
+                throw new DbException("ZanDB Server 远程协议按单请求/Batch 幂等原子提交，无需显式跨请求 BEGIN", 1, DbProvider.SQLite);
+            }
+            if (this.localDb == null || this.localDb!.IsReadOnly()) {
+                throw new DbException("只读 ZanDB 连接不支持开启写事务", 1, DbProvider.SQLite);
+            }
+            this.localDb!.Begin();
+            return true;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async bool CommitAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected || this.isRemote || this.localDb == null) { return false; }
+            if (!this.localDb!.Commit()) {
+                throw new DbException("ZanDB 事务提交失败: " + this.localDb!.GetError(), 1, DbProvider.SQLite);
+            }
+            return true;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async bool RollbackAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected || this.isRemote || this.localDb == null) { return false; }
+            this.localDb!.Rollback();
+            return true;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public void BeginTransaction() { await this.BeginTransactionAsync(); }
+    public void Commit() { await this.CommitAsync(); }
+    public void Rollback() { await this.RollbackAsync(); }
+
+    public int GetProvider() {
+        return DbProvider.SQLite;
+    }
+
+    public string GetError() {
+        return this.lastError;
+    }
+
+    public bool IsConnected() {
+        if (!this.connected) { return false; }
+        if (!this.isRemote) {
+            return this.localDb != null && this.localDb!.IsOpen();
+        }
+        return this.remoteClient != null;
+    }
+
+    public void Close() {
+        this.connected = false;
+        ZanDatabase? db = this.localDb;
+        this.localDb = null;
+        if (db != null) {
+            try {
+                if (db!.InTransaction()) { db!.Rollback(); }
+            } catch (Exception) { }
+            try { db!.Close(); } catch (Exception) { }
+        }
+        ZanDbClient? rc = this.remoteClient;
+        this.remoteClient = null;
+        if (rc != null) {
+            try { rc!.Close(); } catch (Exception) { }
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

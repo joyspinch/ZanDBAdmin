@@ -4,7 +4,7 @@ using Zan.Data;
 
 namespace ZanDBAdmin;
 
-// ZanDBAdmin 支持的全部数据库引擎定义（与 Zan.Data 驱动及 ORM Dialect 严格对齐）。
+// ZanDBAdmin 支持的全部数据库引擎定义（原生 ZanDB 本地多模库 / ZanDB Server 远程服务置顶，与 Zan.Data 驱动及 ORM Dialect 严格对齐）。
 public class EngineKind {
     public static int SQLite = 1;
     public static int MySQL = 2;
@@ -17,9 +17,13 @@ public class EngineKind {
     public static int Firebird = 9;
     public static int TDengine = 10;
     public static int ODBC = 11;
+    public static int ZanDB = 12;
+    public static int ZanDBServer = 13;
 
     public static List<int> AllIds() {
         List<int> ids = new List<int>();
+        ids.Add(EngineKind.ZanDB);
+        ids.Add(EngineKind.ZanDBServer);
         ids.Add(EngineKind.SQLite);
         ids.Add(EngineKind.MySQL);
         ids.Add(EngineKind.MariaDB);
@@ -44,6 +48,8 @@ public class EngineKind {
     }
 
     public static string DisplayName(int kind) {
+        if (kind == EngineKind.ZanDB) { return "ZanDB (本地多模库 .zdb)"; }
+        if (kind == EngineKind.ZanDBServer) { return "ZanDB Server (远程多模服务)"; }
         if (kind == EngineKind.SQLite) { return "SQLite"; }
         if (kind == EngineKind.MySQL) { return "MySQL"; }
         if (kind == EngineKind.MariaDB) { return "MariaDB"; }
@@ -59,6 +65,8 @@ public class EngineKind {
     }
 
     public static string ShortBadge(int kind) {
+        if (kind == EngineKind.ZanDB) { return "ZanDB"; }
+        if (kind == EngineKind.ZanDBServer) { return "ZanSrv"; }
         if (kind == EngineKind.SQLite) { return "SQLite"; }
         if (kind == EngineKind.MySQL) { return "MySQL"; }
         if (kind == EngineKind.MariaDB) { return "Maria"; }
@@ -74,6 +82,8 @@ public class EngineKind {
     }
 
     public static string KeyOf(int kind) {
+        if (kind == EngineKind.ZanDB) { return "zandb"; }
+        if (kind == EngineKind.ZanDBServer) { return "zandb-server"; }
         if (kind == EngineKind.SQLite) { return "sqlite"; }
         if (kind == EngineKind.MySQL) { return "mysql"; }
         if (kind == EngineKind.MariaDB) { return "mariadb"; }
@@ -91,6 +101,8 @@ public class EngineKind {
     public static int FromKey(string key) {
         if (key == null) { return EngineKind.SQLite; }
         string k = key.Trim().ToLower();
+        if (k == "zandb" || k == "zandb-local" || k == "zdb") { return EngineKind.ZanDB; }
+        if (k == "zandb-server" || k == "zandbsrv" || k == "zandb_server") { return EngineKind.ZanDBServer; }
         if (k == "mysql") { return EngineKind.MySQL; }
         if (k == "mariadb") { return EngineKind.MariaDB; }
         if (k == "postgres" || k == "postgresql" || k == "pg") { return EngineKind.PostgreSQL; }
@@ -105,6 +117,7 @@ public class EngineKind {
     }
 
     public static int DefaultPort(int kind) {
+        if (kind == EngineKind.ZanDBServer) { return 19740; }
         if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) { return 3306; }
         if (kind == EngineKind.PostgreSQL) { return 5432; }
         if (kind == EngineKind.OpenGauss) { return 5432; }
@@ -117,6 +130,7 @@ public class EngineKind {
     }
 
     public static string DefaultUser(int kind) {
+        if (kind == EngineKind.ZanDBServer) { return "zandbadmin"; }
         if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) { return "root"; }
         if (kind == EngineKind.PostgreSQL) { return "postgres"; }
         if (kind == EngineKind.OpenGauss) { return "gaussdb"; }
@@ -127,8 +141,20 @@ public class EngineKind {
         return "";
     }
 
+    public static bool IsZanDb(int kind) {
+        return kind == EngineKind.ZanDB || kind == EngineKind.ZanDBServer;
+    }
+
+    public static bool IsZanDbLocal(int kind) {
+        return kind == EngineKind.ZanDB;
+    }
+
+    public static bool IsZanDbServer(int kind) {
+        return kind == EngineKind.ZanDBServer;
+    }
+
     public static bool IsFileBased(int kind) {
-        return kind == EngineKind.SQLite;
+        return kind == EngineKind.SQLite || kind == EngineKind.ZanDB;
     }
 
     public static bool IsOdbc(int kind) {
@@ -148,6 +174,7 @@ public class EngineKind {
     }
 
     public static int ToDbProvider(int kind) {
+        if (kind == EngineKind.ZanDB || kind == EngineKind.ZanDBServer) { return DbProvider.SQLite; }
         if (kind == EngineKind.SQLite) { return DbProvider.SQLite; }
         if (kind == EngineKind.MySQL) { return DbProvider.MySQL; }
         if (kind == EngineKind.MariaDB) { return DbProvider.MariaDB; }

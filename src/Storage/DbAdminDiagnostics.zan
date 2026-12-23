@@ -7,7 +7,7 @@ namespace ZanDBAdmin;
 // ZanDBAdmin 崩溃守护、异常堆栈采样与连接配置/SQL 历史自动脱敏诊断包服务。
 public static class DbAdminDiagnostics {
     public const string ProductName = "ZanDBAdmin";
-    public const string ProductVersion = "0.2.0";
+    public const string ProductVersion = "0.3.0";
 
     public static string DefaultBaseDir() {
         string? home = Environment.GetEnvironmentVariable("HOME");
@@ -31,9 +31,8 @@ public static class DbAdminDiagnostics {
         CrashGuard.RegisterConfigFile(Path.Combine(dir, "connections.json"));
         CrashGuard.RegisterConfigFile(Path.Combine(dir, "history.json"));
         CrashGuard.RegisterConfigFile(Path.Combine(dir, "ui_prefs.json"));
-        CrashGuard.RegisterConfigFile(Path.Combine(Path.Combine(dir, "commercial_license"), "license.json"));
         CrashGuard.RegisterLogFile(Path.Combine(dir, "zandbadmin.log"));
-        CrashGuard.RecordBreadcrumb("boot", "ZanDBAdmin diagnostics initialized");
+        CrashGuard.RecordBreadcrumb("boot", "ZanDBAdmin v0.3.0 diagnostics initialized");
         return status;
     }
 

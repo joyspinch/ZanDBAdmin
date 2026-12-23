@@ -303,13 +303,16 @@ public partial class MainWindow {
 
         // 3. 高频工作台动作
         this.AddQuickActionCandidate(1, "新建 SQL / 命令查询页签", "Cmd/Ctrl+T · 在查询编辑器新建独立页签");
-        this.AddQuickActionCandidate(2, "新建连接配置...", "支持 11 种数据库引擎与 URL 一键导入");
+        this.AddQuickActionCandidate(2, "新建连接配置...", "支持 ZanDB 多模及 13 种数据库引擎与 URL 一键导入");
         this.AddQuickActionCandidate(3, "新建数据表...", "可视化设计字段类型与主键");
         this.AddQuickActionCandidate(4, "导入 CSV / TSV / JSON 数据...", "自动建表或冲突跳过/覆盖导入");
         this.AddQuickActionCandidate(5, "打开实时性能监测与健康巡检", "Cmd/Ctrl+4 · 查看 OPS/QPS、活跃会话与慢查询");
         this.AddQuickActionCandidate(6, "打开跨库数据迁移与 SQL Dump", "Cmd/Ctrl+5 · 跨引擎表结构与批量数据迁移");
         this.AddQuickActionCandidate(7, "查看执行历史与 ★ SQL 收藏夹", "Cmd/Ctrl+6 · 检索历史语句与一键复跑");
         this.AddQuickActionCandidate(8, "折叠 / 展开左侧对象树侧栏", "Cmd/Ctrl+B · 释放全宽数据表格视野");
+        this.AddQuickActionCandidate(9, "检查版本更新 (GitHub Releases)...", "检测 GitHub 最新版本、校验 SHA-256 并自动更新");
+        this.AddQuickActionCandidate(10, "新建 ZanDB 文档集合 (Collection)...", "创建无模式 JSON + BM25 全文检索集合");
+        this.AddQuickActionCandidate(11, "新建 ZanDB 向量表 (VectorTable / HNSW)...", "创建 .zvec + .zhnsw 近邻图向量表");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -479,6 +482,9 @@ public partial class MainWindow {
             else if (it.intArg == 6) { this.ShowWorkspaceTab(4); }
             else if (it.intArg == 7) { this.ShowWorkspaceTab(5); }
             else if (it.intArg == 8) { this.ToggleLeftSidebar(); }
+            else if (it.intArg == 9) { this.OpenUpdateCenterDialog(null); }
+            else if (it.intArg == 10) { this.OpenCreateZanDbCollectionDialog(); }
+            else if (it.intArg == 11) { this.OpenCreateZanDbVectorTableDialog(); }
         }
     }
 
@@ -597,9 +603,14 @@ public partial class MainWindow {
                 if (k > 0) { pkSb.Append(", "); }
                 pkSb.Append(pks[k]);
             }
+            string objTypeLabel = tm.IsView() ? "VIEW" : "TABLE";
+            if (tm.sqlSchema == "DOCUMENT") { objTypeLabel = "COLLECTION (JSON/BM25)"; }
+            else if (tm.sqlSchema == "VECTOR") { objTypeLabel = "VECTOR (HNSW)"; }
+            else if (tm.sqlSchema == "KV") { objTypeLabel = "ZanStore (LSM KV)"; }
+            else if (EngineKind.IsZanDb(sess.profile.engine)) { objTypeLabel = "RECORD (.ztab)"; }
             List<string> row = new List<string>();
             row.Add(tm.name);
-            row.Add(tm.IsView() ? "VIEW" : "TABLE");
+            row.Add(objTypeLabel);
             row.Add(tm.rowCountEstimate >= 0L ? Convert.ToString(tm.rowCountEstimate) : "-");
             row.Add(tm.columns.Count > 0 ? Convert.ToString(tm.columns.Count) : "-");
             row.Add(pks.Count > 0 ? pkSb.ToString() : (tm.IsView() ? "-" : "(待探测)"));

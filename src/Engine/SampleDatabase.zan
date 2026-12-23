@@ -2,11 +2,15 @@ using System;
 using System.IO;
 using Zan.Data;
 using Zan.Data.Sqlite;
+using Zan.Data.ZanDb;
+using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 首次启动内置的本地 SQLite 示例库（电商业务模型：users / products / orders / order_items + 索引 + 视图），
-// 开箱即可体验对象树、表结构/索引/DDL、数据浏览、关联查询与实时 Schema 自动补全。
+// 首次启动内置的本地双引擎示例库：
+// 1. SQLite 示例电商库（users / products / orders / order_items + 索引 + 视图）；
+// 2. ZanDB 原生多模示例库（RecordTable 结构化表 + Collection JSON/BM25 全文集合 + VectorTable HNSW 向量表 + ZanStore LSM KV），
+//    开箱即可体验 ZanDB 四位一体多模浏览、原地编辑、BM25 全文检索、HNSW 近邻检索与多模性能监测。
 public class SampleDatabase {
     public static string EnsureSampleDb(string baseDir) {
         if (!Directory.Exists(baseDir)) {
@@ -48,6 +52,99 @@ public class SampleDatabase {
         p.groupName = "本地示例";
         p.engine = EngineKind.SQLite;
         p.filePath = dbPath;
+        p.database = "main";
+        return p;
+    }
+
+    public static string EnsureSampleZanDb(string baseDir) {
+        if (!Directory.Exists(baseDir)) {
+            Directory.CreateDirectoryRecursive(baseDir);
+        }
+        string zdbPath = baseDir + "/sample_multimodel.zdb";
+        if (File.Exists(zdbPath) || File.Exists(zdbPath + ".m0")) {
+            return zdbPath;
+        }
+
+        ZanDatabase db = ZanDatabase.Open(zdbPath);
+        if (db == null || !db.IsOpen()) { return zdbPath; }
+
+        try {
+            // 1. RecordTable: 结构化定长槽位商品表 + 唯一二级索引
+            RecordSchema prodSchema = new RecordSchema();
+            prodSchema.AddFixedStr("sku", 32);
+            prodSchema.AddVarStr("title");
+            prodSchema.AddFixedStr("category", 24);
+            prodSchema.AddInt64("price_cents");
+            prodSchema.AddInt32("stock");
+            prodSchema.AddBool("active");
+            RecordTable prodTbl = db.GetRecordTable("products", prodSchema);
+            prodTbl.EnsureUniqueIndex("sku");
+            prodTbl.EnsureIndex("category");
+
+            RecordRow p1 = prodTbl.NewRow();
+            p1.SetStr("sku", "ZDB-1001"); p1.SetStr("title", "ZanDB NVMe Storage Node"); p1.SetStr("category", "Storage");
+            p1.SetInt64("price_cents", 199000L); p1.SetInt32("stock", 16); p1.SetBool("active", true);
+            prodTbl.Add(p1);
+
+            RecordRow p2 = prodTbl.NewRow();
+            p2.SetStr("sku", "ZDB-1002"); p2.SetStr("title", "Zan Vector HNSW Accelerator"); p2.SetStr("category", "Compute");
+            p2.SetInt64("price_cents", 329000L); p2.SetInt32("stock", 8); p2.SetBool("active", true);
+            prodTbl.Add(p2);
+
+            RecordRow p3 = prodTbl.NewRow();
+            p3.SetStr("sku", "ZDB-1003"); p3.SetStr("title", "Zan Edge Embedded Kit"); p3.SetStr("category", "Edge");
+            p3.SetInt64("price_cents", 59000L); p3.SetInt32("stock", 64); p3.SetBool("active", true);
+            prodTbl.Add(p3);
+
+            // 2. Collection: JSON 文档集合 + BM25 全文倒排索引
+            Collection docs = db.GetCollection("knowledge_docs");
+            docs.EnsureIndex("topic");
+            docs.EnsureFullTextIndex("content");
+
+            JsonValue d1 = JsonValue.NewObject();
+            d1.PutStr("title", "ZanDB 多模引擎架构");
+            d1.PutStr("topic", "architecture");
+            d1.PutStr("content", "ZanDB 在单库内融合 ZanStore LSM 键值、RecordTable 定长槽位、Collection BM25 全文检索与 VectorTable HNSW 近邻图。");
+            docs.Insert(d1);
+
+            JsonValue d2 = JsonValue.NewObject();
+            d2.PutStr("title", "PageFile AES-256 页级加密与无锁只读");
+            d2.PutStr("topic", "security");
+            d2.PutStr("content", "通过 .zkey 派生页级密钥保护静态数据，并支持 OpenReadOnly 无锁并发诊断正在写入的生产库。");
+            docs.Insert(d2);
+
+            JsonValue d3 = JsonValue.NewObject();
+            d3.PutStr("title", "ZanDbServer 远程 TCP 协议");
+            d3.PutStr("topic", "network");
+            d3.PutStr("content", "默认监听 19740 端口，支持 Token 鉴权、请求级幂等键与在线增量备份。");
+            docs.Insert(d3);
+
+            // 3. VectorTable: 4 维余弦相似度 HNSW 向量表
+            VectorTable vecs = db.GetVectorTable("doc_embeddings", new VectorIndexOptions(4, 0, false));
+            vecs.Add(new float[]{ 0.92f, 0.18f, 0.05f, 0.34f });
+            vecs.Add(new float[]{ 0.12f, 0.95f, 0.22f, 0.11f });
+            vecs.Add(new float[]{ 0.08f, 0.21f, 0.96f, 0.15f });
+
+            // 4. ZanStore 底层 KV 配置键
+            db.Kv().Put("app:cluster:region", "cn-shanghai");
+            db.Kv().Put("app:feature:hnsw_simd", "enabled");
+            db.Kv().Put("app:version:schema", "2026.12");
+
+            db.Checkpoint();
+        } finally {
+            db.Close();
+        }
+        return zdbPath;
+    }
+
+    public static ConnectionProfile CreateZanDbSampleProfile(string baseDir) {
+        string zdbPath = SampleDatabase.EnsureSampleZanDb(baseDir);
+        ConnectionProfile p = new ConnectionProfile();
+        p.id = "sample-zandb-demo";
+        p.name = "示例 ZanDB 多模库";
+        p.groupName = "本地示例";
+        p.engine = EngineKind.ZanDB;
+        p.filePath = zdbPath;
         p.database = "main";
         return p;
     }

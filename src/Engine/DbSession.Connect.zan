@@ -120,6 +120,31 @@ public partial class DbSession {
         string host = DbSession.NormalizeTcpHost(rawHost);
         int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
 
+        if (kind == EngineKind.ZanDB) {
+            ZanDbConnection zc = ZanDbConnection.OpenLocal(this.profile.filePath, this.profile.password, this.profile.readOnly);
+            if (zc == null || !zc.IsConnected()) {
+                string raw = zc != null ? zc.GetError() : "";
+                if (zc != null) { try { zc.Close(); } catch (Exception) { } }
+                this.lastError = (raw != null && raw.Length > 0) ? raw : ("无法打开本地 ZanDB 库: " + this.profile.filePath);
+                return null;
+            }
+            return zc;
+        }
+
+        if (kind == EngineKind.ZanDBServer) {
+            string clientId = (this.profile.user != null && this.profile.user.Trim().Length > 0)
+                ? this.profile.user.Trim()
+                : EngineKind.DefaultUser(kind);
+            ZanDbConnection zc = await ZanDbConnection.OpenRemoteAsync(rawHost, port, clientId, this.profile.password);
+            if (zc == null || !zc.IsConnected()) {
+                string raw = zc != null ? zc.GetError() : "";
+                if (zc != null) { try { zc.Close(); } catch (Exception) { } }
+                this.lastError = DbSession.FormatConnectError(kind, rawHost, port, raw);
+                return null;
+            }
+            return zc;
+        }
+
         if (kind == EngineKind.SQLite) {
             string path = this.profile.filePath.Length > 0 ? this.profile.filePath : ":memory:";
             SqliteConnection c = SqliteConnection.Open(path);

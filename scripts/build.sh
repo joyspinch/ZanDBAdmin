@@ -33,6 +33,9 @@ SOURCES=()
 while IFS= read -r f; do
     SOURCES+=("$f")
 done < <(find "$ROOT_DIR/src" -name "*.zan" | sort)
+while IFS= read -r sf; do
+    SOURCES+=("$sf")
+done < <(find "$ROOT_DIR/tests" -name "Smoke*.zan" | sort)
 
 PKG_ARGS=()
 if [ ! -d "$ZAN_LANG_DIR/packages/Zan.Data" ]; then
@@ -41,9 +44,13 @@ fi
 
 echo "[build] zanc: $ZANC"
 echo "[build] pkg-dir: $([ ${#PKG_ARGS[@]} -gt 0 ] && echo "$PKG_DIR" || echo "$ZAN_LANG_DIR/packages (auto)")"
-echo "[build] files: ${#SOURCES[@]}"
+echo "[build] files: ${#SOURCES[@]} (single-file static sqlite3 + smoke suite)"
 
+rm -f "$OUT_DIR/libsqlite3.dylib" "$OUT_DIR/libsqlite3-0.dll"
 "$ZANC" "${SOURCES[@]}" \
+    --entry "$ROOT_DIR/src/Program.zan" \
+    -D ZANDBADMIN_SMOKE \
+    --link-mode static \
     --auto-stdlib \
     ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     -o "$OUT_DIR/ZanDBAdmin"

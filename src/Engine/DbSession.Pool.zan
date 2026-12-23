@@ -126,7 +126,13 @@ public partial class DbSession {
         slot.inTransaction = false;
         slot.backendId = 0L;
 
-        // 纯内存匿名 SQLite (:memory:) 若新开物理句柄会得到空白内存库，因此仅 :memory: 共享主句柄
+        // 纯内存匿名 SQLite (:memory:) 或本地独占文件锁 ZanDB (.zdb) 共享主句柄，避免同进程内重复竞争 .lock
+        if (this.profile.engine == EngineKind.ZanDB) {
+            slot.sqlConn = this.sqlConn;
+            slot.sharedFallback = true;
+            slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
+            return slot;
+        }
         if (this.profile.engine == EngineKind.SQLite) {
             string p = this.profile.filePath != null ? this.profile.filePath.Trim() : "";
             if (p.Length == 0 || p == ":memory:") {

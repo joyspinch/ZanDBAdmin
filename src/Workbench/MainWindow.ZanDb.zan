@@ -1,0 +1,334 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 原生 ZanDB 多模可视化交互分片：
+// - 可视化新建无模式 JSON 文档集合（可选建立二级字段索引与 BM25 全文检索索引）；
+// - 可视化新建 HNSW 向量表（自定义维度、Cosine/L2 度量与 SQ8 标量量化）；
+// - 右键上下文菜单快捷注入 ZanDB 多模检索模板（BM25 MATCH / HNSW NEAR / KV SCAN）与在线运维（IntegrityCheck / Checkpoint / Vacuum）。
+public partial class MainWindow {
+    void AppendZanDbConnMenuItems(ContextMenu cm, string connId, ConnectionProfile prof) {
+        if (cm == null || prof == null || !EngineKind.IsZanDb(prof.engine)) { return; }
+        bool ro = prof.readOnly;
+        if (!ro) {
+            cm.AddItem("+ 新建文档集合 (Collection / BM25)...", () => {
+                this.ActivateConnectionSilent(connId);
+                this.OpenCreateZanDbCollectionDialog();
+            });
+            cm.AddItem("+ 新建向量表 (VectorTable / HNSW)...", () => {
+                this.ActivateConnectionSilent(connId);
+                this.OpenCreateZanDbVectorTableDialog();
+            });
+        }
+        cm.AddItem("ZanDB 运行态与缓存统计 (STATS)", () => {
+            this.RunZanDbAdminSqlInEditor(connId, "ZANDB STATS;");
+        });
+        if (EngineKind.IsZanDbLocal(prof.engine)) {
+            cm.AddItem("ZanDB 整库物理完整性校验 (INTEGRITY_CHECK)", () => {
+                this.RunZanDbAdminSqlInEditor(connId, "ZANDB INTEGRITY_CHECK;");
+            });
+            if (!ro) {
+                cm.AddItem("执行检查点与 LSM 段合并 (CHECKPOINT & MERGE)", () => {
+                    this.RunZanDbAdminSqlInEditor(connId, "ZANDB CHECKPOINT;\nZANDB MERGE_SEGMENTS;");
+                });
+            }
+        }
+    }
+
+    void AppendZanDbTableMenuItems(ContextMenu cm, string connId, TableMeta? tm) {
+        if (cm == null || tm == null) { return; }
+        DbSession? s = this.sessionMgr.GetById(connId);
+        if (s == null || !EngineKind.IsZanDb(s!.profile.engine)) { return; }
+
+        string tag = tm!.sqlSchema != null ? tm!.sqlSchema.ToUpper() : "";
+        if (tag == "DOCUMENT") {
+            string fld = "content";
+            for (int i = 0; i < tm!.columns.Count; i = i + 1) {
+                string cn = tm!.columns[i].name;
+                if (cn != "_id" && cn != "_doc") { fld = cn; break; }
+            }
+            cm.AddItem("BM25 全文检索模板 (MATCH)...", () => {
+                this.RunZanDbAdminSqlInEditor(connId,
+                    "SELECT *\nFROM \"" + tm!.name + "\"\nWHERE \"" + fld + "\" MATCH 'ZanDB'\nLIMIT 20;");
+            });
+            if (!s!.profile.readOnly) {
+                cm.AddItem("+ 新建 BM25 全文倒排索引...", () => {
+                    this.ShowWorkspaceTab(2);
+                    this.AddNewQueryTab("CREATE FULLTEXT INDEX \"ft_" + tm!.name + "_" + fld
+                        + "\" ON \"" + tm!.name + "\" (\"" + fld + "\");");
+                });
+            }
+        } else if (tag == "VECTOR") {
+            int dims = 4;
+            for (int i = 0; i < tm!.columns.Count; i = i + 1) {
+                if (tm!.columns[i].name == "dimensions" && tm!.columns[i].defaultValue.Length > 0) {
+                    try { dims = Convert.ToInt(tm!.columns[i].defaultValue); } catch (Exception) { dims = 4; }
+                }
+            }
+            string sampleVec = MainWindow.BuildSampleQueryVectorLiteral(dims);
+            cm.AddItem("HNSW 向量近邻检索 (NEAR)...", () => {
+                this.RunZanDbAdminSqlInEditor(connId,
+                    "SELECT *\nFROM \"" + tm!.name + "\"\nNEAR '" + sampleVec + "'\nLIMIT 10;");
+            });
+        } else if (tag == "KV") {
+            cm.AddItem("ZanStore KV 前缀扫描 (KV SCAN)...", () => {
+                this.RunZanDbAdminSqlInEditor(connId, "KV SCAN '' LIMIT 100;");
+            });
+        } else if (EngineKind.IsZanDbLocal(s!.profile.engine) && !s!.profile.readOnly) {
+            cm.AddItem("紧凑回收墓碑槽位 (ZANDB VACUUM)", () => {
+                this.RunZanDbAdminSqlInEditor(connId, "ZANDB VACUUM \"" + tm!.name + "\";");
+            });
+        }
+    }
+
+    static string BuildSampleQueryVectorLiteral(int dims) {
+        int n = dims > 0 ? (dims <= 16 ? dims : 16) : 4;
+        string s = "[";
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { s = s + ", "; }
+            s = s + (i == 0 ? "0.85" : "0.15");
+        }
+        if (dims > 16) {
+            for (int i = 16; i < dims; i = i + 1) {
+                s = s + ", 0.0";
+            }
+        }
+        return s + "]";
+    }
+
+    void RunZanDbAdminSqlInEditor(string connId, string sqlText) {
+        this.ActivateConnectionSilent(connId);
+        this.ShowWorkspaceTab(2);
+        this.AddNewQueryTab(sqlText);
+        this.ExecuteEditorQuery(true);
+    }
+
+    public void OpenCreateZanDbCollectionDialog() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess!.IsConnected() || !EngineKind.IsZanDb(sess!.profile.engine)) {
+            Toast.Show(this.app, "请先选择并连接一个 ZanDB 数据库");
+            return;
+        }
+        if (sess!.profile.readOnly) {
+            Toast.Show(this.app, "当前 ZanDB 连接处于只读模式");
+            return;
+        }
+
+        Modal m = new Modal("新建 ZanDB 文档集合 (Collection)");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(104);
+
+        Input nameInp = new Input("集合名（例如：articles）");
+        nameInp.SetText("new_collection");
+        Input idxFieldInp = new Input("可选二级索引字段（例如：category）");
+        idxFieldInp.SetText("category");
+        Input ftFieldInp = new Input("可选 BM25 全文检索字段（例如：content）");
+        ftFieldInp.SetText("content");
+
+        fg.Add("集合名称", nameInp);
+        fg.Add("二级索引列", idxFieldInp);
+        fg.Add("BM25 全文列", ftFieldInp);
+        body.Add(fg);
+
+        Label st = new Label("无模式 JSON 集合支持动态字段读写、二级覆盖索引与 BM25 全文倒排搜索。");
+        st.AddClass("db-muted");
+        st.wrap = true;
+        body.Add(st);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+
+        Button okBtn = new Button("创建集合").Primary();
+        okBtn.Click.Add(() => {
+            string cname = nameInp.GetText().Trim();
+            if (cname.Length == 0) {
+                st.Text = "请输入集合名称";
+                this.app!.RequestRedraw();
+                return;
+            }
+            string idxFld = idxFieldInp.GetText().Trim();
+            string ftFld = ftFieldInp.GetText().Trim();
+            List<string> stmts = new List<string>();
+            stmts.Add("CREATE COLLECTION \"" + cname + "\"");
+            if (idxFld.Length > 0) {
+                stmts.Add("CREATE INDEX \"idx_" + cname + "_" + idxFld + "\" ON \"" + cname + "\" (\"" + idxFld + "\")");
+            }
+            if (ftFld.Length > 0) {
+                stmts.Add("CREATE FULLTEXT INDEX \"ft_" + cname + "_" + ftFld + "\" ON \"" + cname + "\" (\"" + ftFld + "\")");
+            }
+
+            okBtn.Disabled.Set(true);
+            st.Text = "正在创建文档集合与索引...";
+            DbSession sessSnap = sess!;
+            BatchQueryOutcome? batch = null;
+            this.workQueue.Submit(this.app!, () => {
+                batch = sessSnap.RunBatchSync(stmts);
+                if (batch != null && batch!.ok) {
+                    SchemaIntrospector.RefreshCatalogSync(sessSnap);
+                }
+            }, (Exception? ex) => {
+                okBtn.Disabled.Set(false);
+                if (ex == null && batch != null && batch!.ok) {
+                    this.CloseActiveModal();
+                    this.RebuildObjectTree();
+                    this.RefreshBrowseEmptyOverview();
+                    this.RefreshCompletions();
+                    this.OpenOrActivateTableTab(sessSnap.profile.id, cname, false, 0);
+                    Toast.Show(this.app, "已创建 ZanDB 文档集合: " + cname);
+                } else {
+                    st.Text = ex != null ? ex.Message : (batch != null ? batch!.firstError : "创建失败");
+                    this.app!.RequestRedraw();
+                }
+            });
+        });
+
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    public void OpenCreateZanDbVectorTableDialog() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess!.IsConnected() || !EngineKind.IsZanDb(sess!.profile.engine)) {
+            Toast.Show(this.app, "请先选择并连接一个 ZanDB 数据库");
+            return;
+        }
+        if (sess!.profile.readOnly) {
+            Toast.Show(this.app, "当前 ZanDB 连接处于只读模式");
+            return;
+        }
+
+        Modal m = new Modal("新建 ZanDB 向量表 (VectorTable / HNSW)");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        FormGroup fg = new FormGroup();
+        fg.LabelPlacement("left");
+        fg.ResponsiveBreakpoint = 280;
+        fg.LabelWidth(104);
+
+        Input nameInp = new Input("向量表名（例如：embeddings）");
+        nameInp.SetText("new_vectors");
+        Input dimInp = new Input("向量维度（例如 4 / 128 / 768 / 1536）");
+        dimInp.SetText("128");
+        SelectBox metricSel = new SelectBox("COSINE (余弦距离)|L2 (欧氏距离)");
+        metricSel.SetIndex(0);
+        Checkbox quantChk = new Checkbox("启用 SQ8 8-bit 标量量化（内存占用降低 75%）");
+
+        fg.Add("向量表名", nameInp);
+        fg.Add("向量维度", dimInp);
+        fg.Add("距离度量", metricSel);
+        fg.Add("量化存储", quantChk);
+        body.Add(fg);
+
+        Label st = new Label("采用 .zvec 列式向量文件 + .zhnsw 多层近邻导航图存储，支持毫秒级 NEAR 检索。");
+        st.AddClass("db-muted");
+        st.wrap = true;
+        body.Add(st);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+
+        Button okBtn = new Button("创建向量表").Primary();
+        okBtn.Click.Add(() => {
+            string vname = nameInp.GetText().Trim();
+            if (vname.Length == 0) {
+                st.Text = "请输入向量表名称";
+                this.app!.RequestRedraw();
+                return;
+            }
+            int dims = 0;
+            try { dims = Convert.ToInt(dimInp.GetText().Trim()); } catch (Exception) { dims = 0; }
+            if (dims <= 0 || dims > 16384) {
+                st.Text = "向量维度须为 1 ~ 16384 的正整数";
+                this.app!.RequestRedraw();
+                return;
+            }
+            string metric = metricSel.SelectedIndex == 1 ? "L2" : "COSINE";
+            string quant = quantChk.IsChecked() ? "TRUE" : "FALSE";
+            string ddl = "CREATE VECTOR TABLE \"" + vname + "\" (DIMENSIONS "
+                + Convert.ToString(dims) + ", METRIC " + metric + ", QUANTIZE " + quant + ")";
+
+            okBtn.Disabled.Set(true);
+            st.Text = "正在初始化 .zvec 与 HNSW 图索引...";
+            DbSession sessSnap = sess!;
+            QueryOutcome? outcome = null;
+            this.workQueue.Submit(this.app!, () => {
+                outcome = sessSnap.RunCommandSync(ddl);
+                if (outcome != null && outcome!.ok) {
+                    SchemaIntrospector.RefreshCatalogSync(sessSnap);
+                }
+            }, (Exception? ex) => {
+                okBtn.Disabled.Set(false);
+                if (ex == null && outcome != null && outcome!.ok) {
+                    this.CloseActiveModal();
+                    this.RebuildObjectTree();
+                    this.RefreshBrowseEmptyOverview();
+                    this.RefreshCompletions();
+                    this.OpenOrActivateTableTab(sessSnap.profile.id, vname, false, 0);
+                    Toast.Show(this.app, "已创建 ZanDB HNSW 向量表: " + vname);
+                } else {
+                    st.Text = ex != null ? ex.Message : (outcome != null ? outcome!.error : "创建失败");
+                    this.app!.RequestRedraw();
+                }
+            });
+        });
+
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    public void OpenUpdateCenterDialog(GitHubReleaseInfo? preloaded) {
+        if (this.app == null) { return; }
+        UpdateDialog dlg = new UpdateDialog(
+            this.app!, this.form, this.workQueue, this.uiPrefs, this.store.baseDir,
+            (string stMsg) => { this.SetStatus(stMsg); });
+        dlg.Open(preloaded);
+    }
+
+    void StartSilentUpdateCheckIfEnabled() {
+        if (this.app == null || this.uiPrefs == null || !this.uiPrefs.autoCheckUpdates) {
+            return;
+        }
+        string? uiScript = Environment.GetEnvironmentVariable("ZAN_UI_SCRIPT");
+        if (uiScript != null && uiScript!.Length > 0) {
+            return;
+        }
+        WorkbenchTaskQueue bgUpdateQueue = new WorkbenchTaskQueue();
+        GitHubReleaseInfo? checkedInfo = null;
+        bgUpdateQueue.Submit(this.app!, () => {
+            checkedInfo = GitHubUpdater.CheckLatestSync();
+        }, (Exception? ex) => {
+            if (ex == null && checkedInfo != null && checkedInfo!.ok && checkedInfo!.hasUpdate) {
+                if (this.uiPrefs.skippedUpdateVersion != checkedInfo!.remoteVersion) {
+                    this.SetStatus("发现 GitHub 新版本 v" + checkedInfo!.remoteVersion + "（点击右上角“检查更新”可一键升级）");
+                    Toast.Show(this.app, "发现 ZanDBAdmin 新版本 v" + checkedInfo!.remoteVersion + "，点击右上角「检查更新」即可升级");
+                }
+            }
+        });
+    }
+}

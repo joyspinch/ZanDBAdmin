@@ -321,15 +321,36 @@ public partial class DbSession {
         }
     }
 
+    static string SecondKeywordUpper(string sql) {
+        if (sql == null) { return ""; }
+        string first = DbSession.FirstKeywordUpper(sql);
+        if (first.Length == 0) { return ""; }
+        int pos = sql.ToUpper().IndexOf(first, 0);
+        if (pos < 0) { return ""; }
+        int restStart = pos + first.Length;
+        if (restStart >= sql.Length) { return ""; }
+        return DbSession.FirstKeywordUpper(sql.Substring(restStart, sql.Length - restStart));
+    }
+
     public static bool ExpectsResultSet(string sql) {
         string head = DbSession.FirstKeywordUpper(sql);
         return head == "SELECT" || head == "WITH" || head == "SHOW"
             || head == "DESCRIBE" || head == "DESC" || head == "EXPLAIN"
-            || head == "PRAGMA" || head == "VALUES" || head == "TABLE";
+            || head == "PRAGMA" || head == "VALUES" || head == "TABLE"
+            || head == "ZANDB" || head == "KV";
     }
 
     public static bool IsReadOnlySql(string sql) {
         string head = DbSession.FirstKeywordUpper(sql);
+        if (head == "ZANDB") {
+            string sub = DbSession.SecondKeywordUpper(sql);
+            return sub == "STATS" || sub == "STATUS" || sub == "INTEGRITY_CHECK"
+                || sub == "INTEGRITY" || sub == "SEARCH_TEXT" || sub == "VECTOR_SEARCH";
+        }
+        if (head == "KV") {
+            string sub = DbSession.SecondKeywordUpper(sql);
+            return sub == "GET" || sub == "SCAN" || sub == "KEYS";
+        }
         return head == "SELECT" || head == "SHOW" || head == "DESCRIBE"
             || head == "DESC" || head == "EXPLAIN" || head == "PRAGMA" || head == "VALUES";
     }

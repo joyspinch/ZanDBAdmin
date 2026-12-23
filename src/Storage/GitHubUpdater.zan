@@ -1,0 +1,1000 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Zan.AppUpdate;
+using Zan.IO.Compression;
+using Zan.Json;
+using Zan.Net.External;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+// GitHub Releases 单个发布归档条目。
+[ThreadSafe]
+public class GitHubReleaseAsset {
+    public string name = "";
+    public string downloadUrl = "";
+    public long sizeBytes = 0L;
+    public string sha256Digest = "";
+
+    public GitHubReleaseAsset() { }
+}
+
+// GitHub Releases 最新版本检查结果。
+[ThreadSafe]
+public class GitHubReleaseInfo {
+    public bool ok = false;
+    public string error = "";
+    public string currentVersion = "";
+    public string tagName = "";
+    public string remoteVersion = "";
+    public string releaseTitle = "";
+    public string publishedAt = "";
+    public string htmlUrl = "";
+    public string bodyMarkdown = "";
+    public bool hasUpdate = false;
+    public bool isPrerelease = false;
+    public string platformToken = "";
+    public string assetName = "";
+    public string assetUrl = "";
+    public long assetSize = 0L;
+    public string expectedSha256 = "";
+    public string checksumAssetUrl = "";
+    public List<GitHubReleaseAsset> assets = new List<GitHubReleaseAsset>();
+
+    public GitHubReleaseInfo() { }
+}
+
+// 下载、SHA-256 校验并安全解包后的待应用更新快照。
+[ThreadSafe]
+public class GitHubStagedUpdate {
+    public bool ok = false;
+    public string error = "";
+    public string version = "";
+    public string zipPath = "";
+    public string zipSha256 = "";
+    public long zipBytes = 0L;
+    public string extractedDir = "";
+    public string payloadPath = "";
+    public string binaryPath = "";
+    public string binarySha256 = "";
+
+    public GitHubStagedUpdate() { }
+}
+
+// ZanDBAdmin 开源版 GitHub Releases 更新监测与跨平台防篡改自动自更新引擎：
+// 1. 监控 GitHub Releases 最新发布接口（支持 ZANDBADMIN_UPDATE_API_URL 本地回环覆盖测试）；
+// 2. 基于 Zan.AppUpdate.AppUpdater.HasNewVersion 执行严格 SemVer 2.0 版本比对；
+// 3. 流式跟随 302 重定向下载当前平台归档，强制核验字节长度与 SHA-256（来自 SHA256SUMS.txt 或 GitHub asset.digest，不匹配即刻熔断删除）；
+// 4. 基于 Zan.IO.Compression.Zip 安全解包（512 MiB 上限 + 防路径穿越 + CRC32 校验），备份旧版本支持一键回滚；
+// 5. 支持分离式后台自更新（--zan-apply-update）：将更新器复制到工作区外独立运行，等待主窗口进程完全退出后原子替换 .app / .exe 并自动拉起新版本。
+[ThreadSafe]
+public class GitHubUpdater {
+    public const string RepoOwner = "joyspinch";
+    public const string RepoName = "ZanDBAdmin";
+    public const string CurrentVersion = "0.3.0";
+    public const string ApiHost = "api.github.com";
+    public const string WebHost = "github.com";
+    public const string ApplyCliArg = "--zan-apply-update";
+    public const long MaxPackageBytes = 268435456L; // 256 MiB
+
+    public static string DefaultApiUrl() {
+        return "https://" + GitHubUpdater.ApiHost + "/repos/"
+            + GitHubUpdater.RepoOwner + "/" + GitHubUpdater.RepoName + "/releases/latest";
+    }
+
+    public static string DefaultReleasesPageUrl() {
+        return "https://" + GitHubUpdater.WebHost + "/"
+            + GitHubUpdater.RepoOwner + "/" + GitHubUpdater.RepoName + "/releases";
+    }
+
+    public static string ResolveApiUrl(string customUrl) {
+        if (customUrl != null && customUrl.Trim().Length > 0) {
+            return customUrl.Trim();
+        }
+        string? envUrl = Environment.GetEnvironmentVariable("ZANDBADMIN_UPDATE_API_URL");
+        if (envUrl != null && envUrl!.Trim().Length > 0) {
+            return envUrl!.Trim();
+        }
+        return GitHubUpdater.DefaultApiUrl();
+    }
+
+    public static string PlatformToken() {
+        #if MACOS
+        return "macos-arm64";
+        #elif WINDOWS
+        return "win-x64";
+        #else
+        return "linux-x64";
+        #endif
+    }
+
+    public static string NormalizeSemVer(string rawTag) {
+        if (rawTag == null) { return ""; }
+        string s = rawTag.Trim();
+        if (s.Length > 1 && ((s[0] & 255) == 118 || (s[0] & 255) == 86)) {
+            int next = s[1] & 255;
+            if (next >= 48 && next <= 57) {
+                s = s.Substring(1, s.Length - 1);
+            }
+        }
+        return s.Trim();
+    }
+
+    static string ExtractDigestHex64(string rawDigest) {
+        if (rawDigest == null || rawDigest.Length == 0) { return ""; }
+        string s = rawDigest.Trim().ToLower();
+        if (s.StartsWith("sha256:")) {
+            s = s.Substring(7, s.Length - 7).Trim();
+        }
+        return AppUpdater.IsHex(s, 64, 64) ? s : "";
+    }
+
+    public static string ComputeFileSha256(string filePath) {
+        if (filePath == null || filePath.Length == 0 || !File.Exists(filePath)) {
+            return "";
+        }
+        try {
+            long sz = File.GetSize64(filePath);
+            if (sz < 0L || sz > GitHubUpdater.MaxPackageBytes) { return ""; }
+            byte[] bytes = File.ReadAllBytes(filePath);
+            if (bytes == null) { return ""; }
+            return AppUpdater.HashBytes(bytes).ToLower();
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    // 解析标准 SHA256SUMS.txt（兼容 `<64-hex>  <filename>`、`<64-hex> *<filename>` 或单文件单行 `<64-hex>`）。
+    public static string ParseSha256ForAsset(string sumsText, string targetAssetName) {
+        if (sumsText == null || sumsText.Length == 0) { return ""; }
+        string want = targetAssetName != null ? targetAssetName.Trim() : "";
+        List<string> lines = Process.SplitLines(sumsText);
+        string singleHexFallback = "";
+        int hexLineCount = 0;
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length < 64 || (line[0] & 255) == 35) { continue; }
+            string candHex = line.Substring(0, 64).ToLower();
+            if (!AppUpdater.IsHex(candHex, 64, 64)) { continue; }
+            hexLineCount = hexLineCount + 1;
+            singleHexFallback = candHex;
+
+            if (line.Length == 64) { continue; }
+            string rest = line.Substring(64, line.Length - 64).Trim();
+            if (rest.StartsWith("*")) {
+                rest = rest.Substring(1, rest.Length - 1).Trim();
+            }
+            string baseName = Path.GetFileName(rest);
+            if (want.Length > 0 && (rest == want || baseName == want)) {
+                return candHex;
+            }
+        }
+        if (want.Length == 0 && hexLineCount == 1) {
+            return singleHexFallback;
+        }
+        return "";
+    }
+
+    static HttpClient? CreatePolicyHttpClient(ExternalTarget target, int totalTimeoutMs, int streamLimitBytes) {
+        if (target == null) { return null; }
+        HttpClient cli = target.IsTls()
+            ? HttpClient.CreateHttps(target.Host(), target.Port())
+            : new HttpClient(target.Host(), target.Port());
+        ExternalCallPolicy policy = ExternalCallPolicy.Default()
+            .ConnectTimeout(10000)
+            .ReadTimeout(20000)
+            .IdleTimeout(20000)
+            .TotalTimeout(totalTimeoutMs > 0 ? totalTimeoutMs : 60000)
+            .ResponseLimit(8388608)
+            .StreamLimit(streamLimitBytes > 0 ? streamLimitBytes : (int)GitHubUpdater.MaxPackageBytes)
+            .Redirects(5);
+        if (!target.IsTls()) {
+            // 仅对本地回环测试网关放行明文 HTTP；公网更新地址强制走 HTTPS 证书校验
+            policy.AllowLocalHttp();
+        }
+        cli.SetCallPolicy(policy);
+        cli.SetHeader("User-Agent", "ZanDBAdmin/" + GitHubUpdater.CurrentVersion);
+        return cli;
+    }
+
+    // 查询 GitHub Releases 最新版本并匹配当前平台发布包与 SHA-256 校验源。
+    public static async GitHubReleaseInfo CheckLatestAsync(string customApiUrl = "", string currentVerOverride = "") {
+        GitHubReleaseInfo info = new GitHubReleaseInfo();
+        string curVer = (currentVerOverride != null && currentVerOverride.Trim().Length > 0)
+            ? GitHubUpdater.NormalizeSemVer(currentVerOverride)
+            : GitHubUpdater.CurrentVersion;
+        info.currentVersion = curVer;
+        info.platformToken = GitHubUpdater.PlatformToken();
+
+        string apiUrl = GitHubUpdater.ResolveApiUrl(customApiUrl);
+        ExternalTarget? target = ExternalTarget.Parse(apiUrl);
+        if (target == null) {
+            info.error = "无效的更新检查地址: " + apiUrl;
+            return info;
+        }
+        bool isLoopback = target!.Host() == "127.0.0.1" || target!.Host() == "localhost" || target!.Host() == "::1";
+        if (!target!.IsTls() && !isLoopback) {
+            info.error = "安全策略已拒绝非 HTTPS 远程更新源: " + apiUrl;
+            return info;
+        }
+
+        HttpClient? cli = GitHubUpdater.CreatePolicyHttpClient(target!, 20000, 8388608);
+        if (cli == null) {
+            info.error = "无法初始化更新 HTTP 客户端";
+            return info;
+        }
+        cli!.SetHeader("Accept", "application/vnd.github+json");
+
+        HttpResponse? resp = null;
+        try {
+            resp = await cli!.SendAsync("GET", target!.RequestPath(), "");
+        } catch (Exception ex) {
+            info.error = "连接 GitHub Releases 失败: " + ex.Message;
+            cli!.Dispose();
+            return info;
+        }
+        cli!.Dispose();
+
+        if (resp == null) {
+            info.error = "GitHub Releases 未返回响应";
+            return info;
+        }
+        if (resp!.statusCode == 404) {
+            info.ok = true;
+            info.tagName = "v" + curVer;
+            info.remoteVersion = curVer;
+            info.releaseTitle = "仓库暂无已发布的 GitHub Release";
+            info.htmlUrl = GitHubUpdater.DefaultReleasesPageUrl();
+            info.hasUpdate = false;
+            return info;
+        }
+        if (resp!.statusCode == 403 || resp!.statusCode == 429) {
+            info.error = "GitHub API 匿名请求触发频率限制 (HTTP " + Convert.ToString(resp!.statusCode) + ")，请稍后再试";
+            return info;
+        }
+        if (resp!.statusCode < 200 || resp!.statusCode >= 300) {
+            info.error = "GitHub Releases 返回 HTTP " + Convert.ToString(resp!.statusCode);
+            return info;
+        }
+
+        return GitHubUpdater.ParseReleasePayload(resp!.body, curVer, info.platformToken);
+    }
+
+    public static GitHubReleaseInfo CheckLatestSync(string customApiUrl = "", string currentVerOverride = "") {
+        return await GitHubUpdater.CheckLatestAsync(customApiUrl, currentVerOverride);
+    }
+
+    public static GitHubReleaseInfo ParseReleasePayload(string jsonBody, string currentVer, string platToken) {
+        GitHubReleaseInfo info = new GitHubReleaseInfo();
+        info.currentVersion = currentVer != null && currentVer.Length > 0 ? currentVer : GitHubUpdater.CurrentVersion;
+        info.platformToken = platToken != null && platToken.Length > 0 ? platToken : GitHubUpdater.PlatformToken();
+
+        JsonValue? doc = null;
+        try { doc = JsonValue.Parse(jsonBody); } catch (Exception) { doc = null; }
+        if (doc == null || !doc!.IsObject()) {
+            info.error = "无法解析 GitHub Releases JSON 响应";
+            return info;
+        }
+
+        bool isDraft = doc!.Bool("draft", false);
+        info.isPrerelease = doc!.Bool("prerelease", false);
+        info.tagName = doc!.Str("tag_name", "");
+        info.remoteVersion = GitHubUpdater.NormalizeSemVer(info.tagName);
+        info.releaseTitle = doc!.Str("name", info.tagName);
+        info.publishedAt = doc!.Str("published_at", "");
+        info.htmlUrl = doc!.Str("html_url", GitHubUpdater.DefaultReleasesPageUrl());
+        info.bodyMarkdown = doc!.Str("body", "");
+
+        if (info.remoteVersion.Length == 0) {
+            info.error = "GitHub Release 缺少有效的 tag_name 版本号";
+            return info;
+        }
+
+        JsonValue? assetsArr = doc!.Get("assets");
+        if (assetsArr != null && assetsArr!.IsArray()) {
+            string wantSuffix = "-" + info.platformToken.ToLower() + ".zip";
+            for (int i = 0; i < assetsArr!.Count(); i = i + 1) {
+                JsonValue? aObj = assetsArr!.At(i);
+                if (aObj == null || !aObj!.IsObject()) { continue; }
+                GitHubReleaseAsset asset = new GitHubReleaseAsset();
+                asset.name = aObj!.Str("name", "");
+                asset.downloadUrl = aObj!.Str("browser_download_url", "");
+                JsonValue? szVal = aObj!.Get("size");
+                if (szVal != null) {
+                    string szStr = szVal!.AsString("");
+                    if (szStr.Length > 0) {
+                        try { asset.sizeBytes = Convert.ToInt64(szStr); } catch (Exception) { asset.sizeBytes = (long)szVal!.AsInt(0); }
+                    } else {
+                        asset.sizeBytes = (long)szVal!.AsInt(0);
+                    }
+                }
+                asset.sha256Digest = GitHubUpdater.ExtractDigestHex64(aObj!.Str("digest", ""));
+                if (asset.name.Length == 0 || asset.downloadUrl.Length == 0) { continue; }
+                info.assets.Add(asset);
+
+                string lowName = asset.name.ToLower();
+                if (lowName == "sha256sums.txt" || lowName == "sha256sums" || lowName.EndsWith("sha256sums.txt")) {
+                    info.checksumAssetUrl = asset.downloadUrl;
+                } else if (info.assetName.Length == 0 && lowName.EndsWith(wantSuffix)) {
+                    info.assetName = asset.name;
+                    info.assetUrl = asset.downloadUrl;
+                    info.assetSize = asset.sizeBytes;
+                    if (asset.sha256Digest.Length == 64) {
+                        info.expectedSha256 = asset.sha256Digest;
+                    }
+                }
+            }
+
+            if (info.assetName.Length > 0 && info.checksumAssetUrl.Length == 0) {
+                string sidecarLow = (info.assetName + ".sha256").ToLower();
+                for (int i = 0; i < info.assets.Count; i = i + 1) {
+                    if (info.assets[i].name.ToLower() == sidecarLow) {
+                        info.checksumAssetUrl = info.assets[i].downloadUrl;
+                        break;
+                    }
+                }
+            }
+        }
+
+        info.ok = true;
+        info.hasUpdate = !isDraft && AppUpdater.HasNewVersion(info.currentVersion, info.remoteVersion);
+        return info;
+    }
+
+    static async string FetchRemoteChecksumAsync(string checksumUrl, string assetName, out string err) {
+        err = "";
+        if (checksumUrl == null || checksumUrl.Length == 0) { return ""; }
+        ExternalTarget? target = ExternalTarget.Parse(checksumUrl);
+        if (target == null) {
+            err = "无效的 SHA256SUMS 地址";
+            return "";
+        }
+        bool isLoopback = target!.Host() == "127.0.0.1" || target!.Host() == "localhost" || target!.Host() == "::1";
+        if (!target!.IsTls() && !isLoopback) {
+            err = "拒绝通过非 HTTPS 下载 SHA256SUMS 校验文件";
+            return "";
+        }
+        HttpClient? cli = GitHubUpdater.CreatePolicyHttpClient(target!, 20000, 1048576);
+        if (cli == null) {
+            err = "无法创建校验文件下载客户端";
+            return "";
+        }
+        try {
+            HttpResponse resp = await cli!.SendAsync("GET", target!.RequestPath(), "");
+            if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
+                err = "拉取 SHA256SUMS.txt 失败 (HTTP " + Convert.ToString(resp != null ? resp.statusCode : 0) + ")";
+                return "";
+            }
+            string parsed = GitHubUpdater.ParseSha256ForAsset(resp.body, assetName);
+            if (parsed.Length != 64 && resp.body != null && resp.body.Trim().Length >= 64) {
+                string cand = resp.body.Trim().Substring(0, 64).ToLower();
+                if (AppUpdater.IsHex(cand, 64, 64)) { parsed = cand; }
+            }
+            if (parsed.Length != 64) {
+                err = "SHA256SUMS.txt 中未找到归档「" + assetName + "」的 64 位 SHA-256 摘要";
+                return "";
+            }
+            return parsed;
+        } catch (Exception ex) {
+            err = "下载 SHA256SUMS.txt 异常: " + ex.Message;
+            return "";
+        } finally {
+            cli!.Dispose();
+        }
+    }
+
+    // 流式下载平台更新包 -> 强制核验字节数与 SHA-256 -> 安全解包并校验新二进制可执行映像。
+    public static async GitHubStagedUpdate DownloadAndStageAsync(
+            GitHubReleaseInfo info, string stateBaseDir, Action<string>? onProgress) {
+        GitHubStagedUpdate res = new GitHubStagedUpdate();
+        if (info == null || !info.ok) {
+            res.error = "版本信息无效，请先重新检查更新";
+            return res;
+        }
+        if (info.assetUrl.Length == 0 || info.assetName.Length == 0) {
+            res.error = "GitHub Release " + info.tagName + " 未包含当前平台 (" + info.platformToken + ") 的预编译安装包";
+            return res;
+        }
+        if (info.assetSize > GitHubUpdater.MaxPackageBytes) {
+            res.error = "更新包体积超出 256 MiB 安全上限";
+            return res;
+        }
+
+        string baseDir = (stateBaseDir != null && stateBaseDir.Length > 0)
+            ? stateBaseDir
+            : DbAdminDiagnostics.DefaultBaseDir();
+        string safeVer = GitHubUpdater.SanitizeToken(info.remoteVersion);
+        string stageRoot = Path.Combine(Path.Combine(baseDir, "updates"), "v_" + safeVer);
+        if (!Directory.Exists(stageRoot)) {
+            Directory.CreateDirectoryRecursive(stageRoot);
+        }
+
+        // 1. 解析权威 SHA-256 校验值（优先核对 SHA256SUMS.txt，兼顾 GitHub Release asset.digest）
+        string expectedSha = info.expectedSha256;
+        if (info.checksumAssetUrl.Length > 0) {
+            if (onProgress != null) { onProgress("正在拉取 SHA256SUMS.txt 校验清单..."); }
+            string sumErr = "";
+            string fromSums = await GitHubUpdater.FetchRemoteChecksumAsync(info.checksumAssetUrl, info.assetName, out sumErr);
+            if (fromSums.Length != 64) {
+                res.error = sumErr.Length > 0 ? sumErr : "无法获取 SHA256SUMS.txt 权威摘要";
+                return res;
+            }
+            if (expectedSha.Length == 64 && expectedSha.ToLower() != fromSums.ToLower()) {
+                res.error = "安全告警：SHA256SUMS.txt 与 GitHub Asset Digest 摘要不一致，已中止更新";
+                return res;
+            }
+            expectedSha = fromSums.ToLower();
+        }
+        if (!AppUpdater.IsHex(expectedSha, 64, 64)) {
+            res.error = "该 Release 未提供 SHA256SUMS.txt 或 GitHub SHA-256 Digest，安全策略已拒绝未签名/无校验归档";
+            return res;
+        }
+
+        // 2. 流式下载归档至临时 .part 文件（自动跟随 302 跳转至 CDN 存储）
+        ExternalTarget? dlTarget = ExternalTarget.Parse(info.assetUrl);
+        if (dlTarget == null) {
+            res.error = "无效的更新包下载地址: " + info.assetUrl;
+            return res;
+        }
+        bool isLoopback = dlTarget!.Host() == "127.0.0.1" || dlTarget!.Host() == "localhost" || dlTarget!.Host() == "::1";
+        if (!dlTarget!.IsTls() && !isLoopback) {
+            res.error = "安全策略已拒绝非 HTTPS 更新包下载地址";
+            return res;
+        }
+
+        string safeAssetName = Path.GetFileName(info.assetName);
+        string partPath = Path.Combine(stageRoot, safeAssetName + ".part");
+        string progressPath = Path.Combine(stageRoot, safeAssetName + ".progress");
+        string finalZipPath = Path.Combine(stageRoot, safeAssetName);
+        GitHubUpdater.SafeDeleteFile(partPath);
+        GitHubUpdater.SafeDeleteFile(progressPath);
+
+        if (onProgress != null) {
+            onProgress("正在从 GitHub 下载 " + safeAssetName + " ...");
+        }
+
+        HttpClient? dlCli = GitHubUpdater.CreatePolicyHttpClient(dlTarget!, 180000, (int)GitHubUpdater.MaxPackageBytes);
+        if (dlCli == null) {
+            res.error = "无法初始化下载通道";
+            return res;
+        }
+        long written = -1L;
+        string dlErr = "";
+        try {
+            written = await dlCli!.DownloadBinaryToFileAsync(dlTarget!.RequestPath(), partPath, progressPath);
+            if (written < 0L) {
+                GitHubUpdater.SafeDeleteFile(partPath);
+                int rWritten = await dlCli!.DownloadRangeToFileAsync(dlTarget!.RequestPath(), partPath, progressPath);
+                written = (long)rWritten;
+            }
+        } catch (Exception ex) {
+            dlErr = ex.Message;
+            written = -1L;
+        }
+        dlCli!.Dispose();
+        GitHubUpdater.SafeDeleteFile(progressPath);
+
+        if (written <= 0L || !File.Exists(partPath)) {
+            GitHubUpdater.SafeDeleteFile(partPath);
+            res.error = "下载更新包失败" + (dlErr.Length > 0 ? ("：" + dlErr) : "");
+            return res;
+        }
+        long diskSize = File.GetSize64(partPath);
+        if (info.assetSize > 0L && diskSize != info.assetSize) {
+            GitHubUpdater.SafeDeleteFile(partPath);
+            res.error = "更新包字节大小不匹配（预期 " + Convert.ToString(info.assetSize) + " B，实际 " + Convert.ToString(diskSize) + " B）";
+            return res;
+        }
+
+        // 3. 强制 SHA-256 防篡改完整性核验
+        if (onProgress != null) { onProgress("正在执行 SHA-256 完整性校验..."); }
+        string actualSha = GitHubUpdater.ComputeFileSha256(partPath);
+        if (actualSha.Length != 64 || actualSha != expectedSha.ToLower()) {
+            GitHubUpdater.SafeDeleteFile(partPath);
+            res.error = "SHA-256 校验失败（已拦截并销毁可疑归档）：预期 " + expectedSha + "，实际 " + actualSha;
+            return res;
+        }
+
+        GitHubUpdater.SafeDeleteFile(finalZipPath);
+        File.Move(partPath, finalZipPath);
+
+        // 4. 安全解包到干净的 extracted 目录
+        if (onProgress != null) { onProgress("校验通过，正在安全解包更新产物..."); }
+        string extractDir = Path.Combine(stageRoot, "extracted");
+        GitHubUpdater.SafeDeleteDir(extractDir);
+        Directory.CreateDirectoryRecursive(extractDir);
+
+        int entryCount = Zip.ExtractToDirectory(finalZipPath, extractDir);
+        if (entryCount <= 0) {
+            res.error = "解压更新归档失败（ZIP 结构损坏或包含非法越界路径）";
+            return res;
+        }
+
+        // 5. 定位解包后的 .app 或可执行二进制并恢复可执行权限
+        string payloadPath = "";
+        string binPath = "";
+        if (!GitHubUpdater.LocateExtractedPayload(extractDir, out payloadPath, out binPath)) {
+            res.error = "更新归档内未找到有效的 ZanDBAdmin 可执行程序或 .app 包";
+            return res;
+        }
+        #if !WINDOWS
+        File.SetExecutable(binPath, true);
+        #endif
+        string binSha = GitHubUpdater.ComputeFileSha256(binPath);
+        if (binSha.Length != 64) {
+            res.error = "无法读取新版可执行映像哈希";
+            return res;
+        }
+
+        res.ok = true;
+        res.version = info.remoteVersion;
+        res.zipPath = finalZipPath;
+        res.zipSha256 = actualSha;
+        res.zipBytes = diskSize;
+        res.extractedDir = extractDir;
+        res.payloadPath = payloadPath;
+        res.binaryPath = binPath;
+        res.binarySha256 = binSha;
+
+        JsonValue meta = JsonValue.NewObject();
+        meta.PutStr("version", res.version);
+        meta.PutStr("zipPath", res.zipPath);
+        meta.PutStr("zipSha256", res.zipSha256);
+        meta.PutStr("payloadPath", res.payloadPath);
+        meta.PutStr("binaryPath", res.binaryPath);
+        meta.PutStr("binarySha256", res.binarySha256);
+        meta.PutInt("stagedAtMs", DateTime.GetCurrentUnixMilliseconds());
+        ConnectionStore.AtomicWriteAllText(Path.Combine(stageRoot, "staged.json"), JsonSerializer.SerializePretty(meta));
+        return res;
+    }
+
+    public static GitHubStagedUpdate DownloadAndStageSync(
+            GitHubReleaseInfo info, string stateBaseDir, Action<string>? onProgress) {
+        return await GitHubUpdater.DownloadAndStageAsync(info, stateBaseDir, onProgress);
+    }
+
+    public static bool LocateExtractedPayload(string extractDir, out string payloadPath, out string binaryPath) {
+        payloadPath = "";
+        binaryPath = "";
+        if (extractDir == null || extractDir.Length == 0 || !Directory.Exists(extractDir)) {
+            return false;
+        }
+        string directApp = Path.Combine(extractDir, "ZanDBAdmin.app");
+        string directAppBin = Path.Combine(Path.Combine(Path.Combine(directApp, "Contents"), "MacOS"), "ZanDBAdmin");
+        if (Directory.Exists(directApp) && File.Exists(directAppBin)) {
+            payloadPath = directApp;
+            binaryPath = directAppBin;
+            return true;
+        }
+        string directExe = Path.Combine(extractDir, "ZanDBAdmin.exe");
+        if (File.Exists(directExe)) {
+            payloadPath = directExe;
+            binaryPath = directExe;
+            return true;
+        }
+        string directBin = Path.Combine(extractDir, "ZanDBAdmin");
+        if (File.Exists(directBin)) {
+            payloadPath = directBin;
+            binaryPath = directBin;
+            return true;
+        }
+
+        List<string> subDirs = Directory.GetDirectories(extractDir);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            string sub = Path.Combine(extractDir, Path.GetFileName(subDirs[i]));
+            string nestedApp = Path.Combine(sub, "ZanDBAdmin.app");
+            string nestedAppBin = Path.Combine(Path.Combine(Path.Combine(nestedApp, "Contents"), "MacOS"), "ZanDBAdmin");
+            if (Directory.Exists(nestedApp) && File.Exists(nestedAppBin)) {
+                payloadPath = nestedApp;
+                binaryPath = nestedAppBin;
+                return true;
+            }
+            string nestedExe = Path.Combine(sub, "ZanDBAdmin.exe");
+            if (File.Exists(nestedExe)) {
+                payloadPath = nestedExe;
+                binaryPath = nestedExe;
+                return true;
+            }
+            string nestedBin = Path.Combine(sub, "ZanDBAdmin");
+            if (File.Exists(nestedBin)) {
+                payloadPath = nestedBin;
+                binaryPath = nestedBin;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static string ResolveInstallTargetFromProcessPath(string procPath) {
+        if (procPath == null || procPath.Length == 0) { return ""; }
+        string norm = Path.GetFullPath(procPath).Replace("\\", "/");
+        string suffix = ".app/Contents/MacOS/";
+        int idx = norm.IndexOf(suffix, 0);
+        if (idx > 0) {
+            return norm.Substring(0, idx + 4);
+        }
+        return Path.GetFullPath(procPath);
+    }
+
+    public static string ResolveBinaryInsideTarget(string installTarget) {
+        if (installTarget == null || installTarget.Length == 0) { return ""; }
+        if (installTarget.ToLower().EndsWith(".app")) {
+            return Path.Combine(Path.Combine(Path.Combine(installTarget, "Contents"), "MacOS"), "ZanDBAdmin");
+        }
+        return installTarget;
+    }
+
+    public static bool ApplyStagedToTarget(
+            string stagedPayloadPath, string expectedBinSha256,
+            string installTarget, string backupRootDir, out string err) {
+        err = "";
+        if (stagedPayloadPath == null || stagedPayloadPath.Length == 0
+            || (!File.Exists(stagedPayloadPath) && !Directory.Exists(stagedPayloadPath))) {
+            err = "待安装更新源不存在: " + (stagedPayloadPath != null ? stagedPayloadPath : "");
+            return false;
+        }
+        if (installTarget == null || installTarget.Length == 0) {
+            err = "安装目标路径为空";
+            return false;
+        }
+
+        string stagedBin = GitHubUpdater.ResolveBinaryInsideTarget(stagedPayloadPath);
+        if (!File.Exists(stagedBin)) {
+            err = "待安装更新源缺少可执行二进制: " + stagedBin;
+            return false;
+        }
+        if (AppUpdater.IsHex(expectedBinSha256, 64, 64)) {
+            string curStagedSha = GitHubUpdater.ComputeFileSha256(stagedBin);
+            if (curStagedSha != expectedBinSha256.ToLower()) {
+                err = "待安装二进制 SHA-256 二次核验不匹配，已中止替换";
+                return false;
+            }
+        }
+
+        bool isAppBundle = stagedPayloadPath.ToLower().EndsWith(".app") && installTarget.ToLower().EndsWith(".app");
+        GitHubUpdater.SafeDeleteDir(backupRootDir);
+        Directory.CreateDirectoryRecursive(backupRootDir);
+
+        try {
+            if (isAppBundle) {
+                string parentDir = Path.GetDirectoryName(installTarget);
+                if (parentDir == null || parentDir.Length == 0 || !Directory.Exists(parentDir)) {
+                    err = "目标 .app 所在目录不存在或只读: " + installTarget;
+                    return false;
+                }
+                string tempNextApp = installTarget + ".zadm_next";
+                string backupApp = Path.Combine(backupRootDir, "ZanDBAdmin.app");
+                GitHubUpdater.SafeDeleteDir(tempNextApp);
+                GitHubUpdater.CopyDirectoryRecursive(stagedPayloadPath, tempNextApp);
+                string nextBin = GitHubUpdater.ResolveBinaryInsideTarget(tempNextApp);
+                #if !WINDOWS
+                File.SetExecutable(nextBin, true);
+                #endif
+
+                if (Directory.Exists(installTarget)) {
+                    GitHubUpdater.CopyDirectoryRecursive(installTarget, backupApp);
+                    string oldAside = installTarget + ".zadm_old";
+                    GitHubUpdater.SafeDeleteDir(oldAside);
+                    File.Move(installTarget, oldAside);
+                    try {
+                        File.Move(tempNextApp, installTarget);
+                    } catch (Exception swapEx) {
+                        try { File.Move(oldAside, installTarget); } catch (Exception) { }
+                        err = "原子替换 .app 失败（已自动恢复原版本）: " + swapEx.Message;
+                        return false;
+                    }
+                    GitHubUpdater.SafeDeleteDir(oldAside);
+                } else {
+                    File.Move(tempNextApp, installTarget);
+                }
+            } else {
+                string parentDir = Path.GetDirectoryName(installTarget);
+                if (parentDir != null && parentDir.Length > 0 && !Directory.Exists(parentDir)) {
+                    Directory.CreateDirectoryRecursive(parentDir);
+                }
+                string backupBin = Path.Combine(backupRootDir, Path.GetFileName(installTarget));
+                if (File.Exists(installTarget)) {
+                    File.Copy(installTarget, backupBin);
+                }
+                string tempNextBin = installTarget + ".zadm_next";
+                GitHubUpdater.SafeDeleteFile(tempNextBin);
+                File.Copy(stagedBin, tempNextBin);
+                #if !WINDOWS
+                File.SetExecutable(tempNextBin, true);
+                #endif
+
+                string oldAsideBin = installTarget + ".zadm_old";
+                GitHubUpdater.SafeDeleteFile(oldAsideBin);
+                if (File.Exists(installTarget)) {
+                    try {
+                        File.Move(installTarget, oldAsideBin);
+                    } catch (Exception moveOldEx) {
+                        GitHubUpdater.SafeDeleteFile(tempNextBin);
+                        err = "目标可执行文件仍被占用或目录无写权限: " + moveOldEx.Message;
+                        return false;
+                    }
+                }
+                try {
+                    File.Move(tempNextBin, installTarget);
+                } catch (Exception moveNewEx) {
+                    if (File.Exists(oldAsideBin) && !File.Exists(installTarget)) {
+                        try { File.Move(oldAsideBin, installTarget); } catch (Exception) { }
+                    }
+                    err = "写入新版可执行文件失败（已恢复原文件）: " + moveNewEx.Message;
+                    return false;
+                }
+                GitHubUpdater.SafeDeleteFile(oldAsideBin);
+            }
+
+            string installedBin = GitHubUpdater.ResolveBinaryInsideTarget(installTarget);
+            #if !WINDOWS
+            File.SetExecutable(installedBin, true);
+            #endif
+            if (AppUpdater.IsHex(expectedBinSha256, 64, 64)) {
+                string postSha = GitHubUpdater.ComputeFileSha256(installedBin);
+                if (postSha != expectedBinSha256.ToLower()) {
+                    err = "安装后可执行文件 SHA-256 校验不一致";
+                    return false;
+                }
+            }
+
+            JsonValue bkMeta = JsonValue.NewObject();
+            bkMeta.PutStr("installTarget", installTarget);
+            bkMeta.PutBool("isAppBundle", isAppBundle);
+            bkMeta.PutInt("backedUpAtMs", DateTime.GetCurrentUnixMilliseconds());
+            ConnectionStore.AtomicWriteAllText(Path.Combine(backupRootDir, "backup_meta.json"), JsonSerializer.SerializePretty(bkMeta));
+            return true;
+        } catch (Exception ex) {
+            err = "应用更新异常: " + ex.Message;
+            return false;
+        }
+    }
+
+    public static string BackupRootDir(string stateBaseDir) {
+        string baseDir = (stateBaseDir != null && stateBaseDir.Length > 0)
+            ? stateBaseDir
+            : DbAdminDiagnostics.DefaultBaseDir();
+        return Path.Combine(Path.Combine(baseDir, "updates"), "backup_prev");
+    }
+
+    public static bool HasRollbackBackup(string stateBaseDir) {
+        string bkDir = GitHubUpdater.BackupRootDir(stateBaseDir);
+        return File.Exists(Path.Combine(bkDir, "backup_meta.json"));
+    }
+
+    public static bool RollbackLastBackup(string stateBaseDir, out string err) {
+        err = "";
+        string bkDir = GitHubUpdater.BackupRootDir(stateBaseDir);
+        string metaPath = Path.Combine(bkDir, "backup_meta.json");
+        if (!File.Exists(metaPath)) {
+            err = "未找到可回滚的上一版本备份";
+            return false;
+        }
+        try {
+            JsonValue? meta = JsonValue.Parse(File.ReadAllText(metaPath));
+            if (meta == null || !meta!.IsObject()) {
+                err = "备份元数据损坏";
+                return false;
+            }
+            string target = meta!.Str("installTarget", "");
+            bool isApp = meta!.Bool("isAppBundle", false);
+            string bkPayload = isApp
+                ? Path.Combine(bkDir, "ZanDBAdmin.app")
+                : Path.Combine(bkDir, Path.GetFileName(target));
+            if (target.Length == 0 || (!File.Exists(bkPayload) && !Directory.Exists(bkPayload))) {
+                err = "备份映像文件不存在: " + bkPayload;
+                return false;
+            }
+            string scratchBk = Path.Combine(Path.Combine(stateBaseDir, "updates"), "rollback_scratch");
+            bool ok = GitHubUpdater.ApplyStagedToTarget(bkPayload, "", target, scratchBk, out err);
+            GitHubUpdater.SafeDeleteDir(scratchBk);
+            return ok;
+        } catch (Exception ex) {
+            err = "回滚异常: " + ex.Message;
+            return false;
+        }
+    }
+
+    public static bool LaunchDetachedSelfUpdate(
+            GitHubStagedUpdate staged, string stateBaseDir, bool relaunchAfterApply, out string err) {
+        err = "";
+        if (staged == null || !staged.ok || staged.payloadPath.Length == 0) {
+            err = "待应用更新包未就绪";
+            return false;
+        }
+        string selfExe = Environment.ProcessPath;
+        if (selfExe == null || selfExe.Length == 0 || !File.Exists(selfExe)) {
+            err = "无法定位当前运行进程可执行路径";
+            return false;
+        }
+        string installTarget = GitHubUpdater.ResolveInstallTargetFromProcessPath(selfExe);
+        if (staged.payloadPath.ToLower().EndsWith(".app") && !installTarget.ToLower().EndsWith(".app")) {
+            staged.payloadPath = staged.binaryPath;
+        }
+
+        string baseDir = (stateBaseDir != null && stateBaseDir.Length > 0)
+            ? stateBaseDir
+            : DbAdminDiagnostics.DefaultBaseDir();
+        byte[]? rnd = RandomNumberGenerator.GetBytes(8);
+        string tok = (rnd != null && rnd!.Length >= 8) ? Hex.Encode(rnd!, 8) : Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string helperDir = Path.Combine(Path.Combine(baseDir, "updates"), "helper_" + tok);
+        Directory.CreateDirectoryRecursive(helperDir);
+
+        string helperExeName = Path.GetFileName(selfExe);
+        string helperExe = Path.Combine(helperDir, helperExeName);
+        try {
+            File.Copy(selfExe, helperExe);
+            #if !WINDOWS
+            File.SetExecutable(helperExe, true);
+            #endif
+            string selfDir = Path.GetDirectoryName(selfExe);
+            if (selfDir != null && selfDir.Length > 0 && Directory.Exists(selfDir)) {
+                List<string> sibs = Directory.GetFileNames(selfDir);
+                for (int i = 0; i < sibs.Count; i = i + 1) {
+                    string fn = sibs[i];
+                    string low = fn.ToLower();
+                    if (low.EndsWith(".dll") || low.EndsWith(".dylib") || low.EndsWith(".so")) {
+                        File.Copy(Path.Combine(selfDir, fn), Path.Combine(helperDir, fn));
+                    }
+                }
+            }
+        } catch (Exception copyEx) {
+            err = "准备独立更新助手失败: " + copyEx.Message;
+            return false;
+        }
+
+        int selfPid = Environment.ProcessId;
+        string startTok = Process.GetStartToken(selfPid);
+        string relaunchBin = GitHubUpdater.ResolveBinaryInsideTarget(installTarget);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutInt("parentPid", (long)selfPid);
+        req.PutStr("parentStartToken", startTok != null ? startTok : "");
+        req.PutStr("stagedPayloadPath", staged.payloadPath);
+        req.PutStr("expectedBinSha256", staged.binarySha256);
+        req.PutStr("installTarget", installTarget);
+        req.PutStr("backupDir", GitHubUpdater.BackupRootDir(baseDir));
+        req.PutStr("relaunchBin", relaunchBin);
+        req.PutBool("relaunch", relaunchAfterApply);
+
+        string reqPath = Path.Combine(helperDir, "apply_request.json");
+        ConnectionStore.AtomicWriteAllText(reqPath, JsonSerializer.SerializePretty(req));
+
+        List<string> args = new List<string>();
+        args.Add(GitHubUpdater.ApplyCliArg);
+        args.Add(reqPath);
+
+        int code = Process.StartDetachedSafe(helperExe, args);
+        if (code != 0) {
+            err = "启动独立更新进程失败 (code=" + Convert.ToString(code) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    public static bool TryHandleCliArgs(string[]? args, out int exitCode) {
+        exitCode = 0;
+        if (args == null || args!.Length < 2 || args![0] != GitHubUpdater.ApplyCliArg) {
+            return false;
+        }
+        string reqPath = args![1];
+        if (reqPath == null || reqPath.Length == 0 || !File.Exists(reqPath)) {
+            exitCode = 21;
+            return true;
+        }
+        string helperDir = Path.GetDirectoryName(reqPath);
+        string resPath = (helperDir != null && helperDir.Length > 0)
+            ? Path.Combine(helperDir, "apply_result.json")
+            : (reqPath + ".result.json");
+
+        try {
+            JsonValue? req = JsonValue.Parse(File.ReadAllText(reqPath));
+            if (req == null || !req!.IsObject()) {
+                GitHubUpdater.WriteApplyResult(resPath, false, "invalid_request_json");
+                exitCode = 22;
+                return true;
+            }
+            int parentPid = req!.Int("parentPid", 0);
+            string startTok = req!.Str("parentStartToken", "");
+            if (parentPid > 0) {
+                if (!Process.WaitForExitByPid(parentPid, startTok, 30000)) {
+                    GitHubUpdater.WriteApplyResult(resPath, false, "parent_exit_timeout");
+                    exitCode = 23;
+                    return true;
+                }
+            }
+
+            string stagedPayload = req!.Str("stagedPayloadPath", "");
+            string expectedSha = req!.Str("expectedBinSha256", "");
+            string installTarget = req!.Str("installTarget", "");
+            string backupDir = req!.Str("backupDir", "");
+            string relaunchBin = req!.Str("relaunchBin", "");
+            bool relaunch = req!.Bool("relaunch", true);
+
+            string applyErr = "";
+            if (!GitHubUpdater.ApplyStagedToTarget(stagedPayload, expectedSha, installTarget, backupDir, out applyErr)) {
+                GitHubUpdater.WriteApplyResult(resPath, false, applyErr);
+                exitCode = 24;
+                return true;
+            }
+
+            if (relaunch && relaunchBin.Length > 0 && File.Exists(relaunchBin)) {
+                List<string> emptyArgs = new List<string>();
+                Process.StartDetachedSafe(relaunchBin, emptyArgs);
+            }
+            GitHubUpdater.WriteApplyResult(resPath, true, "applied_and_ready");
+            exitCode = 0;
+            return true;
+        } catch (Exception ex) {
+            GitHubUpdater.WriteApplyResult(resPath, false, ex.Message);
+            exitCode = 25;
+            return true;
+        }
+    }
+
+    static void WriteApplyResult(string path, bool ok, string detail) {
+        try {
+            JsonValue r = JsonValue.NewObject();
+            r.PutBool("ok", ok);
+            r.PutStr("detail", detail != null ? detail : "");
+            r.PutInt("timestampMs", DateTime.GetCurrentUnixMilliseconds());
+            ConnectionStore.AtomicWriteAllText(path, JsonSerializer.SerializePretty(r));
+        } catch (Exception) { }
+    }
+
+    static string SanitizeToken(string raw) {
+        if (raw == null || raw.Length == 0) { return "latest"; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.Length && sb.Length < 48; i = i + 1) {
+            int c = raw[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95;
+            if (ok) {
+                byte[] b = new byte[1];
+                b[0] = (byte)c;
+                sb.Append(b.ToStr(0, 1));
+            } else {
+                sb.Append("_");
+            }
+        }
+        return sb.Length > 0 ? sb.ToString() : "latest";
+    }
+
+    public static void CopyDirectoryRecursive(string srcDir, string dstDir) {
+        if (!Directory.Exists(dstDir)) {
+            Directory.CreateDirectoryRecursive(dstDir);
+        }
+        List<string> files = Directory.GetFileNames(srcDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string fn = files[i];
+            string sp = Path.Combine(srcDir, fn);
+            string dp = Path.Combine(dstDir, fn);
+            File.Copy(sp, dp);
+        }
+        List<string> subDirs = Directory.GetDirectories(srcDir);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            string dn = Path.GetFileName(subDirs[i]);
+            if (dn == null || dn.Length == 0 || dn == "." || dn == "..") { continue; }
+            GitHubUpdater.CopyDirectoryRecursive(Path.Combine(srcDir, dn), Path.Combine(dstDir, dn));
+        }
+    }
+
+    static void SafeDeleteFile(string path) {
+        if (path != null && path.Length > 0 && File.Exists(path)) {
+            try { File.Delete(path); } catch (Exception) { }
+        }
+    }
+
+    static void SafeDeleteDir(string dir) {
+        if (dir != null && dir.Length > 0 && Directory.Exists(dir)) {
+            try { Directory.DeleteRecursive(dir); } catch (Exception) { }
+        }
+    }
+}

@@ -4,7 +4,7 @@ using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 商业级界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关、侧栏展开与宽度、上次活跃连接/工作区页签及 1~50000 自定义每页行数，采用原子替换落盘）。
+// 界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关、侧栏展开与宽度、上次活跃连接/工作区页签、1~50000 自定义每页行数及 GitHub 自动检查更新设置，采用原子替换落盘）。
 [ThreadSafe]
 public class UiPrefsStore {
     public string skinName = "obsidian";
@@ -14,6 +14,8 @@ public class UiPrefsStore {
     public int sidebarWidth = 276;
     public string lastConnId = "";
     public int lastWorkspaceTab = 0;
+    public bool autoCheckUpdates = true;
+    public string skippedUpdateVersion = "";
 
     public UiPrefsStore() { }
 
@@ -43,6 +45,9 @@ public class UiPrefsStore {
                 if (wt >= 0 && wt <= 5) {
                     p.lastWorkspaceTab = wt;
                 }
+                p.autoCheckUpdates = doc.Bool("autoCheckUpdates", true);
+                string sk = doc.Str("skippedUpdateVersion", "");
+                if (sk != null) { p.skippedUpdateVersion = sk; }
             }
         } catch (Exception ex) {
             DbAdminDiagnostics.RecordException("load_ui_prefs", ex, false);
@@ -67,6 +72,8 @@ public class UiPrefsStore {
             doc.PutInt("sidebarWidth", (long)clampedSideW);
             doc.PutStr("lastConnId", this.lastConnId != null ? this.lastConnId : "");
             doc.PutInt("lastWorkspaceTab", (long)clampedTab);
+            doc.PutBool("autoCheckUpdates", this.autoCheckUpdates);
+            doc.PutStr("skippedUpdateVersion", this.skippedUpdateVersion != null ? this.skippedUpdateVersion : "");
             ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "ui_prefs.json"), JsonSerializer.SerializePretty(doc));
         } catch (Exception ex) {
             DbAdminDiagnostics.RecordException("save_ui_prefs", ex, false);

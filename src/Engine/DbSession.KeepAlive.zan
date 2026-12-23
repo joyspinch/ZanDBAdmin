@@ -122,6 +122,10 @@ public partial class DbSession {
 
     internal async bool PingSqlConnectionAsync(IDbConnection? conn) {
         if (conn == null || !conn!.IsConnected()) { return false; }
+        ZanDbConnection? zc = conn as ZanDbConnection;
+        if (zc != null) {
+            return await zc!.PingAsync();
+        }
         MySql8Client? mc = conn as MySql8Client;
         if (mc != null) {
             return await mc!.PingAsync();

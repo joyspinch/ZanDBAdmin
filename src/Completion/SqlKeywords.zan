@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace ZanDBAdmin;
 
-// 确定性 SQL 词库：ANSI SQL 关键字 + 各方言专属关键字/函数 + 带精准光标落点 ($0) 的常用模板片段。
+// 确定性 SQL 词库：ANSI SQL 关键字 + 各方言（含 ZanDB 多模 DSL）专属关键字/函数 + 带精准光标落点 ($0) 的常用模板片段。
 public class SqlKeywords {
     public static List<string> AnsiKeywords() {
         List<string> kw = new List<string>();
@@ -42,7 +42,18 @@ public class SqlKeywords {
 
     public static List<string> DialectKeywords(int engine) {
         List<string> kw = new List<string>();
-        if (engine == EngineKind.SQLite) {
+        if (EngineKind.IsZanDb(engine)) {
+            kw.Add("NEAR"); kw.Add("MATCH"); kw.Add("EF_SEARCH");
+            kw.Add("CREATE COLLECTION"); kw.Add("CREATE VECTOR TABLE");
+            kw.Add("CREATE FULLTEXT INDEX"); kw.Add("DIMENSIONS"); kw.Add("METRIC COSINE");
+            kw.Add("METRIC L2"); kw.Add("QUANTIZE TRUE");
+            kw.Add("ZANDB STATS"); kw.Add("ZANDB INTEGRITY_CHECK");
+            kw.Add("ZANDB CHECKPOINT"); kw.Add("ZANDB FLUSH");
+            kw.Add("ZANDB MERGE_SEGMENTS"); kw.Add("ZANDB VACUUM"); kw.Add("ZANDB BACKUP");
+            kw.Add("KV GET"); kw.Add("KV PUT"); kw.Add("KV DEL"); kw.Add("KV SCAN");
+            kw.Add("VARSTR"); kw.Add("FIXEDSTR(64)"); kw.Add("INT32"); kw.Add("INT64");
+            kw.Add("FLOAT32"); kw.Add("FLOAT64"); kw.Add("BOOL"); kw.Add("BLOB");
+        } else if (engine == EngineKind.SQLite) {
             kw.Add("PRAGMA"); kw.Add("AUTOINCREMENT"); kw.Add("WITHOUT ROWID");
             kw.Add("STRICT"); kw.Add("VACUUM"); kw.Add("ATTACH DATABASE");
             kw.Add("ON CONFLICT"); kw.Add("DO NOTHING"); kw.Add("DO UPDATE SET");
@@ -98,7 +109,13 @@ public class SqlKeywords {
         fns.Add(new CompletionItem("LAG()", "LAG($0, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "前一行值", 0));
         fns.Add(new CompletionItem("LEAD()", "LEAD($0, 1) OVER (ORDER BY )", CompletionItem.KindFunction, "后一行值", 0));
 
-        if (engine == EngineKind.SQLite) {
+        if (EngineKind.IsZanDb(engine)) {
+            fns.Add(new CompletionItem("ZANDB STATS", "ZANDB STATS;", CompletionItem.KindFunction, "ZanDB 实时缓存与多模统计", 0));
+            fns.Add(new CompletionItem("ZANDB INTEGRITY_CHECK", "ZANDB INTEGRITY_CHECK;", CompletionItem.KindFunction, "ZanDB 整库物理完整性校验", 0));
+            fns.Add(new CompletionItem("ZANDB CHECKPOINT", "ZANDB CHECKPOINT;", CompletionItem.KindFunction, "ZanDB WAL 检查点刷盘", 0));
+            fns.Add(new CompletionItem("ZANDB MERGE_SEGMENTS", "ZANDB MERGE_SEGMENTS;", CompletionItem.KindFunction, "ZanStore LSM 段归并", 0));
+            fns.Add(new CompletionItem("ZANDB VACUUM", "ZANDB VACUUM \"$0\";", CompletionItem.KindFunction, "紧凑回收 RecordTable 墓碑", 0));
+        } else if (engine == EngineKind.SQLite) {
             fns.Add(new CompletionItem("datetime()", "datetime($0, 'unixepoch')", CompletionItem.KindFunction, "SQLite 时间格式化", 0));
             fns.Add(new CompletionItem("strftime()", "strftime('%Y-%m-%d %H:%M:%S', $0)", CompletionItem.KindFunction, "SQLite 自定义时间格式", 0));
             fns.Add(new CompletionItem("json_extract()", "json_extract($0, '$.')", CompletionItem.KindFunction, "SQLite JSON 取值", 0));
@@ -136,6 +153,13 @@ public class SqlKeywords {
 
     public static List<CompletionItem> Snippets(int engine) {
         List<CompletionItem> s = new List<CompletionItem>();
+        if (EngineKind.IsZanDb(engine)) {
+            s.Add(new CompletionItem("near (HNSW 向量近邻检索)", "SELECT *\nFROM \"$0\"\nNEAR '[0.92, 0.18, 0.05, 0.34]'\nLIMIT 10;", CompletionItem.KindSnippet, "ZanDB HNSW 向量近邻搜索", 0));
+            s.Add(new CompletionItem("match (BM25 全文检索)", "SELECT *\nFROM \"$0\"\nWHERE content MATCH 'ZanDB 多模'\nLIMIT 20;", CompletionItem.KindSnippet, "ZanDB BM25 全文倒排搜索", 0));
+            s.Add(new CompletionItem("kvscan (ZanStore KV 扫描)", "KV SCAN '$0' LIMIT 100;", CompletionItem.KindSnippet, "ZanStore LSM 前缀扫描", 0));
+            s.Add(new CompletionItem("ccol (CREATE COLLECTION)", "CREATE COLLECTION \"$0\";", CompletionItem.KindSnippet, "新建无模式 JSON 文档集合", 0));
+            s.Add(new CompletionItem("cvec (CREATE VECTOR TABLE)", "CREATE VECTOR TABLE \"$0\" (\n  DIMENSIONS 128,\n  METRIC COSINE,\n  QUANTIZE FALSE\n);", CompletionItem.KindSnippet, "新建 HNSW 向量表", 0));
+        }
         if (engine == EngineKind.SqlServer) {
             s.Add(new CompletionItem("top (SELECT TOP 100)", "SELECT TOP 100 *\nFROM $0;", CompletionItem.KindSnippet, "查询前 100 行模板", 0));
         } else {

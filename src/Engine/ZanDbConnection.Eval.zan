@@ -1,0 +1,423 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.ZanDb;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+// ZanDbConnection 写入变更（INSERT / UPDATE / DELETE / TRUNCATE）、多模 DDL（CREATE / ALTER / DROP）
+// 与谓词求值、类型转换、排序辅助分片。
+public partial class ZanDbConnection {
+    internal static int ParsePositiveInt(string s, int fallback) {
+        if (s == null || s.Trim().Length == 0) { return fallback; }
+        try {
+            int v = Convert.ToInt(s.Trim());
+            return v > 0 ? v : fallback;
+        } catch (Exception) {
+            return fallback;
+        }
+    }
+
+    internal static int ParseNonNegInt(string s, int fallback) {
+        if (s == null || s.Trim().Length == 0) { return fallback; }
+        try {
+            int v = Convert.ToInt(s.Trim());
+            return v >= 0 ? v : fallback;
+        } catch (Exception) {
+            return fallback;
+        }
+    }
+
+    internal static int TryExtractSingleIdEq(ZanSelectSpec spec) {
+        if (spec.orGroups.Count != 1) { return -1; }
+        List<ZanWhereAtom> g = spec.orGroups[0];
+        for (int i = 0; i < g.Count; i = i + 1) {
+            if (g[i].col == "_id" && g[i].op == "=" && !g[i].valIsNull) {
+                return ZanDbConnection.ParsePositiveInt(g[i].val, -1);
+            }
+        }
+        return -1;
+    }
+
+    internal static string JsonValToDisplay(JsonValue? v) {
+        if (v == null || v!.IsNull()) { return ""; }
+        if (v!.IsString()) { return v!.AsString(""); }
+        if (v!.IsBool()) { return v!.AsBool(false) ? "true" : "false"; }
+        if (v!.IsInt()) { return Convert.ToString(v!.AsLong(0L)); }
+        if (v!.IsNumber()) { return Convert.ToString(v!.AsDouble(0.0)); }
+        return v!.ToJson();
+    }
+
+    internal static JsonValue SmartParseScalarToJson(string raw, bool isNull) {
+        if (isNull || raw == null) { return JsonValue.NewNull(); }
+        string t = raw.Trim();
+        if (t == "true" || t == "TRUE") { return JsonValue.NewBool(true); }
+        if (t == "false" || t == "FALSE") { return JsonValue.NewBool(false); }
+        if ((t.StartsWith("{") && t.EndsWith("}")) || (t.StartsWith("[") && t.EndsWith("]"))) {
+            try {
+                JsonValue? parsed = JsonValue.Parse(t);
+                if (parsed != null) { return parsed!; }
+            } catch (Exception) { }
+        }
+        bool looksInt = t.Length > 0 && t.Length <= 18;
+        int start = (t.Length > 1 && (t[0] & 255) == 45) ? 1 : 0;
+        if (start >= t.Length) { looksInt = false; }
+        // 避免前导 0 编号（如 "0012"）被误转为数字丢失前导零
+        if (looksInt && t.Length - start > 1 && (t[start] & 255) == 48) {
+            looksInt = false;
+        }
+        for (int i = start; looksInt && i < t.Length; i = i + 1) {
+            int c = t[i] & 255;
+            if (c < 48 || c > 57) { looksInt = false; }
+        }
+        if (looksInt) {
+            try { return JsonValue.NewInt(Convert.ToInt64(t)); } catch (Exception) { }
+        }
+        return JsonValue.NewStr(raw);
+    }
+
+    internal static float[] ParseFloatVectorJson(string raw) {
+        if (raw == null || raw.Trim().Length == 0) {
+            throw new DbException("向量 JSON 不能为空（示例: '[0.12, -0.34, 0.56, 0.78]'）", 1, DbProvider.SQLite);
+        }
+        string txt = raw.Trim();
+        if (!txt.StartsWith("[")) { txt = "[" + txt + "]"; }
+        JsonValue? arr = null;
+        try {
+            arr = JsonValue.Parse(txt);
+        } catch (Exception ex) {
+            throw new DbException("无效的向量 JSON 数组: " + ex.Message, 1, DbProvider.SQLite);
+        }
+        if (arr == null || !arr!.IsArray() || arr!.Count() == 0) {
+            throw new DbException("向量必须是非空数值 JSON 数组", 1, DbProvider.SQLite);
+        }
+        int n = arr!.Count();
+        float[] vec = new float[n];
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue? item = arr!.At(i);
+            if (item == null || !item!.IsNumber()) {
+                throw new DbException("向量第 " + Convert.ToString(i) + " 维不是有效数值", 1, DbProvider.SQLite);
+            }
+            vec[i] = (float)item!.AsDouble(0.0);
+        }
+        return vec;
+    }
+
+    internal static string FormatVectorJson(float[] vec) {
+        if (vec == null || vec.Length == 0) { return "[]"; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("[");
+        for (int i = 0; i < vec.Length; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append(Convert.ToString((double)vec[i]));
+        }
+        sb.Append("]");
+        return sb.ToString();
+    }
+
+    internal static double VectorL2Norm(float[] vec) {
+        if (vec == null) { return 0.0; }
+        double sum = 0.0;
+        for (int i = 0; i < vec.Length; i = i + 1) {
+            double v = (double)vec[i];
+            sum = sum + v * v;
+        }
+        return Math.Sqrt(sum);
+    }
+
+    internal static int ResolveRecordColDataType(RecordSchema schema, string colName) {
+        if (colName == "_id") { return RecordDataType.Int32; }
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            if (schema.columns[i].name == colName) {
+                return schema.columns[i].dataType;
+            }
+        }
+        return RecordDataType.VarStr;
+    }
+
+    internal static string ExtractRecordCellText(RecordRow row, RecordSchema schema, string colName) {
+        if (colName == "_id") {
+            return Convert.ToString(row.id);
+        }
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            RecordColumn col = schema.columns[i];
+            if (col.name != colName) { continue; }
+            if (col.dataType == RecordDataType.Int32) { return Convert.ToString(row.GetInt32(colName)); }
+            if (col.dataType == RecordDataType.Int64) { return Convert.ToString(row.GetInt64(colName)); }
+            if (col.dataType == RecordDataType.Float32) { return Convert.ToString((double)row.GetFloat32(colName)); }
+            if (col.dataType == RecordDataType.Float64) { return Convert.ToString(row.GetFloat64(colName)); }
+            if (col.dataType == RecordDataType.FixedStr) { return row.GetStr(colName); }
+            if (col.dataType == RecordDataType.Bool) { return row.GetBool(colName) ? "true" : "false"; }
+            if (col.dataType == RecordDataType.VarStr) { return row.GetVarStr(colName); }
+            if (col.dataType == RecordDataType.Blob) {
+                byte[] b = row.GetBlob(colName);
+                return (b != null && b.Length > 0) ? Base64.Encode(b) : "";
+            }
+        }
+        return "";
+    }
+
+    internal static void ApplyRecordCellText(RecordRow row, RecordColumn col, string rawVal, bool isNull) {
+        string v = (isNull || rawVal == null) ? "" : rawVal;
+        if (col.dataType == RecordDataType.Int32) {
+            int iv = 0;
+            if (v.Trim().Length > 0) { try { iv = Convert.ToInt(v.Trim()); } catch (Exception) { iv = 0; } }
+            row.SetInt32(col.name, iv);
+        } else if (col.dataType == RecordDataType.Int64) {
+            long lv = 0L;
+            if (v.Trim().Length > 0) { try { lv = Convert.ToInt64(v.Trim()); } catch (Exception) { lv = 0L; } }
+            row.SetInt64(col.name, lv);
+        } else if (col.dataType == RecordDataType.Float32) {
+            double dv = ZanDbConnection.ParseDoubleFast(v);
+            row.SetFloat32(col.name, (float)dv);
+        } else if (col.dataType == RecordDataType.Float64) {
+            row.SetFloat64(col.name, ZanDbConnection.ParseDoubleFast(v));
+        } else if (col.dataType == RecordDataType.FixedStr) {
+            row.SetStr(col.name, v);
+        } else if (col.dataType == RecordDataType.Bool) {
+            string lo = v.Trim().ToLower();
+            bool bv = lo == "1" || lo == "true" || lo == "yes" || lo == "on";
+            row.SetBool(col.name, bv);
+        } else if (col.dataType == RecordDataType.VarStr) {
+            row.SetVarStr(col.name, v);
+        } else if (col.dataType == RecordDataType.Blob) {
+            byte[] bytes = new byte[0];
+            if (v.Length > 0) {
+                try { bytes = Base64.Decode(v); } catch (Exception) { bytes = v.ToBytes(); }
+            }
+            row.SetBlob(col.name, bytes);
+        }
+    }
+
+    static double ParseDoubleFast(string s) {
+        if (s == null || s.Trim().Length == 0) { return 0.0; }
+        try { return Convert.ToDouble(s.Trim()); } catch (Exception) { return 0.0; }
+    }
+
+    // ---- 通用 WHERE 谓词求值（RecordRow / Collection JsonValue / VectorTable / KV） ----
+
+    internal static bool EvalRecordWhere(RecordRow row, RecordSchema schema, List<List<ZanWhereAtom>> orGroups) {
+        if (orGroups == null || orGroups.Count == 0) { return true; }
+        for (int g = 0; g < orGroups.Count; g = g + 1) {
+            List<ZanWhereAtom> grp = orGroups[g];
+            bool allOk = true;
+            for (int i = 0; i < grp.Count; i = i + 1) {
+                ZanWhereAtom a = grp[i];
+                if (a.col == "__impossible__") { allOk = false; break; }
+                int dt = ZanDbConnection.ResolveRecordColDataType(schema, a.col);
+                string cell = ZanDbConnection.ExtractRecordCellText(row, schema, a.col);
+                bool isNum = dt == RecordDataType.Int32 || dt == RecordDataType.Int64
+                    || dt == RecordDataType.Float32 || dt == RecordDataType.Float64;
+                if (!ZanDbConnection.EvalScalarAtom(cell, false, isNum, a)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) { return true; }
+        }
+        return false;
+    }
+
+    internal static bool EvalJsonWhere(JsonValue doc, List<List<ZanWhereAtom>> orGroups) {
+        if (orGroups == null || orGroups.Count == 0) { return true; }
+        for (int g = 0; g < orGroups.Count; g = g + 1) {
+            List<ZanWhereAtom> grp = orGroups[g];
+            bool allOk = true;
+            for (int i = 0; i < grp.Count; i = i + 1) {
+                ZanWhereAtom a = grp[i];
+                if (a.col == "__impossible__") { allOk = false; break; }
+                string cell = "";
+                bool cellNull = false;
+                bool isNum = false;
+                if (a.col == "_doc") {
+                    cell = doc.ToJson();
+                } else {
+                    JsonValue? fv = doc.Get(a.col);
+                    if (fv == null || fv!.IsNull()) {
+                        cellNull = true;
+                    } else {
+                        isNum = fv!.IsNumber();
+                        cell = ZanDbConnection.JsonValToDisplay(fv);
+                    }
+                }
+                if (!ZanDbConnection.EvalScalarAtom(cell, cellNull, isNum, a)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) { return true; }
+        }
+        return false;
+    }
+
+    internal static bool EvalVectorWhere(int id, int dims, float[] vec, List<List<ZanWhereAtom>> orGroups) {
+        if (orGroups == null || orGroups.Count == 0) { return true; }
+        for (int g = 0; g < orGroups.Count; g = g + 1) {
+            List<ZanWhereAtom> grp = orGroups[g];
+            bool allOk = true;
+            for (int i = 0; i < grp.Count; i = i + 1) {
+                ZanWhereAtom a = grp[i];
+                if (a.col == "__impossible__") { allOk = false; break; }
+                string cell = "";
+                bool isNum = false;
+                if (a.col == "_id") { cell = Convert.ToString(id); isNum = true; }
+                else if (a.col == "dimensions") { cell = Convert.ToString(dims); isNum = true; }
+                else if (a.col == "l2_norm") { cell = Convert.ToString(ZanDbConnection.VectorL2Norm(vec)); isNum = true; }
+                else { cell = ZanDbConnection.FormatVectorJson(vec); }
+                if (!ZanDbConnection.EvalScalarAtom(cell, false, isNum, a)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) { return true; }
+        }
+        return false;
+    }
+
+    internal static bool EvalKvWhere(string key, string cat, string val, List<List<ZanWhereAtom>> orGroups) {
+        for (int g = 0; g < orGroups.Count; g = g + 1) {
+            List<ZanWhereAtom> grp = orGroups[g];
+            bool allOk = true;
+            for (int i = 0; i < grp.Count; i = i + 1) {
+                ZanWhereAtom a = grp[i];
+                if (a.col == "__impossible__") { allOk = false; break; }
+                string cell = "";
+                bool isNum = false;
+                if (a.col == "key") { cell = key; }
+                else if (a.col == "category") { cell = cat; }
+                else if (a.col == "bytes") { cell = Convert.ToString(val.Length); isNum = true; }
+                else { cell = val; }
+                if (!ZanDbConnection.EvalScalarAtom(cell, false, isNum, a)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) { return true; }
+        }
+        return false;
+    }
+
+    static bool EvalScalarAtom(string cell, bool cellIsNull, bool isNumeric, ZanWhereAtom a) {
+        if (a.op == "IS NULL") { return cellIsNull; }
+        if (a.op == "IS NOT NULL") { return !cellIsNull; }
+        if (cellIsNull || a.valIsNull) { return false; }
+
+        if (a.op == "IN" || a.op == "NOT IN") {
+            bool found = false;
+            for (int i = 0; i < a.inValues.Count; i = i + 1) {
+                if (ZanDbConnection.CompareScalarValues(cell, a.inValues[i], isNumeric) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            return a.op == "IN" ? found : !found;
+        }
+        if (a.op == "LIKE") {
+            return ZanDbConnection.SqlLikeMatch(cell, a.val, false);
+        }
+        if (a.op == "ILIKE") {
+            return ZanDbConnection.SqlLikeMatch(cell, a.val, true);
+        }
+
+        // Bool 宽松归一化（true == 1, false == 0）
+        if ((cell == "true" || cell == "false") && (a.val == "1" || a.val == "0" || a.val.ToLower() == "true" || a.val.ToLower() == "false")) {
+            bool cb = cell == "true";
+            string vl = a.val.ToLower();
+            bool vb = vl == "true" || vl == "1";
+            if (a.op == "=") { return cb == vb; }
+            if (a.op == "!=") { return cb != vb; }
+        }
+
+        int cmp = ZanDbConnection.CompareScalarValues(cell, a.val, isNumeric);
+        if (a.op == "=") { return cmp == 0; }
+        if (a.op == "!=") { return cmp != 0; }
+        if (a.op == "<") { return cmp < 0; }
+        if (a.op == "<=") { return cmp <= 0; }
+        if (a.op == ">") { return cmp > 0; }
+        if (a.op == ">=") { return cmp >= 0; }
+        return false;
+    }
+
+    internal static int CompareScalarValues(string a, string b, bool numericHint) {
+        if (numericHint) {
+            double da = ZanDbConnection.ParseDoubleFast(a);
+            double db = ZanDbConnection.ParseDoubleFast(b);
+            return da < db ? -1 : (da > db ? 1 : 0);
+        }
+        return String.CompareOrdinal(a, b);
+    }
+
+    static bool SqlLikeMatch(string text, string pattern, bool ignoreCase) {
+        string s = ignoreCase ? text.ToLower() : text;
+        string pat = ignoreCase ? pattern.ToLower() : pattern;
+        int si = 0;
+        int pi = 0;
+        int starIdx = -1;
+        int matchIdx = 0;
+        while (si < s.Length) {
+            if (pi < pat.Length && ((pat[pi] & 255) == 95 || (pat[pi] & 255) == (s[si] & 255))) {
+                si = si + 1;
+                pi = pi + 1;
+            } else if (pi < pat.Length && (pat[pi] & 255) == 37) {
+                starIdx = pi;
+                matchIdx = si;
+                pi = pi + 1;
+            } else if (starIdx >= 0) {
+                pi = starIdx + 1;
+                matchIdx = matchIdx + 1;
+                si = matchIdx;
+            } else {
+                return false;
+            }
+        }
+        while (pi < pat.Length && (pat[pi] & 255) == 37) {
+            pi = pi + 1;
+        }
+        return pi == pat.Length;
+    }
+
+    static void SortRecordRows(List<RecordRow> rows, string colName, int dataType, bool desc) {
+        int n = rows.Count;
+        bool isNum = dataType == RecordDataType.Int32 || dataType == RecordDataType.Int64
+            || dataType == RecordDataType.Float32 || dataType == RecordDataType.Float64;
+        for (int i = 1; i < n; i = i + 1) {
+            RecordRow cur = rows[i];
+            string curKey = ZanDbConnection.ExtractRecordCellText(cur, cur.schema, colName);
+            int j = i - 1;
+            while (j >= 0) {
+                string prevKey = ZanDbConnection.ExtractRecordCellText(rows[j], rows[j].schema, colName);
+                int cmp = ZanDbConnection.CompareScalarValues(prevKey, curKey, isNum);
+                bool move = desc ? (cmp < 0) : (cmp > 0);
+                if (!move) { break; }
+                rows[j + 1] = rows[j];
+                j = j - 1;
+            }
+            rows[j + 1] = cur;
+        }
+    }
+
+    internal static void SortJsonDocs(List<JsonValue> docs, string colName, bool desc) {
+        int n = docs.Count;
+        for (int i = 1; i < n; i = i + 1) {
+            JsonValue cur = docs[i];
+            JsonValue? cv = cur.Get(colName);
+            bool cNum = cv != null && cv!.IsNumber();
+            string ck = ZanDbConnection.JsonValToDisplay(cv);
+            int j = i - 1;
+            while (j >= 0) {
+                JsonValue? pv = docs[j].Get(colName);
+                bool pNum = pv != null && pv!.IsNumber();
+                string pk = ZanDbConnection.JsonValToDisplay(pv);
+                int cmp = ZanDbConnection.CompareScalarValues(pk, ck, cNum && pNum);
+                bool move = desc ? (cmp < 0) : (cmp > 0);
+                if (!move) { break; }
+                docs[j + 1] = docs[j];
+                j = j - 1;
+            }
+            docs[j + 1] = cur;
+        }
+    }
+}

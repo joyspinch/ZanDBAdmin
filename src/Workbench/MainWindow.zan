@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using Zan.Data;
-using Zan.Data.Orm;
 using Zan.Gui;
 using Zan.Gui.DataTable;
 using Zan.Gui.Dialogs;
-using Zan.Gui.Markup.Forms;
 using Zan.Gui.Platform.Common;
+#if ZANDBADMIN_SMOKE
 using Zan.Gui.Testing;
+#endif
 using Zan.Gui.Theme;
 using Zan.Gui.Widget;
 
@@ -54,6 +54,7 @@ public partial class MainWindow {
     int tsToggleInsp = -1;
     int tsMonitor = -1;
     int tsMigrate = -1;
+    int tsUpdate = -1;
     StatusBar? statusBar = null;
 
     // 左侧对象浏览器（支持 Cmd/Ctrl+B 一键折叠释放全宽表格空间）
@@ -268,6 +269,10 @@ public partial class MainWindow {
         DbAdminDiagnostics.MarkHealthy();
         if (this.profiles.Count == 0) {
             this.profiles.Add(SampleDatabase.CreateDefaultProfile(this.store.baseDir));
+            this.profiles.Add(SampleDatabase.CreateZanDbSampleProfile(this.store.baseDir));
+            this.store.SaveConnections(this.profiles);
+        } else if (this.FindProfileById("sample-sqlite-demo") != null && this.FindProfileById("sample-zandb-demo") == null) {
+            this.profiles.Add(SampleDatabase.CreateZanDbSampleProfile(this.store.baseDir));
             this.store.SaveConnections(this.profiles);
         }
         ConnectionProfile startupProfile = this.ResolveStartupProfile();
@@ -279,7 +284,9 @@ public partial class MainWindow {
         this.app!.EnableWindowStatePersistence("ZanDBAdmin");
         this.app!.EnableSkins();
         ThemeSettings.Enable(this.app);
+        #if ZANDBADMIN_SMOKE
         UiDriver.Enable(this.app);
+        #endif
         this.app!.UseKeyRouter(new WorkbenchKeyRouter(this));
         this.app!.Backdrop.SetStaticSkinFx();
         this.app!.SetMaxFps(60.0);
@@ -328,6 +335,7 @@ public partial class MainWindow {
         this.app!.TryPost(() => {
             this.app!.RegisterLoopParticipant(this.app, new MonitorAutoTimer(this));
             this.app!.RegisterLoopParticipant(this.app, new SessionKeepAliveTimer(this));
+            this.StartSilentUpdateCheckIfEnabled();
         });
 
         this.form!.Run();
@@ -380,6 +388,7 @@ public partial class MainWindow {
         this.tsImport = this.mainToolStrip!.Add("导入数据", "upload");
 
         // 标题栏已由 ThemeSettings.Enable(app) 原生提供主题/皮肤切换入口
+        this.tsUpdate = this.mainToolStrip!.AddRight("检查更新", "download");
         this.tsMigrate = this.mainToolStrip!.AddRight("数据迁移", "copy");
         this.tsMonitor = this.mainToolStrip!.AddRight("性能监测", "activity");
 
@@ -408,6 +417,8 @@ public partial class MainWindow {
                 this.ShowWorkspaceTab(3);
             } else if (idx == this.tsMigrate) {
                 this.ShowWorkspaceTab(4);
+            } else if (idx == this.tsUpdate) {
+                this.OpenUpdateCenterDialog(null);
             }
         });
         return this.mainToolStrip!;

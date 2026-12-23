@@ -1,0 +1,302 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// ZanDBAdmin 开源版 GitHub Releases 版本更新中心弹窗：
+// - 实时展示当前版本 (v0.3.0)、GitHub 最新 Release 标签、平台安装包体积、SHA-256 校验源与 Markdown 更新日志；
+// - 支持一键流式下载 -> SHA-256 强完整性核验 -> 安全解包 -> 自动备份旧版、原子替换并重启新版本（若安装目录只读则打开已解包目录）；
+// - 支持一键回滚至上一备份版本，以及持久化配置“启动时自动检查 GitHub 更新”。
+[ThreadSafe]
+public class UpdateDialog {
+    App app;
+    Form? form;
+    WorkbenchTaskQueue workQueue;
+    UiPrefsStore prefs;
+    string stateBaseDir;
+    Action<string>? onStatusChange;
+
+    Modal? modal = null;
+    Label? badgeLabel = null;
+    Label? summaryLabel = null;
+    Label? assetMetaLabel = null;
+    TextArea? notesViewer = null;
+    Label? progressLabel = null;
+    Button? btnCheck = null;
+    Button? btnInstall = null;
+    Button? btnRollback = null;
+    Button? btnOpenGithub = null;
+    Checkbox? chkAutoCheck = null;
+
+    GitHubReleaseInfo? latestInfo = null;
+    bool busy = false;
+
+    public UpdateDialog(
+            App app, Form? form, WorkbenchTaskQueue workQueue,
+            UiPrefsStore prefs, string stateBaseDir, Action<string>? onStatusChange) {
+        this.app = app;
+        this.form = form;
+        this.workQueue = workQueue;
+        this.prefs = prefs;
+        this.stateBaseDir = stateBaseDir != null ? stateBaseDir : DbAdminDiagnostics.DefaultBaseDir();
+        this.onStatusChange = onStatusChange;
+    }
+
+    public void Open(GitHubReleaseInfo? preloaded) {
+        this.latestInfo = preloaded;
+        Modal m = new Modal("版本更新中心 · GitHub Releases (开源 MIT)");
+        m.Actions(new List<Control>());
+        this.modal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-modal-body");
+
+        Flex headRow = Flex.Row().Between().AlignCenter();
+        headRow.AddClass("db-bar");
+        this.badgeLabel = new Label("当前版本 v" + GitHubUpdater.CurrentVersion + " · " + GitHubUpdater.PlatformToken());
+        this.badgeLabel!.AddClass("db-badge");
+
+        this.btnOpenGithub = new Button("打开 GitHub Releases").Ghost().Small();
+        this.btnOpenGithub!.Click.Add(() => {
+            string url = (this.latestInfo != null && this.latestInfo!.htmlUrl.Length > 0)
+                ? this.latestInfo!.htmlUrl
+                : GitHubUpdater.DefaultReleasesPageUrl();
+            if (!Process.OpenUrl(url)) {
+                NativeClipboard.SetText(url);
+                Toast.Show(this.app, "已复制 GitHub Releases 链接: " + url);
+            }
+        });
+        headRow.Add(this.badgeLabel);
+        headRow.Add(this.btnOpenGithub);
+        body.Add(headRow);
+
+        this.summaryLabel = new Label("正在连接 GitHub 仓库 joyspinch/ZanDBAdmin 检查最新发布版本...");
+        this.summaryLabel!.AddClass("db-section-title");
+        this.summaryLabel!.wrap = true;
+        body.Add(this.summaryLabel);
+
+        this.assetMetaLabel = new Label("仓库地址: https://github.com/joyspinch/ZanDBAdmin · 校验策略: SHA-256 强完整性核验");
+        this.assetMetaLabel!.AddClass("db-subtle");
+        this.assetMetaLabel!.wrap = true;
+        body.Add(this.assetMetaLabel);
+
+        Label logHdr = new Label("版本发布说明 (Release Notes)");
+        logHdr.AddClass("db-eyebrow");
+        body.Add(logHdr);
+
+        this.notesViewer = new TextArea("");
+        this.notesViewer!.ReadOnly(true);
+        this.notesViewer!.InlineStyle("min-height: 156px; max-height: 210px; font-family: monospace;");
+        body.Add(this.notesViewer);
+
+        this.chkAutoCheck = new Checkbox("启动 ZanDBAdmin 时后台静默检查 GitHub 新版本");
+        this.chkAutoCheck!.SetChecked(this.prefs != null ? this.prefs.autoCheckUpdates : true);
+        this.chkAutoCheck!.Change.Add(() => {
+            if (this.prefs != null) {
+                this.prefs.autoCheckUpdates = this.chkAutoCheck!.IsChecked();
+                this.prefs.Save(this.stateBaseDir);
+            }
+        });
+        body.Add(this.chkAutoCheck);
+
+        this.progressLabel = new Label("提示：自动更新前会将当前版本备份至本地 updates/backup_prev，随时可一键回滚。");
+        this.progressLabel!.AddClass("db-muted");
+        this.progressLabel!.wrap = true;
+        body.Add(this.progressLabel);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+        this.btnCheck = new Button("重新检查").Secondary().Small();
+        this.btnCheck!.Click.Add(() => { this.RunCheckLatest(); });
+
+        this.btnRollback = new Button("回滚上一版本").Ghost().Small();
+        this.btnRollback!.Disabled.Set(!GitHubUpdater.HasRollbackBackup(this.stateBaseDir));
+        this.btnRollback!.Click.Add(() => { this.RunRollback(); });
+        leftActs.Add(this.btnCheck);
+        leftActs.Add(this.btnRollback);
+
+        Flex rightActs = Flex.Row().AlignCenter();
+        rightActs.AddClass("db-subbar");
+        Button btnClose = new Button("关闭").Ghost();
+        btnClose.Click.Add(() => {
+            if (!this.busy && this.modal != null) {
+                this.modal!.Hide();
+            }
+        });
+        this.btnInstall = new Button("一键下载并自动更新").Primary();
+        this.btnInstall!.Disabled.Set(true);
+        this.btnInstall!.Click.Add(() => { this.RunDownloadAndApply(); });
+        rightActs.Add(btnClose);
+        rightActs.Add(this.btnInstall);
+
+        footer.Add(leftActs);
+        footer.Add(rightActs);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        if (preloaded != null) {
+            this.RenderReleaseInfo(preloaded!);
+        } else {
+            this.RunCheckLatest();
+        }
+    }
+
+    void RenderReleaseInfo(GitHubReleaseInfo info) {
+        this.latestInfo = info;
+        if (!info.ok) {
+            this.summaryLabel!.Text = "检查更新未成功：" + info.error;
+            this.assetMetaLabel!.Text = "您仍可点击右上角「打开 GitHub Releases」手动查看发布页。";
+            this.notesViewer!.SetText("暂时无法获取 GitHub Releases 元数据。\n原因: " + info.error);
+            this.btnInstall!.Disabled.Set(true);
+            this.app.RequestRedraw();
+            return;
+        }
+
+        if (info.hasUpdate) {
+            this.badgeLabel!.Text = "发现新版本 v" + info.remoteVersion + " (当前 v" + info.currentVersion + ")";
+            this.summaryLabel!.Text = info.releaseTitle.Length > 0
+                ? (info.releaseTitle + " (" + info.tagName + ")")
+                : ("新版本 " + info.tagName + " 已发布");
+            string sizeTxt = info.assetSize > 0L ? PerfMonitor.FormatBytes(info.assetSize) : "未知大小";
+            string shaTxt = info.expectedSha256.Length == 64
+                ? ("SHA-256: " + info.expectedSha256.Substring(0, 16) + "...")
+                : (info.checksumAssetUrl.Length > 0 ? "含 SHA256SUMS.txt 权威校验清单" : "缺少 SHA-256 摘要");
+            this.assetMetaLabel!.Text = info.assetName.Length > 0
+                ? ("匹配平台包: " + info.assetName + " (" + sizeTxt + ") · " + shaTxt)
+                : ("当前 Release 暂未上传 " + info.platformToken + " 平台构建包");
+            this.notesViewer!.SetText(info.bodyMarkdown.Length > 0 ? info.bodyMarkdown : ("GitHub Release " + info.tagName));
+            this.btnInstall!.Text = "一键下载并更新至 v" + info.remoteVersion;
+            this.btnInstall!.Disabled.Set(info.assetUrl.Length == 0);
+        } else {
+            this.badgeLabel!.Text = "当前已是最新版本 (v" + info.currentVersion + ")";
+            this.summaryLabel!.Text = "当前运行的 ZanDBAdmin v" + info.currentVersion + " 已是最新正式版本";
+            this.assetMetaLabel!.Text = "远端最新标签: " + (info.tagName.Length > 0 ? info.tagName : ("v" + info.currentVersion))
+                + (info.publishedAt.Length > 0 ? (" · 发布时间 " + info.publishedAt) : "");
+            this.notesViewer!.SetText(info.bodyMarkdown.Length > 0
+                ? info.bodyMarkdown
+                : "无需更新：本地版本已与 GitHub Releases 保持同步。");
+            this.btnInstall!.Text = "已是最新版本";
+            this.btnInstall!.Disabled.Set(true);
+        }
+        this.app.RequestRedraw();
+    }
+
+    void RunCheckLatest() {
+        if (this.busy) { return; }
+        this.busy = true;
+        this.btnCheck!.Disabled.Set(true);
+        this.btnInstall!.Disabled.Set(true);
+        this.summaryLabel!.Text = "正在向 GitHub Releases 查询最新版本信息...";
+        this.progressLabel!.Text = "请求端点: " + GitHubUpdater.ResolveApiUrl("");
+        this.app.RequestRedraw();
+
+        GitHubReleaseInfo? fetched = null;
+        this.workQueue.Submit(this.app, () => {
+            fetched = GitHubUpdater.CheckLatestSync();
+        }, (Exception? ex) => {
+            this.busy = false;
+            this.btnCheck!.Disabled.Set(false);
+            if (ex != null) {
+                GitHubReleaseInfo errInfo = new GitHubReleaseInfo();
+                errInfo.error = ex.Message;
+                this.RenderReleaseInfo(errInfo);
+                this.progressLabel!.Text = "检查失败: " + ex.Message;
+            } else if (fetched != null) {
+                this.RenderReleaseInfo(fetched!);
+                this.progressLabel!.Text = fetched!.ok
+                    ? (fetched!.hasUpdate ? "校验源就绪，点击右下角按钮即可自动下载、校验 SHA-256 并平滑替换升级。" : "检查完成：当前已是最新版本。")
+                    : ("检查未通过: " + fetched!.error);
+                Action<string>? statusCb = this.onStatusChange;
+                if (statusCb != null && fetched!.ok) {
+                    statusCb(fetched!.hasUpdate
+                        ? ("发现 GitHub 新版本 v" + fetched!.remoteVersion)
+                        : ("版本检查完成：当前 v" + GitHubUpdater.CurrentVersion + " 已是最新"));
+                }
+            }
+            this.app.RequestRedraw();
+        });
+    }
+
+    void RunDownloadAndApply() {
+        if (this.busy || this.latestInfo == null || !this.latestInfo!.ok || !this.latestInfo!.hasUpdate) {
+            return;
+        }
+        this.busy = true;
+        this.btnCheck!.Disabled.Set(true);
+        this.btnInstall!.Disabled.Set(true);
+        this.btnRollback!.Disabled.Set(true);
+        GitHubReleaseInfo targetInfo = this.latestInfo!;
+        string baseDir = this.stateBaseDir;
+        this.progressLabel!.Text = "正在下载并校验 " + targetInfo.assetName + " ...";
+        this.app.RequestRedraw();
+
+        GitHubStagedUpdate? staged = null;
+        this.workQueue.Submit(this.app, () => {
+            staged = GitHubUpdater.DownloadAndStageSync(targetInfo, baseDir, (string stepMsg) => {
+                this.app.TryPost(() => {
+                    if (this.progressLabel != null) {
+                        this.progressLabel!.Text = stepMsg;
+                        this.app.RequestRedraw();
+                    }
+                });
+            });
+        }, (Exception? ex) => {
+            if (ex != null || staged == null || !staged!.ok) {
+                this.busy = false;
+                this.btnCheck!.Disabled.Set(false);
+                this.btnInstall!.Disabled.Set(false);
+                this.btnRollback!.Disabled.Set(!GitHubUpdater.HasRollbackBackup(baseDir));
+                string err = ex != null ? ex.Message : (staged != null ? staged!.error : "下载失败");
+                this.progressLabel!.Text = "更新已中止：" + err;
+                Toast.Show(this.app, "更新失败: " + err);
+                this.app.RequestRedraw();
+                return;
+            }
+
+            string launchErr = "";
+            if (GitHubUpdater.LaunchDetachedSelfUpdate(staged!, baseDir, true, out launchErr)) {
+                this.busy = false;
+                this.progressLabel!.Text = "SHA-256 校验与解包完成 (" + staged!.zipSha256.Substring(0, 12)
+                    + "...)，正在退出旧进程并自动切换至 v" + staged!.version + " ...";
+                Toast.Show(this.app, "更新已就绪，正在自动重启至 v" + staged!.version);
+                if (this.modal != null) { this.modal!.Hide(); }
+                // 触发主窗口正常退出，以便保存偏好、关闭数据库会话并交由分离式更新器完成原子替换与重启
+                this.app.TryPost(() => {
+                    Environment.Exit(0);
+                });
+            } else {
+                this.busy = false;
+                this.btnCheck!.Disabled.Set(false);
+                this.btnRollback!.Disabled.Set(!GitHubUpdater.HasRollbackBackup(baseDir));
+                this.progressLabel!.Text = "新版本已通过 SHA-256 校验并解包至：" + staged!.extractedDir
+                    + "（自动替换受阻：" + launchErr + "，已为您打开解包目录）";
+                Process.OpenPath(staged!.extractedDir);
+                this.app.RequestRedraw();
+            }
+        });
+    }
+
+    void RunRollback() {
+        if (this.busy) { return; }
+        string err = "";
+        if (GitHubUpdater.RollbackLastBackup(this.stateBaseDir, out err)) {
+            this.progressLabel!.Text = "已成功恢复至上一备份版本，重启 ZanDBAdmin 后即刻生效。";
+            Toast.Show(this.app, "已回滚至上一备份版本，请重启应用");
+        } else {
+            this.progressLabel!.Text = "回滚失败：" + err;
+            Toast.Show(this.app, "回滚失败: " + err);
+        }
+        this.btnRollback!.Disabled.Set(!GitHubUpdater.HasRollbackBackup(this.stateBaseDir));
+        this.app.RequestRedraw();
+    }
+}

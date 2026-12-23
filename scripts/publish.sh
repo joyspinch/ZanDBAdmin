@@ -10,7 +10,7 @@ if [[ ! -d "$ZAN_LANG_DIR/packages/Zan.Data" ]]; then
   PKG_ARGS=(--pkg-dir "$PKG_DIR")
 fi
 PIPELINE="$ZAN_LANG_DIR/scripts/zan_release_pipeline.py"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.3.0}"
 DIST="$ROOT/dist"
 OPT_FLAG="${OPT_FLAG:--Oz}"
 
@@ -59,6 +59,9 @@ if [[ "$TARGETS" == "check" || "$TARGETS" == "--check-compliance" ]]; then
   exit 0
 fi
 mkdir -p "$DIST"
+if [[ "$TARGETS" == "all" ]]; then
+  rm -f "$DIST"/ZanDBAdmin-v*.zip "$DIST"/ZanDBAdmin-v*.zip.sha256 "$DIST"/SHA256SUMS.txt
+fi
 
 build_macos_arm64() {
   local out_dir="$DIST/ZanDBAdmin-macos-arm64"
@@ -66,17 +69,25 @@ build_macos_arm64() {
   rm -rf "$out_dir"
   mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 
-  echo "[publish] macOS arm64 — ZanDBAdmin.app (${#SOURCES[@]} files)..."
+  echo "[publish] macOS arm64 — ZanDBAdmin.app (${#SOURCES[@]} files, single-file static -Oz whole-program)..."
   "$ZANC" \
     "${SOURCES[@]}" \
     --entry "$ROOT/src/Program.zan" \
     --target macos-arm64 \
+    --link-mode static \
     --auto-stdlib \
     ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     --publish \
     "$OPT_FLAG" \
+    --codegen-units 1 \
+    --runtime-from-source \
     --strip \
     -o "$app_dir/Contents/MacOS/ZanDBAdmin"
+
+  if [[ -f "$app_dir/Contents/MacOS/libsqlite3.dylib" ]]; then
+    echo "[FAIL] Unexpected companion dylib in single-file macOS bundle: libsqlite3.dylib" >&2
+    exit 1
+  fi
 
   cp "$ROOT/assets/ZanDBAdmin.icns" "$app_dir/Contents/Resources/ZanDBAdmin.icns"
   for doc in LICENSE EULA.md PRIVACY.md THIRD_PARTY_NOTICES.md; do
@@ -112,10 +123,6 @@ build_macos_arm64() {
 </plist>
 EOF
 
-  if [[ -f "$app_dir/Contents/MacOS/libsqlite3.dylib" ]]; then
-    install_name_tool -add_rpath "@executable_path" "$app_dir/Contents/MacOS/ZanDBAdmin" 2>/dev/null || true
-  fi
-
   PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/scripts/verify_compliance.py" --stage-dir "$app_dir" --require-staged-legal --quiet
   python3 "$PIPELINE" verify-mac "$app_dir" --arch macos-arm64 --manifest-out "$out_dir/release-manifest.json"
   local sign_args=(--identity "${ZAN_CODESIGN_IDENTITY:--}")
@@ -135,7 +142,7 @@ build_win_x64() {
   local shim_obj
   shim_obj="$(python3 "$PIPELINE" build-win-shim "$ROOT/build")"
 
-  echo "[publish] Windows x64 — ZanDBAdmin.exe (${#SOURCES[@]} files)..."
+  echo "[publish] Windows x64 — ZanDBAdmin.exe (${#SOURCES[@]} files, single-file static -Oz whole-program)..."
   "$ZANC" \
     "${SOURCES[@]}" \
     --entry "$ROOT/src/Program.zan" \
@@ -143,18 +150,26 @@ build_win_x64() {
     --subsystem windows \
     --icon "$ROOT/assets/ZanDBAdmin.ico" \
     --link-obj "$shim_obj" \
+    --link-mode static \
     --auto-stdlib \
     ${PKG_ARGS[@]+"${PKG_ARGS[@]}"} \
     --publish \
     "$OPT_FLAG" \
+    --codegen-units 1 \
+    --runtime-from-source \
     --strip \
     -o "$out_dir/ZanDBAdmin.exe"
+
+  if [[ -f "$out_dir/libsqlite3-0.dll" ]]; then
+    echo "[FAIL] Unexpected companion DLL in single-file Windows bundle: libsqlite3-0.dll" >&2
+    exit 1
+  fi
 
   for doc in LICENSE EULA.md PRIVACY.md THIRD_PARTY_NOTICES.md; do
     cp "$ROOT/$doc" "$out_dir/$doc"
   done
   PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/scripts/verify_compliance.py" --stage-dir "$out_dir" --require-staged-legal --quiet
-  python3 "$PIPELINE" verify-win "$out_dir" --arch win-x64 --manifest-out "$out_dir/release-manifest.json"
+  python3 "$PIPELINE" verify-win "$out_dir" --arch win-x64 --allow-binary ZanDBAdmin.exe --manifest-out "$out_dir/release-manifest.json"
   if [[ -n "${ZAN_WIN_CERT_PFX:-}" || -n "${ZAN_WIN_CERT_THUMBPRINT:-}" ]]; then
     python3 "$PIPELINE" sign-win "$out_dir"
   fi
@@ -169,3 +184,17 @@ fi
 if [[ "$TARGETS" == "win" || "$TARGETS" == "windows" || "$TARGETS" == "all" ]]; then
   build_win_x64
 fi
+
+python3 - "$DIST" "$VERSION" <<'PY'
+import hashlib, pathlib, sys
+dist = pathlib.Path(sys.argv[1])
+ver = sys.argv[2]
+lines = []
+for z in sorted(dist.glob(f"ZanDBAdmin-v{ver}-*.zip")):
+    h = hashlib.sha256(z.read_bytes()).hexdigest()
+    lines.append(f"{h}  {z.name}")
+if lines:
+    out = dist / "SHA256SUMS.txt"
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[publish] Ready: {out} ({len(lines)} checksums)")
+PY
