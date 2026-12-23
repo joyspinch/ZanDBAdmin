@@ -6,7 +6,7 @@ using Zan.Data.Orm;
 namespace ZanDBAdmin;
 
 // 多数据库并发会话管理器：同时保持多个不同引擎的活跃连接，支持无缝切换当前活动库、
-// 库内切换 Schema/Database（MySQL USE / PG search_path / Redis SELECT）与统一释放。
+// 库内按需展开并切换默认 Schema/Database（MySQL USE / PG search_path / Redis SELECT）且不破坏已打开跨库标签页。
 [ThreadSafe]
 public class SessionManager {
     public Dictionary<string, DbSession> sessions = new Dictionary<string, DbSession>();
@@ -79,42 +79,52 @@ public class SessionManager {
         return false;
     }
 
-    // 在同一连接上切换目标数据库/Schema（MySQL USE / PG SET search_path / Redis SELECT / SqlServer USE）。
-    public async bool SwitchDatabaseAsync(DbSession sess, string dbName) {
-        if (sess == null || !sess.IsConnected() || dbName == null || dbName.Length == 0) {
+    // 轻量激活连接内的目标数据库/Schema 并按需加载其对象清单（保留其他已加载库缓存与已打开标签页）。
+    public async bool ActivateDatabaseContextAsync(DbSession sess, string dbName, bool forceReload) {
+        if (sess == null || !sess.IsConnected() || dbName == null || dbName.Trim().Length == 0) {
             return false;
         }
+        string cleanDb = dbName.Trim();
         int kind = sess.profile.engine;
         try {
             if (EngineKind.IsRedis(kind)) {
-                string clean = dbName.StartsWith("db") ? dbName.Substring(2, dbName.Length - 2) : dbName;
-                int idx = Convert.ToInt(clean);
-                bool ok = await sess.redisClient!.SelectAsync(idx);
-                if (ok) {
-                    sess.profile.redisDb = idx;
-                    await SchemaIntrospector.RefreshCatalogAsync(sess);
+                int idx = DbSession.ParseRedisDbIndex(cleanDb);
+                sess.profile.redisDb = idx;
+                return true;
+            }
+            SchemaDbEntry? existing = sess.catalog != null ? sess.catalog.GetDbEntry(cleanDb) : null;
+            if (forceReload || existing == null || !existing!.loaded) {
+                await SchemaIntrospector.LoadDatabaseObjectsAsync(sess, cleanDb);
+            }
+            if (sess.catalog != null) {
+                sess.catalog.SetActiveDatabaseView(cleanDb);
+            }
+            if (!sess.inTransaction && sess.sqlConn != null && sess.sqlConn!.IsConnected()) {
+                if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
+                    if (sess.profile.database != cleanDb) {
+                        string q = Dialect.QuoteIdentifier(sess.ProviderId(), cleanDb);
+                        await sess.sqlConn!.ExecuteAsync("USE " + q, new DbParams());
+                        sess.profile.database = cleanDb;
+                    }
+                } else if (EngineKind.IsPgFamily(kind)) {
+                    string q = Dialect.QuoteIdentifier(sess.ProviderId(), cleanDb);
+                    await sess.sqlConn!.ExecuteAsync("SET search_path TO " + q, new DbParams());
                 }
-                return ok;
             }
-            if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
-                string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
-                await sess.sqlConn!.ExecuteAsync("USE " + q, new DbParams());
-                sess.profile.database = dbName;
-                await SchemaIntrospector.RefreshCatalogAsync(sess);
-                return true;
-            }
-            if (EngineKind.IsPgFamily(kind)) {
-                string q = Dialect.QuoteIdentifier(sess.ProviderId(), dbName);
-                await sess.sqlConn!.ExecuteAsync("SET search_path TO " + q, new DbParams());
-                sess.profile.database = dbName;
-                await SchemaIntrospector.RefreshCatalogAsync(sess);
-                return true;
-            }
-            return false;
+            return true;
         } catch (Exception e) {
             sess.lastError = e.Message;
             return false;
         }
+    }
+
+    public bool ActivateDatabaseContextSync(DbSession sess, string dbName, bool forceReload) {
+        return await this.ActivateDatabaseContextAsync(sess, dbName, forceReload);
+    }
+
+    // 兼容显式整连接切库 API。
+    public async bool SwitchDatabaseAsync(DbSession sess, string dbName) {
+        return await this.ActivateDatabaseContextAsync(sess, dbName, true);
     }
 
     public bool SwitchDatabaseSync(DbSession sess, string dbName) {

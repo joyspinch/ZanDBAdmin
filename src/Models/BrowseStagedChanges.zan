@@ -168,7 +168,8 @@ public class BrowseChangeSet {
         if (baseRes == null || !this.HasChanges()) {
             return "-- 当前无待提交草稿变更";
         }
-        string qTbl = Dialect.QuoteIdentifier(providerId, tableName);
+        string sqlTarget = (meta != null && meta.dbName != null && meta.dbName.Length > 0) ? meta.QualifiedSqlName() : tableName;
+        string qTbl = Dialect.QuoteIdentifier(providerId, sqlTarget);
         List<string> colNames = baseRes.GetColumnNames();
         List<int> keyIndices = BrowseChangeSet.ResolveKeyColumnIndices(meta, colNames);
 

@@ -317,7 +317,8 @@ public partial class MainWindow {
         this.CloseActiveModal();
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || tbl == null || tbl.Length == 0) { return; }
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tbl) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, tbl) : null;
+        string sqlTbl = meta != null ? meta!.QualifiedSqlName() : tbl;
         int prov = sess.ProviderId();
 
         string generated = "";
@@ -327,11 +328,11 @@ public partial class MainWindow {
             }
             List<ColumnMeta> cols = meta != null ? meta.columns : null;
             if (kind == 0) {
-                generated = TableDdlBuilder.BuildSelectTemplate(prov, tbl, cols, 100);
+                generated = TableDdlBuilder.BuildSelectTemplate(prov, sqlTbl, cols, 100);
             } else if (kind == 1) {
-                generated = TableDdlBuilder.BuildInsertTemplate(prov, tbl, cols);
+                generated = TableDdlBuilder.BuildInsertTemplate(prov, sqlTbl, cols);
             } else {
-                generated = TableDdlBuilder.BuildUpdateTemplate(prov, tbl, cols);
+                generated = TableDdlBuilder.BuildUpdateTemplate(prov, sqlTbl, cols);
             }
         }, (Exception ex) => {
             if (ex == null && generated.Length > 0) {
@@ -394,25 +395,32 @@ public partial class MainWindow {
     void ExecuteRenameTable(string oldName, string newName) {
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
-        string ddl = TableDdlBuilder.BuildRenameTable(sess.ProviderId(), oldName, newName);
+        TableMeta? oldMeta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, oldName) : null;
+        string oldSql = oldMeta != null ? oldMeta!.QualifiedSqlName() : oldName;
+        string newSql = (oldMeta != null && oldMeta!.dbName.Length > 0) ? (oldMeta!.dbName + "." + newName) : newName;
+        string curDbSnap = this.activeDbName;
+        string ddl = TableDdlBuilder.BuildRenameTable(sess.ProviderId(), oldSql, newSql);
         string cid = sess.profile.id;
         QueryOutcome? outcome = null;
         this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
             if (outcome != null && outcome.ok) {
                 SchemaIntrospector.RefreshCatalogSync(sess);
+                if (curDbSnap.Length > 0) {
+                    this.sessionMgr.ActivateDatabaseContextSync(sess, curDbSnap, true);
+                }
             }
         }, (Exception ex) => {
             if (ex == null && outcome != null && outcome.ok) {
                 for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
-                    if (this.browseTabs[i].connId == cid && this.browseTabs[i].tableName == oldName) {
+                    if (this.browseTabs[i].connId == cid && this.browseTabs[i].dbName == curDbSnap && this.browseTabs[i].tableName == oldName) {
                         this.browseTabs[i].tableName = newName;
                     }
                 }
                 if (this.activeTableName == oldName) {
                     this.activeTableName = newName;
                     this.structTitle!.Text = "数据表 · " + newName;
-                    TableMeta? nm = sess.catalog != null ? sess.catalog.FindObject(newName) : null;
+                    TableMeta? nm = sess.catalog != null ? sess.catalog.FindObjectInDb(curDbSnap, newName) : null;
                     if (nm != null) { this.LoadAndMountStructureOnly(nm); }
                 }
                 this.RebuildBrowseTabStrip();
@@ -476,9 +484,10 @@ public partial class MainWindow {
     void ExecuteRenameColumn(string tableName, string oldCol, string newCol) {
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
-        string ddl = TableDdlBuilder.BuildRenameColumn(sess.ProviderId(), tableName, oldCol, newCol);
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, tableName) : null;
+        string sqlTbl = meta != null ? meta!.QualifiedSqlName() : tableName;
+        string ddl = TableDdlBuilder.BuildRenameColumn(sess.ProviderId(), sqlTbl, oldCol, newCol);
         QueryOutcome? outcome = null;
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
         this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
             if (outcome != null && outcome.ok && meta != null) {
@@ -529,8 +538,9 @@ public partial class MainWindow {
     void ExecuteDropIndex(string tableName, string indexName) {
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
-        string ddl = TableDdlBuilder.BuildDropIndex(sess.ProviderId(), tableName, indexName);
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tableName) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, tableName) : null;
+        string sqlTbl = meta != null ? meta!.QualifiedSqlName() : tableName;
+        string ddl = TableDdlBuilder.BuildDropIndex(sess.ProviderId(), sqlTbl, indexName);
         QueryOutcome? outcome = null;
         this.workQueue.Submit(this.app!, () => {
             outcome = sess.RunCommandSync(ddl);
@@ -578,7 +588,7 @@ public partial class MainWindow {
         TableDesignerDialog dlg = new TableDesignerDialog(this.app!, this.workQueue, sess, (string okMsg) => {
             Toast.Show(this.app, okMsg);
             this.SetStatus(okMsg);
-            TableMeta? m = sess.catalog.FindObject(targetTbl);
+            TableMeta? m = sess.catalog.FindObjectInDb(this.activeDbName, targetTbl);
             if (m != null) {
                 m.detailLoaded = false;
                 this.LoadAndMountStructureOnly(m);
@@ -601,7 +611,7 @@ public partial class MainWindow {
         TableDesignerDialog dlg = new TableDesignerDialog(this.app!, this.workQueue, sess, (string okMsg) => {
             Toast.Show(this.app, okMsg);
             this.SetStatus(okMsg);
-            TableMeta? m = sess.catalog.FindObject(targetTbl);
+            TableMeta? m = sess.catalog.FindObjectInDb(this.activeDbName, targetTbl);
             if (m != null) {
                 m.detailLoaded = false;
                 this.LoadAndMountStructureOnly(m);
@@ -623,10 +633,12 @@ public partial class MainWindow {
     void ClearTableByName(string tbl) {
         DbSession? sess = this.ActiveSession();
         if (sess == null || tbl.Length == 0) { return; }
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, tbl) : null;
+        string sqlTbl = meta != null ? meta!.QualifiedSqlName() : tbl;
         this.SetStatus("正在清空表 " + tbl + " ...");
         QueryOutcome? outcome = null;
         this.workQueue.Submit(this.app!, () => {
-            outcome = CrudEngine.ClearTableSync(sess, tbl);
+            outcome = CrudEngine.ClearTableSync(sess, sqlTbl);
         }, (Exception ex) => {
             if (ex != null) {
                 this.SetStatus("清空失败: " + ex.Message);
@@ -667,7 +679,10 @@ public partial class MainWindow {
     void DropTableByName(string tbl) {
         DbSession? sess = this.ActiveSession();
         if (sess == null || tbl.Length == 0) { return; }
-        string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), tbl);
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, tbl) : null;
+        string sqlTbl = meta != null ? meta!.QualifiedSqlName() : tbl;
+        string curDbSnap = this.activeDbName;
+        string ddl = TableDdlBuilder.BuildDropTable(sess.ProviderId(), sqlTbl);
         string droppedConnId = sess.profile.id;
         this.SetStatus("正在删除表 " + tbl + " ...");
         QueryOutcome? outcome = null;
@@ -678,7 +693,7 @@ public partial class MainWindow {
                 this.SetStatus("删表失败: " + ex.Message);
             } else if (outcome != null && outcome.ok) {
                 for (int i = this.browseTabs.Count - 1; i >= 0; i = i - 1) {
-                    if (this.browseTabs[i].connId == droppedConnId && this.browseTabs[i].tableName == tbl) {
+                    if (this.browseTabs[i].connId == droppedConnId && this.browseTabs[i].dbName == curDbSnap && this.browseTabs[i].tableName == tbl) {
                         this.ForceCloseBrowseTabAt(i);
                     }
                 }

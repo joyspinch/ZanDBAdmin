@@ -232,6 +232,47 @@ public class SmokePerfMonitorVerify {
             return false;
         }
 
+        // 验证多库实例按库展开目录缓存（SchemaDbEntry）、跨库无冲突标签键、限定表名与自动连接显示名修正
+        ConnectionProfile legacyNew = new ConnectionProfile();
+        legacyNew.engine = EngineKind.MySQL;
+        legacyNew.name = "新建连接";
+        legacyNew.host = "127.0.0.1";
+        legacyNew.port = 3306;
+        legacyNew.database = "duiyuan";
+        if (MainWindow.CleanProfileDisplayName(legacyNew) != "duiyuan@127.0.0.1") {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: CleanProfileDisplayName did not auto-fix '新建连接' to duiyuan@127.0.0.1");
+            return false;
+        }
+
+        SchemaCatalog mcat = new SchemaCatalog();
+        mcat.multiDbTree = true;
+        SchemaDbEntry dbA = mcat.EnsureDbEntry("duiyuan", false);
+        TableMeta tA = new TableMeta("users", "TABLE");
+        dbA.AddTable(tA);
+        dbA.loaded = true;
+        SchemaDbEntry dbB = mcat.EnsureDbEntry("analytics_db", false);
+        TableMeta tB = new TableMeta("users", "TABLE");
+        dbB.AddTable(tB);
+        dbB.loaded = true;
+        mcat.EnsureDbEntry("information_schema", true);
+
+        mcat.SetActiveDatabaseView("duiyuan");
+        BrowseTabModel btA = new BrowseTabModel("c1", "duiyuan@127.0.0.1", "users", false).WithDatabase("duiyuan");
+        BrowseTabModel btB = new BrowseTabModel("c1", "duiyuan@127.0.0.1", "users", false).WithDatabase("analytics_db");
+        if (tA.QualifiedSqlName() != "duiyuan.users" || tB.QualifiedSqlName() != "analytics_db.users"
+            || mcat.FindObjectInDb("analytics_db", "users") != tB
+            || mcat.FindObjectInDb("duiyuan", "users") != tA
+            || btA.TabKey() == btB.TabKey()
+            || btA.TabTitle() != "users @duiyuan"
+            || btB.SqlTargetName() != "analytics_db.users"
+            || !SchemaCatalog.IsSystemDatabase(EngineKind.MySQL, "information_schema")
+            || SchemaCatalog.ShortServerVersion("8.4.3-0ubuntu0.24.04.1") != "8.4.3") {
+            mgr.CloseAll();
+            Console.WriteLine("FAIL: Multi-database object tree catalog or BrowseTabModel cross-DB isolation failed");
+            return false;
+        }
+
         mgr.CloseAll();
         return true;
     }

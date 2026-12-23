@@ -35,6 +35,8 @@ public partial class MainWindow {
     List<HistoryEntry> historyEntries = new List<HistoryEntry>();
     Dictionary<string, bool> treeExpandedState = new Dictionary<string, bool>();
     string selectedProfileId = "";
+    string connectingProfileId = "";
+    string activeDbName = "";
     string activeTableName = "";
     bool activeObjectIsView = false;
 
@@ -52,17 +54,7 @@ public partial class MainWindow {
     int tsMigrate = -1;
     StatusBar? statusBar = null;
 
-    // 左侧对象浏览器与选中连接状态卡
-    Label? connBadge = null;
-    Label? envBadge = null;
-    Label? roBadge = null;
-    Label? serverInfoLabel = null;
-    Button? btnSideConnect = null;
-    Button? btnSideEditConn = null;
-    Button? btnSideDisconnect = null;
-    SelectBox? dbSelect = null;
-    List<string> dbOptions = new List<string>();
-    bool suppressDbSwitch = false;
+    // 左侧对象浏览器（连接 -> 数据库 -> 数据表/视图/Redis 逻辑库，零顶部冗余操作卡防误触）
     Input? treeSearch = null;
     TreeView? objectTree = null;
     List<TreeNode> treeNodes = new List<TreeNode>();
@@ -382,68 +374,7 @@ public partial class MainWindow {
         side.AddClass("db-sidebar");
         side.Grow();
 
-        Panel connCard = Panel.Column();
-        connCard.AddClass("db-conn-card");
-
-        Flex connTop = Flex.Row().Between().AlignCenter();
-        connTop.AddClass("db-min-zero");
-        this.connBadge = new Label("未连接");
-        this.connBadge!.AddClass("db-badge");
-
-        Flex statusPills = Flex.Row().AlignCenter();
-        statusPills.AddClass("db-subbar");
-        this.envBadge = new Label("");
-        this.envBadge!.AddClass("db-env-dev");
-        this.envBadge!.SetShown(false);
-        this.roBadge = new Label("只读");
-        this.roBadge!.AddClass("db-badge-ro");
-        this.roBadge!.SetShown(false);
-        statusPills.Add(this.envBadge);
-        statusPills.Add(this.roBadge);
-
-        connTop.Add(this.connBadge);
-        connTop.Add(statusPills);
-        connCard.Add(connTop);
-
-        this.serverInfoLabel = new Label("点击下方连接查看/切换，双击打开连接");
-        this.serverInfoLabel!.AddClass("db-subtle");
-        this.serverInfoLabel!.wrap = true;
-        connCard.Add(this.serverInfoLabel);
-
-        Flex cardActs = Flex.Row().AlignCenter();
-        cardActs.AddClass("db-subbar");
-        this.btnSideConnect = new Button("连接").Primary().Small();
-        this.btnSideConnect!.AddClass("db-no-shrink");
-        this.btnSideConnect!.SetShown(false);
-        this.btnSideConnect!.Click.Add(() => {
-            ConnectionProfile? tp = this.ResolveTargetProfile();
-            if (tp != null) { this.ConnectProfile(tp); }
-        });
-        this.btnSideEditConn = new Button("连接配置").Ghost().Small();
-        this.btnSideEditConn!.AddClass("db-no-shrink");
-        this.btnSideEditConn!.Click.Add(() => { this.OpenEditTargetConnectionDialog(); });
-        this.btnSideDisconnect = new Button("断开").Ghost().Small();
-        this.btnSideDisconnect!.AddClass("db-no-shrink");
-        this.btnSideDisconnect!.SetShown(false);
-        this.btnSideDisconnect!.Click.Add(() => { this.DisconnectTargetOrActive(); });
-        Button btnSideNewConn = new Button("+ 新建").Ghost().Small();
-        btnSideNewConn.AddClass("db-no-shrink");
-        btnSideNewConn.Click.Add(() => { this.OpenNewConnectionDialog(); });
-
-        cardActs.Add(this.btnSideConnect);
-        cardActs.Add(this.btnSideEditConn);
-        cardActs.Add(this.btnSideDisconnect);
-        cardActs.Add(btnSideNewConn);
-        connCard.Add(cardActs);
-
-        this.dbSelect = SelectBox.FromOptions(new List<string>(), "切换库 / Schema");
-        this.dbSelect!.SetShown(false);
-        this.dbSelect!.Change.Add(() => { this.OnDatabaseSelectChanged(); });
-        connCard.Add(this.dbSelect);
-
-        side.Add(connCard);
-
-        this.treeSearch = new Input("搜索连接 / 表 / 视图 / Key");
+        this.treeSearch = new Input("搜索连接 / 数据库 / 表 / 视图");
         this.treeSearch!.AddClass("db-no-shrink");
         this.treeSearch!.Clearable = true;
         this.treeSearch!.Change.Add(() => { this.RebuildObjectTree(); });
@@ -451,13 +382,13 @@ public partial class MainWindow {
 
         this.objectTree = new TreeView();
         this.objectTree!.AddClass("db-tree");
-        this.objectTree!.EmptyText("无匹配对象");
+        this.objectTree!.EmptyText("无匹配数据库或表对象");
         this.objectTree!.Grow();
         this.objectTree!.OnSelect(() => { this.OnTreeSelected(); });
         this.objectTree!.OnActivate(() => { this.OnTreeActivated(); });
         this.objectTree!.OnContext(() => { this.ShowObjectTreeContextMenu(); });
-        this.objectTree!.OnExpand(() => { this.RecordTreeExpandState(); });
-        this.objectTree!.OnCollapse(() => { this.RecordTreeExpandState(); });
+        this.objectTree!.OnExpand(() => { this.OnTreeExpandChanged(true); });
+        this.objectTree!.OnCollapse(() => { this.OnTreeExpandChanged(false); });
         side.Add(this.objectTree);
 
         return side;
@@ -539,7 +470,21 @@ public partial class MainWindow {
     void SetStatus(string msg) {
         if (this.statusBar != null) {
             this.statusBar!.SetText(0, msg);
-            this.statusBar!.SetText(2, "活跃连接: " + Convert.ToString(this.sessionMgr.ConnectedCount()));
+            string summary = "活跃连接: " + Convert.ToString(this.sessionMgr.ConnectedCount());
+            DbSession? act = this.ActiveSession();
+            if (act != null && act.IsConnected() && act.catalog != null) {
+                if (EngineKind.IsRedis(act.profile.engine)) {
+                    summary = summary + " · " + Convert.ToString(act.catalog.redisDatabaseCount) + " 库";
+                } else {
+                    string dbTag = (act.catalog.multiDbTree && act.catalog.currentDatabase.Length > 0)
+                        ? (act.catalog.currentDatabase + " · ")
+                        : "";
+                    summary = summary + " · " + dbTag
+                        + Convert.ToString(act.catalog.tables.Count) + " 表 · "
+                        + Convert.ToString(act.catalog.views.Count) + " 视图";
+                }
+            }
+            this.statusBar!.SetText(2, summary);
         }
     }
 
@@ -568,7 +513,7 @@ public partial class MainWindow {
         if (trackAsBrowseGrid) {
             DbSession? sess = this.ActiveSession();
             if (sess != null && sess.catalog != null && this.activeTableName.Length > 0) {
-                browseMeta = sess.catalog.FindObject(this.activeTableName);
+                browseMeta = sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName);
             }
         }
 

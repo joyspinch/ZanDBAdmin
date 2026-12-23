@@ -10,9 +10,14 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
-// MainWindow 连接分组管理、精准目标连接上下文、三级扁平对象树与多数据表加载路由：
-// - 分组目录展开态记忆、自动剥离重复引擎后缀防侧栏截断、分组/连接/表/Redis Key 右键菜单与多表标签页加载。
+// MainWindow 左侧对象浏览器（Navicat / DataGrip 风格多库按层展开对象树）：
+// - 默认分组连接直铺顶层（0 级），命名分组折叠管理；
+// - 连接节点始终可单击/双击直接打开并展开；
+// - 多库实例（MySQL / MariaDB / SQL Server / TDengine / 多 Schema PG）按「连接 -> 数据库 -> 各张数据表 / 视图」展开，当前库自动展开，系统库默认折叠置底，按需懒加载任意其他库且绝不关闭已打开标签页；
+// - 单库引擎（SQLite / Firebird / 单 Schema PG）与 Redis（db0..db15）连接展开直达数据表或逻辑库。
 public partial class MainWindow {
+    HashSet<string> loadingDbPayloads = new HashSet<string>();
+
     void RecordTreeExpandState() {
         for (int i = 0; i < this.treeNodes.Count; i = i + 1) {
             TreeNode n = this.treeNodes[i];
@@ -31,22 +36,160 @@ public partial class MainWindow {
         return defaultExpanded;
     }
 
+    static void ParseTableNodePayload(string payload, out string connId, out string dbName, out string tblName) {
+        connId = "";
+        dbName = "";
+        tblName = "";
+        if (payload == null) { return; }
+        int colon = payload.IndexOf(":", 0);
+        if (colon <= 0 || colon + 1 >= payload.Length) { return; }
+        string rest = payload.Substring(colon + 1, payload.Length - colon - 1);
+        int bar1 = rest.IndexOf("|", 0);
+        if (bar1 <= 0) { return; }
+        connId = rest.Substring(0, bar1);
+        string after1 = rest.Substring(bar1 + 1, rest.Length - bar1 - 1);
+        int bar2 = after1.IndexOf("|", 0);
+        if (bar2 >= 0) {
+            dbName = after1.Substring(0, bar2);
+            tblName = after1.Substring(bar2 + 1, after1.Length - bar2 - 1);
+        } else {
+            tblName = after1;
+        }
+    }
+
+    void AppendTableAndViewNodes(
+            ConnectionProfile p, DbSession sess, string dbName,
+            List<TableMeta> tblList, List<TableMeta> viewList,
+            int depth, string q, bool parentMatchesFilter,
+            bool isSelectedConn, ref int restoreSelectedRow) {
+        bool isRedis = EngineKind.IsRedis(p.engine);
+        for (int t = 0; t < tblList.Count; t = t + 1) {
+            TableMeta tm = tblList[t];
+            string tname = tm.name;
+            if (q.Length > 0 && !parentMatchesFilter && tname.ToLower().IndexOf(q, 0) < 0) { continue; }
+            string disp = tname;
+            if (isRedis) {
+                int rdbIdx = DbSession.ParseRedisDbIndex(tname);
+                long kEst = tm.rowCountEstimate >= 0L ? tm.rowCountEstimate : 0L;
+                string curTag = (rdbIdx == sess.profile.redisDb) ? " · 当前" : "";
+                disp = tname + " (" + MainWindow.FormatCompactKeyCount(kEst) + ")" + curTag;
+            } else if (tm.rowCountEstimate >= 0L) {
+                disp = tname + " (" + Convert.ToString(tm.rowCountEstimate) + ")";
+            }
+            TreeNode tn = TreeNode.FileIcon(disp, depth, isRedis ? "database" : "table");
+            if (isRedis) {
+                tn.payload = "rdb:" + p.id + "|" + Convert.ToString(DbSession.ParseRedisDbIndex(tname));
+            } else if (dbName.Length > 0) {
+                tn.payload = "table:" + p.id + "|" + dbName + "|" + tname;
+            } else {
+                tn.payload = "table:" + p.id + "|" + tname;
+            }
+            bool dbMatchesActive = (dbName.Length == 0 || this.activeDbName.Length == 0 || this.activeDbName == dbName);
+            if (isSelectedConn && !this.activeObjectIsView && dbMatchesActive && this.activeTableName == tname) {
+                restoreSelectedRow = this.treeNodes.Count;
+            }
+            this.treeNodes.Add(tn);
+        }
+
+        if (!isRedis) {
+            for (int v = 0; v < viewList.Count; v = v + 1) {
+                string vname = viewList[v].name;
+                if (q.Length > 0 && !parentMatchesFilter && vname.ToLower().IndexOf(q, 0) < 0) { continue; }
+                TreeNode vn = TreeNode.FileIcon(vname + " [视图]", depth, "eye");
+                vn.payload = (dbName.Length > 0)
+                    ? ("view:" + p.id + "|" + dbName + "|" + vname)
+                    : ("view:" + p.id + "|" + vname);
+                bool dbMatchesActive = (dbName.Length == 0 || this.activeDbName.Length == 0 || this.activeDbName == dbName);
+                if (isSelectedConn && this.activeObjectIsView && dbMatchesActive && this.activeTableName == vname) {
+                    restoreSelectedRow = this.treeNodes.Count;
+                }
+                this.treeNodes.Add(vn);
+            }
+        }
+    }
+
+    static bool EntryHasQueryMatch(SchemaDbEntry entry, string q) {
+        if (q.Length == 0) { return true; }
+        if (entry.name.ToLower().IndexOf(q, 0) >= 0) { return true; }
+        if (!entry.loaded) { return false; }
+        for (int i = 0; i < entry.tables.Count; i = i + 1) {
+            if (entry.tables[i].name.ToLower().IndexOf(q, 0) >= 0) { return true; }
+        }
+        for (int i = 0; i < entry.views.Count; i = i + 1) {
+            if (entry.views[i].name.ToLower().IndexOf(q, 0) >= 0) { return true; }
+        }
+        return false;
+    }
+
+    void AppendDatabaseNodeAndChildren(
+            ConnectionProfile p, DbSession sess, SchemaDbEntry entry,
+            int dbDepth, string q, bool connMatchesFilter,
+            bool isSelectedConn, ref int restoreSelectedRow) {
+        string dbName = entry.name;
+        string dbPayload = "db:" + p.id + "|" + dbName;
+        bool isCurDb = (sess.catalog.currentDatabase == dbName);
+        bool isLoading = this.loadingDbPayloads.Contains(dbPayload);
+        bool dbMatchesSelf = q.Length == 0 || connMatchesFilter || dbName.ToLower().IndexOf(q, 0) >= 0;
+
+        bool defaultExp = isCurDb && entry.loaded;
+        bool dbExp = q.Length > 0
+            ? (entry.loaded && MainWindow.EntryHasQueryMatch(entry, q))
+            : this.ResolveNodeExpanded(dbPayload, defaultExp);
+
+        string statSuffix = "";
+        if (isLoading) {
+            statSuffix = " · 加载中...";
+        } else if (entry.loaded) {
+            statSuffix = entry.views.Count > 0
+                ? (" (" + Convert.ToString(entry.tables.Count) + " 表 · " + Convert.ToString(entry.views.Count) + " 视图)")
+                : (" (" + Convert.ToString(entry.tables.Count) + " 表)");
+        }
+        string roMark = (p.readOnly && isCurDb) ? " [只读]" : "";
+        TreeNode dbNode = TreeNode.Dir(dbName + statSuffix + roMark, dbDepth, dbExp);
+        dbNode.icon = "database";
+        dbNode.payload = dbPayload;
+        if (isSelectedConn && this.activeTableName.Length == 0 && this.activeDbName == dbName) {
+            restoreSelectedRow = this.treeNodes.Count;
+        }
+        this.treeNodes.Add(dbNode);
+
+        if (entry.loaded) {
+            int beforeCnt = this.treeNodes.Count;
+            this.AppendTableAndViewNodes(
+                p, sess, dbName, entry.tables, entry.views,
+                dbDepth + 1, q, dbMatchesSelf, isSelectedConn, ref restoreSelectedRow);
+            if (this.treeNodes.Count == beforeCnt && q.Length == 0) {
+                TreeNode emptyLeaf = TreeNode.FileIcon("(暂无数据表 · 右键新建表)", dbDepth + 1, "table");
+                emptyLeaf.payload = "empty:" + p.id + "|" + dbName;
+                this.treeNodes.Add(emptyLeaf);
+            }
+        }
+    }
+
     void RebuildObjectTree() {
         this.RecordTreeExpandState();
         this.treeNodes.Clear();
         string q = this.treeSearch != null ? this.treeSearch!.GetText().Trim().ToLower() : "";
         int restoreSelectedRow = -1;
 
-        List<string> groups = new List<string>();
+        // “默认分组”连接直接放在顶层（0 级），用户自定义分组与“本地示例”按折叠目录呈现。
+        List<string> groupOrder = new List<string>();
+        bool hasDefaultGroup = false;
         for (int i = 0; i < this.profiles.Count; i = i + 1) {
             string g = MainWindow.NormalizeGroupName(this.profiles[i].groupName);
-            if (!groups.Contains(g)) {
-                groups.Add(g);
+            if (g == "默认分组") {
+                hasDefaultGroup = true;
+            } else if (!groupOrder.Contains(g)) {
+                groupOrder.Add(g);
             }
         }
+        if (hasDefaultGroup) {
+            groupOrder.Insert(0, "默认分组");
+        }
 
-        for (int gi = 0; gi < groups.Count; gi = gi + 1) {
-            string gName = groups[gi];
+        for (int gi = 0; gi < groupOrder.Count; gi = gi + 1) {
+            string gName = groupOrder[gi];
+            bool showGroupFolder = (gName != "默认分组");
             List<ConnectionProfile> gProfiles = new List<ConnectionProfile>();
             int gConnected = 0;
             for (int i = 0; i < this.profiles.Count; i = i + 1) {
@@ -57,32 +200,46 @@ public partial class MainWindow {
                 }
             }
 
-            string grpPayload = "grp:" + gName;
-            bool grpExp = q.Length > 0 ? true : this.ResolveNodeExpanded(grpPayload, true);
-            string grpStat = gConnected > 0
-                ? (" (" + Convert.ToString(gConnected) + "/" + Convert.ToString(gProfiles.Count) + " 在线)")
-                : (" (" + Convert.ToString(gProfiles.Count) + ")");
-            TreeNode grpNode = TreeNode.Dir(gName + grpStat, 0, grpExp);
-            grpNode.icon = "folder";
-            grpNode.payload = grpPayload;
-            this.treeNodes.Add(grpNode);
+            int connDepth = 0;
+            if (showGroupFolder) {
+                string grpPayload = "grp:" + gName;
+                bool grpExp = q.Length > 0 ? true : this.ResolveNodeExpanded(grpPayload, true);
+                string grpStat = gConnected > 0
+                    ? (" (" + Convert.ToString(gConnected) + "/" + Convert.ToString(gProfiles.Count) + " 在线)")
+                    : (" (" + Convert.ToString(gProfiles.Count) + ")");
+                TreeNode grpNode = TreeNode.Dir(gName + grpStat, 0, grpExp);
+                grpNode.icon = "folder";
+                grpNode.payload = grpPayload;
+                this.treeNodes.Add(grpNode);
+                connDepth = 1;
+            }
 
             for (int pi = 0; pi < gProfiles.Count; pi = pi + 1) {
                 ConnectionProfile p = gProfiles[pi];
                 DbSession? sess = this.sessionMgr.GetById(p.id);
                 bool isConnected = sess != null && sess.IsConnected();
-                bool isActive = isConnected && this.sessionMgr.activeId == p.id;
+                bool isConnecting = this.connectingProfileId == p.id;
                 bool isSelectedConn = this.selectedProfileId == p.id;
+                string cleanDispName = MainWindow.CleanProfileDisplayName(p);
 
-                bool connMatchesFilter = q.Length == 0 || p.name.ToLower().IndexOf(q, 0) >= 0 || gName.ToLower().IndexOf(q, 0) >= 0;
+                bool connMatchesFilter = q.Length == 0
+                    || cleanDispName.ToLower().IndexOf(q, 0) >= 0
+                    || gName.ToLower().IndexOf(q, 0) >= 0;
                 bool hasChildMatch = false;
                 if (q.Length > 0 && isConnected && sess != null && sess.catalog != null) {
-                    for (int t = 0; t < sess.catalog.tables.Count; t = t + 1) {
-                        if (sess.catalog.tables[t].name.ToLower().IndexOf(q, 0) >= 0) { hasChildMatch = true; break; }
-                    }
-                    if (!hasChildMatch) {
-                        for (int v = 0; v < sess.catalog.views.Count; v = v + 1) {
-                            if (sess.catalog.views[v].name.ToLower().IndexOf(q, 0) >= 0) { hasChildMatch = true; break; }
+                    if (sess.catalog.multiDbTree) {
+                        for (int di = 0; di < sess.catalog.databases.Count; di = di + 1) {
+                            SchemaDbEntry? de = sess.catalog.GetDbEntry(sess.catalog.databases[di]);
+                            if (de != null && MainWindow.EntryHasQueryMatch(de!, q)) { hasChildMatch = true; break; }
+                        }
+                    } else {
+                        for (int t = 0; t < sess.catalog.tables.Count; t = t + 1) {
+                            if (sess.catalog.tables[t].name.ToLower().IndexOf(q, 0) >= 0) { hasChildMatch = true; break; }
+                        }
+                        if (!hasChildMatch) {
+                            for (int v = 0; v < sess.catalog.views.Count; v = v + 1) {
+                                if (sess.catalog.views[v].name.ToLower().IndexOf(q, 0) >= 0) { hasChildMatch = true; break; }
+                            }
                         }
                     }
                 }
@@ -91,58 +248,78 @@ public partial class MainWindow {
                 }
 
                 string connPayload = "conn:" + p.id;
-                bool connExp = q.Length > 0 ? true : (isConnected && this.ResolveNodeExpanded(connPayload, true));
-                string suffix = isActive ? " · 活动" : (isConnected ? " · 在线" : "");
+                bool connExp = q.Length > 0
+                    ? isConnected
+                    : ((isConnected || isConnecting) && this.ResolveNodeExpanded(connPayload, true));
+
+                string suffix = "";
+                if (isConnecting) {
+                    suffix = " · 连接中...";
+                } else if (isConnected && sess != null && sess.catalog != null) {
+                    SchemaCatalog cat = sess.catalog;
+                    if (EngineKind.IsRedis(p.engine)) {
+                        suffix = " · " + Convert.ToString(cat.redisDatabaseCount) + " 库";
+                    } else if (cat.multiDbTree) {
+                        string shortVer = SchemaCatalog.ShortServerVersion(cat.serverVersion);
+                        suffix = shortVer.Length > 0 ? (" · " + shortVer) : " · 在线";
+                    } else {
+                        suffix = " · " + Convert.ToString(cat.tables.Count) + " 表 · " + Convert.ToString(cat.views.Count) + " 视图";
+                    }
+                    if (p.readOnly) { suffix = suffix + " [只读]"; }
+                }
+
                 string envPfx = SqlSafetyGuard.EnvShortPrefix(p.colorTag);
-                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + envPfx + MainWindow.CleanProfileDisplayName(p) + suffix;
-                TreeNode connNode = isConnected
-                    ? TreeNode.Dir(label, 1, connExp)
-                    : TreeNode.FileIcon(label, 1, "database");
+                string label = "[" + EngineKind.ShortBadge(p.engine) + "] " + envPfx + cleanDispName + suffix;
+                TreeNode connNode = TreeNode.Dir(label, connDepth, connExp);
                 connNode.icon = "database";
                 connNode.payload = connPayload;
-                if (isSelectedConn && this.activeTableName.Length == 0) {
+                if (isSelectedConn && this.activeTableName.Length == 0 && this.activeDbName.Length == 0) {
                     restoreSelectedRow = this.treeNodes.Count;
                 }
                 this.treeNodes.Add(connNode);
 
                 if (sess != null && isConnected && sess.catalog != null) {
                     SchemaCatalog cat = sess.catalog;
-                    bool isRedis = EngineKind.IsRedis(p.engine);
-
-                    for (int t = 0; t < cat.tables.Count; t = t + 1) {
-                        TableMeta tm = cat.tables[t];
-                        string tname = tm.name;
-                        if (q.Length > 0 && !connMatchesFilter && tname.ToLower().IndexOf(q, 0) < 0) { continue; }
-                        string disp = tname;
-                        if (isRedis) {
-                            int rdbIdx = DbSession.ParseRedisDbIndex(tname);
-                            long kEst = tm.rowCountEstimate >= 0L ? tm.rowCountEstimate : 0L;
-                            string curTag = (rdbIdx == sess.profile.redisDb) ? " · 当前" : "";
-                            disp = tname + " (" + MainWindow.FormatCompactKeyCount(kEst) + ")" + curTag;
-                        } else if (tm.rowCountEstimate >= 0L) {
-                            disp = tname + " (" + Convert.ToString(tm.rowCountEstimate) + ")";
-                        }
-                        TreeNode tn = TreeNode.FileIcon(disp, 2, isRedis ? "database" : "table");
-                        tn.payload = isRedis
-                            ? ("rdb:" + p.id + "|" + Convert.ToString(DbSession.ParseRedisDbIndex(tname)))
-                            : ("table:" + p.id + "|" + tname);
-                        if (isSelectedConn && !this.activeObjectIsView && this.activeTableName == tname) {
-                            restoreSelectedRow = this.treeNodes.Count;
-                        }
-                        this.treeNodes.Add(tn);
-                    }
-
-                    if (!isRedis) {
-                        for (int v = 0; v < cat.views.Count; v = v + 1) {
-                            string vname = cat.views[v].name;
-                            if (q.Length > 0 && !connMatchesFilter && vname.ToLower().IndexOf(q, 0) < 0) { continue; }
-                            TreeNode vn = TreeNode.FileIcon(vname + " [视图]", 2, "eye");
-                            vn.payload = "view:" + p.id + "|" + vname;
-                            if (isSelectedConn && this.activeObjectIsView && this.activeTableName == vname) {
-                                restoreSelectedRow = this.treeNodes.Count;
+                    if (cat.multiDbTree && !EngineKind.IsRedis(p.engine)) {
+                        List<SchemaDbEntry> userEntries = new List<SchemaDbEntry>();
+                        List<SchemaDbEntry> sysEntries = new List<SchemaDbEntry>();
+                        for (int di = 0; di < cat.databases.Count; di = di + 1) {
+                            string dn = cat.databases[di];
+                            SchemaDbEntry entry = cat.EnsureDbEntry(dn, SchemaCatalog.IsSystemDatabase(p.engine, dn));
+                            if (q.Length > 0 && !connMatchesFilter && !MainWindow.EntryHasQueryMatch(entry, q)) {
+                                continue;
                             }
-                            this.treeNodes.Add(vn);
+                            if (entry.isSystem && cat.currentDatabase != dn) {
+                                sysEntries.Add(entry);
+                            } else {
+                                userEntries.Add(entry);
+                            }
                         }
+
+                        for (int ui = 0; ui < userEntries.Count; ui = ui + 1) {
+                            this.AppendDatabaseNodeAndChildren(
+                                p, sess, userEntries[ui], connDepth + 1,
+                                q, connMatchesFilter, isSelectedConn, ref restoreSelectedRow);
+                        }
+
+                        if (sysEntries.Count > 0) {
+                            string sysPayload = "sysdbs:" + p.id;
+                            bool sysExp = q.Length > 0 ? true : this.ResolveNodeExpanded(sysPayload, false);
+                            TreeNode sysDir = TreeNode.Dir("系统库 (" + Convert.ToString(sysEntries.Count) + ")", connDepth + 1, sysExp);
+                            sysDir.icon = "folder";
+                            sysDir.payload = sysPayload;
+                            this.treeNodes.Add(sysDir);
+
+                            for (int si = 0; si < sysEntries.Count; si = si + 1) {
+                                this.AppendDatabaseNodeAndChildren(
+                                    p, sess, sysEntries[si], connDepth + 2,
+                                    q, connMatchesFilter, isSelectedConn, ref restoreSelectedRow);
+                            }
+                        }
+                    } else {
+                        this.AppendTableAndViewNodes(
+                            p, sess, "", cat.tables, cat.views,
+                            connDepth + 1, q, connMatchesFilter, isSelectedConn, ref restoreSelectedRow);
                     }
                 }
             }
@@ -151,8 +328,106 @@ public partial class MainWindow {
         this.objectTree!.ItemsSource = this.treeNodes;
         if (restoreSelectedRow >= 0 && restoreSelectedRow < this.treeNodes.Count) {
             this.objectTree!.Value.Set(restoreSelectedRow);
+        } else if (this.browseTabs.Count == 0 && this.activeTableName.Length == 0) {
+            // 不锁定表节点选中态，确保关闭最后一个标签页后再次单击原表可立即重开
         }
         this.app!.RequestRedraw();
+    }
+
+    // 处理目录节点展开/折叠：
+    // - 单击未连接的连接节点展开箭头：立即后台建立连接并展开库表；
+    // - 单击尚未加载对象的数据库节点（如 MySQL 实例上的其他库）：立即后台懒加载该库的数据表并在原地展开，不关闭任何已有标签页。
+    void OnTreeExpandChanged(bool expanded) {
+        this.RecordTreeExpandState();
+        if (this.objectTree == null) { return; }
+        int row = this.objectTree!.ContextRow();
+        if (row < 0 || row >= this.treeNodes.Count) {
+            row = this.objectTree!.SelectedIndex();
+        }
+        if (row < 0 || row >= this.treeNodes.Count) { return; }
+        string payload = this.treeNodes[row].payload;
+        if (payload == null || payload.Length == 0) { return; }
+
+        if (payload.StartsWith("conn:")) {
+            string cid = payload.Substring(5, payload.Length - 5);
+            this.selectedProfileId = cid;
+            if (this.connectingProfileId == cid) {
+                this.treeExpandedState[payload] = true;
+                return;
+            }
+            if (expanded && !this.sessionMgr.IsConnected(cid)) {
+                ConnectionProfile? p = this.FindProfileById(cid);
+                if (p != null) {
+                    this.ConnectProfile(p);
+                }
+            }
+            return;
+        }
+
+        if (payload.StartsWith("db:") && expanded) {
+            string rest = payload.Substring(3, payload.Length - 3);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                string dbName = rest.Substring(bar + 1, rest.Length - bar - 1);
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            }
+        }
+    }
+
+    void ActivateAndLoadDatabaseInTree(string connId, string dbName, bool forceReload) {
+        DbSession? sess = this.sessionMgr.GetById(connId);
+        if (sess == null || !sess.IsConnected() || dbName.Length == 0) { return; }
+        this.selectedProfileId = connId;
+        this.activeDbName = dbName;
+        if (this.sessionMgr.activeId != connId) {
+            this.sessionMgr.SetActive(connId);
+        }
+        string dbPayload = "db:" + connId + "|" + dbName;
+        this.treeExpandedState[dbPayload] = true;
+
+        SchemaDbEntry? existing = sess.catalog != null ? sess.catalog.GetDbEntry(dbName) : null;
+        if (!forceReload && existing != null && existing!.loaded) {
+            sess.catalog.SetActiveDatabaseView(dbName);
+            this.SyncActiveSessionHeader();
+            this.UpdateEditorDefaultHint();
+            this.RefreshCompletions();
+            this.SetStatus("当前数据库：" + dbName + " · " + Convert.ToString(existing!.tables.Count)
+                + " 表 · " + Convert.ToString(existing!.views.Count) + " 视图");
+            DbSession sessQuiet = sess;
+            this.workQueue.Submit(this.app!, () => {
+                this.sessionMgr.ActivateDatabaseContextSync(sessQuiet, dbName, false);
+            }, (Exception? qex) => { });
+            return;
+        }
+
+        if (this.loadingDbPayloads.Contains(dbPayload)) { return; }
+        this.loadingDbPayloads.Add(dbPayload);
+        this.SetStatus("正在加载数据库「" + dbName + "」的数据表...");
+        this.RebuildObjectTree();
+
+        DbSession sessSnap = sess;
+        bool ok = false;
+        this.workQueue.Submit(this.app!, () => {
+            ok = this.sessionMgr.ActivateDatabaseContextSync(sessSnap, dbName, true);
+        }, (Exception? ex) => {
+            this.loadingDbPayloads.Remove(dbPayload);
+            if (ex != null || !ok) {
+                string err = ex != null ? ex.Message : sessSnap.lastError;
+                this.SetStatus("加载库「" + dbName + "」失败: " + err);
+                Toast.Show(this.app, "加载库失败: " + err);
+            } else {
+                SchemaDbEntry? loadedEntry = sessSnap.catalog.GetDbEntry(dbName);
+                int tCnt = loadedEntry != null ? loadedEntry!.tables.Count : 0;
+                int vCnt = loadedEntry != null ? loadedEntry!.views.Count : 0;
+                this.SetStatus("已展开数据库「" + dbName + "」· " + Convert.ToString(tCnt) + " 表 · " + Convert.ToString(vCnt) + " 视图");
+                this.SyncActiveSessionHeader();
+                this.UpdateEditorDefaultHint();
+                this.RefreshCompletions();
+            }
+            this.RebuildObjectTree();
+            this.app!.RequestRedraw();
+        });
     }
 
     // ---- 对象浏览器右键上下文菜单 ----
@@ -198,10 +473,14 @@ public partial class MainWindow {
                     Toast.Show(this.app, "已复制连接 URL（不含密码）");
                 }
             });
-            cm.AddItem("移动到其他分组...", () => { this.OpenMoveProfileGroupDialog(connId); });
+            cm.AddItem("设置所属分组...", () => { this.OpenMoveProfileGroupDialog(connId); });
             if (isConn) {
                 ConnectionProfile? connProf = this.FindProfileById(connId);
                 bool connIsRedis = connProf != null && EngineKind.IsRedis(connProf.engine);
+                bool canCreateDb = connProf != null && (EngineKind.IsMySqlFamily(connProf.engine)
+                    || EngineKind.IsPgFamily(connProf.engine)
+                    || connProf.engine == EngineKind.SqlServer
+                    || connProf.engine == EngineKind.TDengine);
                 cm.AddSeparator();
                 cm.AddItem("新建查询\tCmd+T", () => {
                     this.ActivateConnectionSilent(connId);
@@ -213,6 +492,12 @@ public partial class MainWindow {
                         this.OpenCreateRedisKeyDialog(connId);
                     });
                 } else {
+                    if (canCreateDb) {
+                        string createWord = (connProf != null && EngineKind.IsPgFamily(connProf.engine)) ? "+ 新建 Schema..." : "+ 新建数据库...";
+                        cm.AddItem(createWord, () => {
+                            this.OpenCreateDatabaseDialog(connId);
+                        });
+                    }
                     cm.AddItem("新建数据表...", () => {
                         this.ActivateConnectionSilent(connId);
                         this.OpenCreateTableDialog();
@@ -227,7 +512,7 @@ public partial class MainWindow {
                         this.OpenSqlScriptFileNative();
                     });
                 }
-                cm.AddItem("刷新元数据\tCmd+R", () => {
+                cm.AddItem("刷新连接元数据\tCmd+R", () => {
                     this.ActivateConnectionSilent(connId);
                     this.RefreshActiveSchema();
                 });
@@ -240,49 +525,85 @@ public partial class MainWindow {
             return;
         }
 
-        if (payload.StartsWith("table:") || payload.StartsWith("view:")) {
-            bool isView = payload.StartsWith("view:");
+        if (payload.StartsWith("db:") || payload.StartsWith("empty:")) {
             int colon = payload.IndexOf(":", 0);
             string rest = payload.Substring(colon + 1, payload.Length - colon - 1);
             int bar = rest.IndexOf("|", 0);
             if (bar <= 0) { return; }
             string connId = rest.Substring(0, bar);
-            string tblName = rest.Substring(bar + 1, rest.Length - bar - 1);
+            string dbName = rest.Substring(bar + 1, rest.Length - bar - 1);
+
+            cm.AddItem("展开 / 刷新「" + dbName + "」表列表", () => {
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, true);
+            });
+            cm.AddItem("在此库新建查询\tCmd+T", () => {
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+                this.ShowWorkspaceTab(2);
+                this.AddNewQueryTab("");
+            });
+            cm.AddItem("+ 在此库新建数据表...", () => {
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+                this.OpenCreateTableDialog();
+            });
+            cm.AddItem("导入 CSV / JSON 数据到此库...", () => {
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+                this.OpenImportDataDialog("");
+            });
+            cm.AddSeparator();
+            cm.AddItem("复制数据库名", () => {
+                NativeClipboard.SetText(dbName);
+                Toast.Show(this.app, "已复制数据库名: " + dbName);
+            });
+            cm.ShowAt(this.app, x, y);
+            return;
+        }
+
+        if (payload.StartsWith("table:") || payload.StartsWith("view:")) {
+            bool isView = payload.StartsWith("view:");
+            string connId = "";
+            string dbName = "";
+            string tblName = "";
+            MainWindow.ParseTableNodePayload(payload, out connId, out dbName, out tblName);
+            if (connId.Length == 0 || tblName.Length == 0) { return; }
 
             cm.AddItem("在标签页中打开数据表", () => {
-                this.OpenOrActivateTableTab(connId, tblName, isView, 0);
+                this.OpenOrActivateTableTabInDb(connId, dbName, tblName, isView, 0);
             });
             if (!isView) {
                 cm.AddItem("快速新增一行...", () => {
-                    this.OpenOrActivateTableTab(connId, tblName, false, 0);
+                    this.OpenOrActivateTableTabInDb(connId, dbName, tblName, false, 0);
                     this.OpenAddRowDialog();
                 });
                 cm.AddItem("导入 CSV / JSON 到此表...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
                     this.OpenImportDataDialog(tblName);
                 });
             }
             cm.AddItem("查看结构与 DDL", () => {
-                this.OpenOrActivateTableTab(connId, tblName, isView, 1);
+                this.OpenOrActivateTableTabInDb(connId, dbName, tblName, isView, 1);
             });
             cm.AddItem("生成 SQL 模板 (SELECT/INSERT/UPDATE)...", () => {
-                this.ActivateConnectionSilent(connId);
+                this.SwitchContextToConnAndDb(connId, dbName);
+                this.activeTableName = tblName;
                 this.OpenGenerateSqlModal(tblName);
             });
             cm.AddItem("插入表名到当前 SQL", () => {
+                this.SwitchContextToConnAndDb(connId, dbName);
                 this.InsertIdentifierIntoSqlEditor(connId, tblName);
             });
             cm.AddItem("统计总行数 (COUNT)", () => {
-                this.ActivateConnectionSilent(connId);
+                this.SwitchContextToConnAndDb(connId, dbName);
                 DbSession? s = this.ActiveSession();
                 int prov = s != null ? s.ProviderId() : DbProvider.SQLite;
-                string qTbl = Dialect.QuoteIdentifier(prov, tblName);
+                TableMeta? tm = (s != null && s.catalog != null) ? s.catalog.FindObjectInDb(dbName, tblName) : null;
+                string targetRef = tm != null ? tm!.QualifiedSqlName() : (dbName.Length > 0 ? (dbName + "." + tblName) : tblName);
+                string qTbl = Dialect.QuoteIdentifier(prov, targetRef);
                 this.ShowWorkspaceTab(2);
                 this.AddNewQueryTab("SELECT COUNT(*) AS total_rows\nFROM " + qTbl + ";");
                 this.ExecuteEditorQuery(false);
             });
             cm.AddItem("导出整表为 CSV", () => {
-                this.ExportWholeTableToCsv(connId, tblName);
+                this.ExportWholeTableToCsvInDb(connId, dbName, tblName);
             });
             cm.AddItem("复制表名", () => {
                 NativeClipboard.SetText(tblName);
@@ -291,26 +612,27 @@ public partial class MainWindow {
             if (!isView) {
                 cm.AddSeparator();
                 cm.AddItem("重命名数据表...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
+                    this.activeTableName = tblName;
                     this.OpenRenameTableDialog(tblName);
                 });
                 cm.AddItem("添加字段...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
                     this.activeTableName = tblName;
                     this.OpenAddColumnDialog();
                 });
                 cm.AddItem("新建索引...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
                     this.activeTableName = tblName;
                     this.OpenCreateIndexDialog();
                 });
                 cm.AddSeparator();
                 cm.AddItem("清空表数据...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
                     this.PromptClearTableByName(tblName);
                 });
                 cm.AddItem("删除数据表 (DROP)...", () => {
-                    this.ActivateConnectionSilent(connId);
+                    this.SwitchContextToConnAndDb(connId, dbName);
                     this.PromptDropTableByName(tblName);
                 });
             }
@@ -373,6 +695,21 @@ public partial class MainWindow {
         }
     }
 
+    void SwitchContextToConnAndDb(string connId, string dbName) {
+        this.ActivateConnectionSilent(connId);
+        if (dbName != null && dbName.Length > 0) {
+            this.activeDbName = dbName;
+            DbSession? s = this.sessionMgr.GetById(connId);
+            if (s != null && s.IsConnected() && s.catalog != null) {
+                s.catalog.SetActiveDatabaseView(dbName);
+                DbSession sSnap = s;
+                this.workQueue.Submit(this.app!, () => {
+                    this.sessionMgr.ActivateDatabaseContextSync(sSnap, dbName, false);
+                }, (Exception? e) => { });
+            }
+        }
+    }
+
     void InsertIdentifierIntoSqlEditor(string connId, string tblName) {
         this.ActivateConnectionSilent(connId);
         DbSession? sess = this.ActiveSession();
@@ -400,19 +737,21 @@ public partial class MainWindow {
         this.app!.RequestRedraw();
     }
 
-    void ExportWholeTableToCsv(string connId, string tblName) {
-        this.ActivateConnectionSilent(connId);
+    void ExportWholeTableToCsvInDb(string connId, string dbName, string tblName) {
+        this.SwitchContextToConnAndDb(connId, dbName);
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected()) { return; }
         int maxExportRows = 100000;
         DbSession sessSnap = sess;
+        TableMeta? tm = sess.catalog != null ? sess.catalog.FindObjectInDb(dbName, tblName) : null;
+        string sqlTarget = tm != null ? tm!.QualifiedSqlName() : (dbName.Length > 0 ? (dbName + "." + tblName) : tblName);
         string tblSnap = tblName;
         this.SetStatus("正在后台拉取表「" + tblSnap + "」数据准备导出 CSV ...");
         QueryOutcome? outcome = null;
         long totalRows = 0L;
         this.workQueue.Submit(this.app!, () => {
-            totalRows = CrudEngine.CountRowsSync(sessSnap, tblSnap, "");
-            outcome = sessSnap.BrowseTableSortedSync(tblSnap, "", "", false, maxExportRows, 0);
+            totalRows = CrudEngine.CountRowsSync(sessSnap, sqlTarget, "");
+            outcome = sessSnap.BrowseTableSortedSync(sqlTarget, "", "", false, maxExportRows, 0);
         }, (Exception? ex) => {
             if (ex == null && outcome != null && outcome.ok && outcome.result != null) {
                 if (totalRows > (long)maxExportRows) {
@@ -430,7 +769,7 @@ public partial class MainWindow {
         this.selectedProfileId = id;
         if (this.sessionMgr.IsConnected(id)) {
             this.ActivateConnectionSilent(id);
-            this.SetStatus("已切换活动连接 -> " + this.ActiveSession()!.profile.name);
+            this.SetStatus("已切换活动连接 -> " + MainWindow.CleanProfileDisplayName(this.ActiveSession()!.profile));
             return;
         }
         ConnectionProfile? p = this.FindProfileById(id);
@@ -463,7 +802,11 @@ public partial class MainWindow {
         this.RecordTreeExpandState();
         if (payload.StartsWith("grp:")) {
             string gName = payload.Substring(4, payload.Length - 4);
-            this.SetStatus("当前分组：「" + gName + "」（右键可在此分组新建连接、整组连接或重命名）");
+            this.SetStatus("分组：「" + gName + "」（右键可新建连接、整组连接或重命名）");
+            return;
+        }
+        if (payload.StartsWith("sysdbs:")) {
+            this.SetStatus("系统库目录（点击任意系统库即可展开查看内部元数据表）");
             return;
         }
 
@@ -480,28 +823,55 @@ public partial class MainWindow {
                     this.RefreshCompletions();
                 }
                 this.SyncActiveSessionHeader();
-                this.SetStatus("当前活动连接：" + this.ActiveSession()!.profile.name);
+                DbSession act = this.ActiveSession()!;
+                string ver = (act.catalog != null && act.catalog.serverVersion.Length > 0)
+                    ? act.catalog.serverVersion
+                    : EngineKind.DisplayName(act.profile.engine);
+                this.SetStatus("当前连接：" + MainWindow.CleanProfileDisplayName(act.profile) + " · " + ver);
                 this.app!.RequestRedraw();
-            } else {
+            } else if (this.connectingProfileId != cid) {
                 this.SyncActiveSessionHeader();
                 ConnectionProfile? p = this.FindProfileById(cid);
                 if (p != null) {
-                    this.SetStatus("已选中「" + p.name + "」（未连接 · 双击节点或点左上“连接”打开，点“连接配置”编辑）");
+                    this.ConnectProfile(p);
                 }
-                this.app!.RequestRedraw();
+            }
+            return;
+        }
+
+        if (payload.StartsWith("db:")) {
+            string rest = payload.Substring(3, payload.Length - 3);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                string dbName = rest.Substring(bar + 1, rest.Length - bar - 1);
+                if (this.treeNodes[idx].expanded) {
+                    this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+                }
+            }
+            return;
+        }
+
+        if (payload.StartsWith("empty:")) {
+            string rest = payload.Substring(6, payload.Length - 6);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                string dbName = rest.Substring(bar + 1, rest.Length - bar - 1);
+                this.SwitchContextToConnAndDb(connId, dbName);
+                this.SetStatus("数据库「" + dbName + "」暂无数据表，可点击顶部“新建表”或右键新建数据表");
             }
             return;
         }
 
         if (payload.StartsWith("table:") || payload.StartsWith("view:")) {
             bool isView = payload.StartsWith("view:");
-            int colon = payload.IndexOf(":", 0);
-            string rest = payload.Substring(colon + 1, payload.Length - colon - 1);
-            int bar = rest.IndexOf("|", 0);
-            if (bar > 0) {
-                string connId = rest.Substring(0, bar);
-                string tblName = rest.Substring(bar + 1, rest.Length - bar - 1);
-                this.OpenOrActivateTableTab(connId, tblName, isView, 0);
+            string connId = "";
+            string dbName = "";
+            string tblName = "";
+            MainWindow.ParseTableNodePayload(payload, out connId, out dbName, out tblName);
+            if (connId.Length > 0 && tblName.Length > 0) {
+                this.OpenOrActivateTableTabInDb(connId, dbName, tblName, isView, 0);
             }
             return;
         }
@@ -532,19 +902,83 @@ public partial class MainWindow {
         int idx = this.objectTree!.SelectedIndex();
         if (idx < 0 || idx >= this.treeNodes.Count) { return; }
         string payload = this.treeNodes[idx].payload;
-        if (payload != null && payload.StartsWith("conn:")) {
+        if (payload == null || payload.Length == 0) { return; }
+
+        if (payload.StartsWith("conn:")) {
             string id = payload.Substring(5, payload.Length - 5);
+            if (this.connectingProfileId == id) { return; }
             this.ConnectOrActivateById(id);
+            return;
+        }
+        if (payload.StartsWith("db:")) {
+            string rest = payload.Substring(3, payload.Length - 3);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                string dbName = rest.Substring(bar + 1, rest.Length - bar - 1);
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            }
+            return;
+        }
+        if (payload.StartsWith("table:") || payload.StartsWith("view:")) {
+            bool isView = payload.StartsWith("view:");
+            string connId = "";
+            string dbName = "";
+            string tblName = "";
+            MainWindow.ParseTableNodePayload(payload, out connId, out dbName, out tblName);
+            if (connId.Length > 0 && tblName.Length > 0) {
+                this.OpenOrActivateTableTabInDb(connId, dbName, tblName, isView, 0);
+            }
+            return;
+        }
+        if (payload.StartsWith("rdb:")) {
+            string rest = payload.Substring(4, payload.Length - 4);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                int dbIdx = DbSession.ParseRedisDbIndex(rest.Substring(bar + 1, rest.Length - bar - 1));
+                this.OpenOrActivateRedisDbTab(connId, dbIdx);
+            }
         }
     }
 
+    string ResolveEffectiveDbForConn(string connId, string explicitDb) {
+        if (explicitDb != null && explicitDb.Length > 0) { return explicitDb; }
+        DbSession? sess = this.sessionMgr.GetById(connId);
+        if (sess != null && sess.catalog != null && sess.catalog.multiDbTree && !EngineKind.IsRedis(sess.profile.engine)) {
+            if (this.activeDbName.Length > 0 && sess.catalog.GetDbEntry(this.activeDbName) != null) {
+                return this.activeDbName;
+            }
+            return sess.catalog.currentDatabase;
+        }
+        return "";
+    }
+
     void OpenOrActivateTableTab(string connId, string tableName, bool isView, int targetWorkspaceTab) {
+        string rawTbl = tableName != null ? tableName : "";
+        string dbPart = "";
+        int dot = rawTbl.IndexOf(".", 0);
+        DbSession? sess = this.sessionMgr.GetById(connId);
+        if (dot > 0 && dot + 1 < rawTbl.Length && sess != null && sess.catalog != null && sess.catalog.multiDbTree) {
+            string candDb = rawTbl.Substring(0, dot);
+            if (sess.catalog.GetDbEntry(candDb) != null) {
+                dbPart = candDb;
+                rawTbl = rawTbl.Substring(dot + 1, rawTbl.Length - dot - 1);
+            }
+        }
+        string effDb = this.ResolveEffectiveDbForConn(connId, dbPart);
+        this.OpenOrActivateTableTabInDb(connId, effDb, rawTbl, isView, targetWorkspaceTab);
+    }
+
+    void OpenOrActivateTableTabInDb(string connId, string dbName, string tableName, bool isView, int targetWorkspaceTab) {
         this.SaveCurrentBrowseTabUiState();
-        this.ActivateConnectionSilent(connId);
+        string effDb = this.ResolveEffectiveDbForConn(connId, dbName);
+        this.SwitchContextToConnAndDb(connId, effDb);
 
         ConnectionProfile? prof = this.FindProfileById(connId);
         string connName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
-        string wantKey = connId + "|" + (isView ? "V:" : "T:") + tableName;
+        BrowseTabModel probe = new BrowseTabModel(connId, connName, tableName, isView).WithDatabase(effDb);
+        string wantKey = probe.TabKey();
 
         int existingIdx = -1;
         for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
@@ -562,8 +996,7 @@ public partial class MainWindow {
             return;
         }
 
-        BrowseTabModel created = new BrowseTabModel(connId, connName, tableName, isView);
-        this.browseTabs.Add(created);
+        this.browseTabs.Add(probe);
         this.activeBrowseTabIdx = this.browseTabs.Count - 1;
         this.RebuildBrowseTabStrip();
         this.ShowWorkspaceTab(targetWorkspaceTab);
@@ -583,8 +1016,13 @@ public partial class MainWindow {
             this.LoadRedisDbBrowseBundle(sess, targetTab);
             return;
         }
-        string tbl = this.activeTableName;
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(tbl) : null;
+        string tbl = targetTab.tableName;
+        string dbName = targetTab.dbName;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(dbName, tbl) : null;
+        if (meta != null) {
+            targetTab.tableMeta = meta;
+        }
+        string sqlTarget = meta != null ? meta!.QualifiedSqlName() : targetTab.SqlTargetName();
         string whereText = this.BuildEffectiveBrowseWhere(sess);
         string sortCol = this.BuildEffectiveBrowseSortColumn();
         bool sortDesc = this.browseSortDesc;
@@ -599,8 +1037,8 @@ public partial class MainWindow {
             if (meta != null && !meta.detailLoaded) {
                 SchemaIntrospector.LoadTableDetailSync(sess, meta);
             }
-            outcome = sess.BrowseTableSortedSync(tbl, whereText, sortCol, sortDesc, limit, offset);
-            total = CrudEngine.CountRowsSync(sess, tbl, whereText);
+            outcome = sess.BrowseTableSortedSync(sqlTarget, whereText, sortCol, sortDesc, limit, offset);
+            total = CrudEngine.CountRowsSync(sess, sqlTarget, whereText);
             if (meta != null && whereText.Length == 0) {
                 meta.rowCountEstimate = total;
             }

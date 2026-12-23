@@ -554,7 +554,6 @@ public partial class MainWindow {
         this.workQueue.Submit(this.app!, () => {
             outcome = sess.InspectRedisKeyInDbSync(safeDb, key);
         }, (Exception ex) => {
-            this.RefreshDatabaseSelector(sess);
             if (ex != null) {
                 this.queryStatusLabel!.Text = "检视异常: " + ex.Message;
             } else if (outcome != null) {
@@ -593,7 +592,6 @@ public partial class MainWindow {
         if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) { return; }
         int safeDb = dbIndex >= 0 ? dbIndex : 0;
         sess.profile.redisDb = safeDb;
-        this.RefreshDatabaseSelector(sess);
         this.RebuildObjectTree();
         string initCmd = (cmdText != null && cmdText.Length > 0) ? cmdText : "SCAN 0 MATCH * COUNT 50";
         this.ShowWorkspaceTab(2);

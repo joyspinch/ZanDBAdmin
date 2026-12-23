@@ -726,6 +726,13 @@ public partial class MainWindow {
         if (tab.connId.Length > 0 && this.sessionMgr.IsConnected(tab.connId) && this.sessionMgr.activeId != tab.connId) {
             this.ActivateConnectionSilent(tab.connId);
         }
+        if (!tab.isRedisDb && tab.dbName.Length > 0) {
+            this.activeDbName = tab.dbName;
+            DbSession? tabSess = this.sessionMgr.GetById(tab.connId);
+            if (tabSess != null && tabSess.catalog != null) {
+                tabSess.catalog.SetActiveDatabaseView(tab.dbName);
+            }
+        }
 
         this.activeTableName = tab.tableName;
         this.activeObjectIsView = tab.isView;
@@ -745,11 +752,15 @@ public partial class MainWindow {
         if (this.browseSortColSelect != null) {
             this.browseSortColSelect!.SetShown(true);
         }
+        string locTag = tab.dbName.Length > 0
+            ? BrowseTabModel.TruncateUtf8(tab.dbName, 24, "…")
+            : BrowseTabModel.ShortConnTag(tab.connName);
         this.structTitle!.Text = (tab.isView ? "视图 · " : "数据表 · ") + tab.tableName
-            + (tab.connName.Length > 0 ? (" @" + BrowseTabModel.ShortConnTag(tab.connName)) : "");
+            + (locTag.Length > 0 ? (" @" + locTag) : "");
 
         DbSession? sess = this.ActiveSession();
-        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(tab.tableName) : tab.tableMeta;
+        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObjectInDb(tab.dbName, tab.tableName) : tab.tableMeta;
+        if (meta == null) { meta = tab.tableMeta; }
         if (meta != null) {
             tab.tableMeta = meta;
         }

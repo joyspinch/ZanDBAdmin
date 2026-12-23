@@ -304,8 +304,9 @@ public partial class MainWindow {
             return;
         }
         int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
-        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
-        string sqlText = cur.staged.BuildPreviewSql(prov, cur.tableName, meta!, this.lastBrowseResult!);
+        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObjectInDb(cur.dbName, cur.tableName) : cur.tableMeta;
+        if (meta == null) { meta = cur.tableMeta; }
+        string sqlText = cur.staged.BuildPreviewSql(prov, cur.SqlTargetName(), meta!, this.lastBrowseResult!);
 
         Modal m = new Modal("待提交 SQL 变更预览 · " + cur.tableName);
         m.Actions(new List<Control>());
@@ -367,9 +368,11 @@ public partial class MainWindow {
         if (cur == null || !cur.staged.HasChanges() || sess == null || !sess.IsConnected() || baseRes == null) {
             return;
         }
-        TableMeta? meta = (sess.catalog != null) ? sess.catalog.FindObject(cur.tableName) : cur.tableMeta;
+        TableMeta? meta = (sess.catalog != null) ? sess.catalog.FindObjectInDb(cur.dbName, cur.tableName) : cur.tableMeta;
+        if (meta == null) { meta = cur.tableMeta; }
         if (meta == null) {
             meta = new TableMeta(cur.tableName, "TABLE");
+            meta.dbName = cur.dbName;
         }
 
         if (this.btnCommitStaged != null) { this.btnCommitStaged!.Disabled.Set(true); }

@@ -39,7 +39,7 @@ public partial class MainWindow {
             Toast.Show(this.app, this.activeObjectIsView ? "视图不支持插入行" : "只读连接已拦截新增行");
             return;
         }
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName) : null;
         if (meta == null || meta.columns.Count == 0) {
             this.OpenAddRowDialog();
             return;
@@ -172,7 +172,7 @@ public partial class MainWindow {
         DbSession? sess = this.ActiveSession();
         bool editable = sess != null && sess.IsConnected() && !sess.profile.readOnly
             && !this.activeObjectIsView && !EngineKind.IsRedis(sess.profile.engine);
-        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(this.activeTableName) : null;
+        TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName) : null;
 
         this.inspTitleLabel!.Text = "记录详情 #" + Convert.ToString(this.browsePage * this.browsePageSize + rowIdx + 1);
         this.btnInspSave!.SetShown(editable);
@@ -304,7 +304,7 @@ public partial class MainWindow {
         if (sess == null || !sess.IsConnected() || this.inspColNames.Count == 0) {
             return;
         }
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName) : null;
 
         if (this.inspectorInsertMode) {
             List<string> insCols = new List<string>();
@@ -361,7 +361,9 @@ public partial class MainWindow {
             return;
         }
         int prov = sess.ProviderId();
-        string qTbl = Dialect.QuoteIdentifier(prov, this.activeTableName);
+        BrowseTabModel? curBt = this.CurrentBrowseTab();
+        string targetSqlTbl = curBt != null ? curBt.SqlTargetName() : this.activeTableName;
+        string qTbl = Dialect.QuoteIdentifier(prov, targetSqlTbl);
         string w = this.BuildEffectiveBrowseWhere(sess);
         string sortCol = this.BuildEffectiveBrowseSortColumn();
         string orderSql = sortCol.Length > 0
@@ -443,7 +445,7 @@ public partial class MainWindow {
             Toast.Show(this.app, "视图不支持直接插入行");
             return;
         }
-        TableMeta? meta = sess.catalog.FindObject(this.activeTableName);
+        TableMeta? meta = sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName);
         if (meta == null || meta.columns.Count == 0) {
             this.SetStatus("当前表结构尚未加载完成");
             return;
@@ -467,7 +469,7 @@ public partial class MainWindow {
             return;
         }
         if (rowIdx < 0 || rowIdx >= this.lastBrowseResult!.RowCount()) { return; }
-        TableMeta? meta = sess.catalog.FindObject(this.activeTableName);
+        TableMeta? meta = sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName);
         RowEditorDialog dlg = new RowEditorDialog(this.app!, this.workQueue, sess, meta!, (QueryOutcome res) => {
             Toast.Show(this.app, "已复制并新增 1 行");
             this.SetStatus("克隆新增成功 · " + res.SummaryText());
@@ -493,7 +495,7 @@ public partial class MainWindow {
             return;
         }
 
-        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject(this.activeTableName) : null;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName) : null;
         int colCnt = res.ColumnCount();
         List<string> insertCols = new List<string>();
         List<int> sourceColIndices = new List<int>();
@@ -588,7 +590,7 @@ public partial class MainWindow {
         DbSession? sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0 || this.lastBrowseResult == null) { return; }
         if (rowIdx < 0 || rowIdx >= this.lastBrowseResult!.RowCount()) { return; }
-        TableMeta? meta = sess.catalog.FindObject(this.activeTableName);
+        TableMeta? meta = sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName);
         RowEditorDialog dlg = new RowEditorDialog(this.app!, this.workQueue, sess, meta!, (QueryOutcome res) => {
             Toast.Show(this.app, "记录已更新");
             this.SetStatus("修改成功 · " + res.SummaryText());
@@ -635,7 +637,7 @@ public partial class MainWindow {
         if (sess == null || res == null || rowIndices == null || rowIndices.Count == 0) {
             return;
         }
-        TableMeta? meta = sess.catalog.FindObject(this.activeTableName);
+        TableMeta? meta = sess.catalog.FindObjectInDb(this.activeDbName, this.activeTableName);
         int colCnt = res.ColumnCount();
         List<string> colNames = new List<string>();
         for (int ci = 0; ci < colCnt; ci = ci + 1) {

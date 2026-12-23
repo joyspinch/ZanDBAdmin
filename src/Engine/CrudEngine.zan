@@ -136,7 +136,7 @@ public class CrudEngine {
         if (whereSql.Length == 0) {
             return QueryOutcome.Fail("", "无法构建安全的行定位 WHERE 条件", 0L);
         }
-        string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.name)
+        string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName())
             + " SET " + Dialect.QuoteIdentifier(p, colNames[targetColIdx]) + " = ?"
             + " WHERE " + whereSql;
         try {
@@ -173,7 +173,7 @@ public class CrudEngine {
         }
 
         int p = sess.ProviderId();
-        string qTbl = Dialect.QuoteIdentifier(p, table.name);
+        string qTbl = Dialect.QuoteIdentifier(p, table.QualifiedSqlName());
         List<string> colNames = baseRes.GetColumnNames();
         List<int> updRows = staged.EditedActiveRows();
         List<int> delRows = staged.DeletedRowsSorted();
@@ -334,7 +334,7 @@ public class CrudEngine {
             count = count + 1;
         }
 
-        string sql = "INSERT INTO " + Dialect.QuoteIdentifier(p, table.name)
+        string sql = "INSERT INTO " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName())
             + " (" + colsSb.ToString() + ") VALUES (" + qmSb.ToString() + ")";
         try {
             int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
@@ -401,7 +401,7 @@ public class CrudEngine {
             return QueryOutcome.Fail("", "无法构建安全的行定位 WHERE 条件", 0L);
         }
 
-        string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.name)
+        string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName())
             + " SET " + setSb.ToString() + " WHERE " + whereSql;
         try {
             int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
@@ -442,7 +442,7 @@ public class CrudEngine {
         if (whereSql.Length == 0) {
             return QueryOutcome.Fail("", "无法构建安全的行定位 WHERE 条件", 0L);
         }
-        string sql = "DELETE FROM " + Dialect.QuoteIdentifier(p, table.name) + " WHERE " + whereSql;
+        string sql = "DELETE FROM " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName()) + " WHERE " + whereSql;
         try {
             int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -484,7 +484,7 @@ public class CrudEngine {
         DbParams checkParams = new DbParams();
         string whereSql = CrudEngine.BuildRowWhere(p, table, colNames, origValues, origNulls, checkParams);
         if (whereSql.Length == 0) { return ""; }
-        string countSql = "SELECT COUNT(*) FROM " + Dialect.QuoteIdentifier(p, table.name) + " WHERE " + whereSql;
+        string countSql = "SELECT COUNT(*) FROM " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName()) + " WHERE " + whereSql;
         try {
             DbResult r = await sess.sqlConn!.QueryAsync(countSql, checkParams);
             if (r != null && r.RowCount() > 0) {

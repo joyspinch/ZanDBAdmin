@@ -117,6 +117,10 @@ for expected in ("4 表 · 1 视图", "users", "orders", "核心指标", "活跃
     if expected not in tree_text:
         print(f"[FAIL] GUI semantic tree missing expected background-loaded state: {expected}", file=sys.stderr)
         sys.exit(1)
+for removed_top_card in ("连接配置", "切换库 / Schema"):
+    if removed_top_card in tree_text:
+        print(f"[FAIL] Redundant top sidebar connection card item still present: {removed_top_card}", file=sys.stderr)
+        sys.exit(1)
 PYTREE
     echo "[GUI_UIDRIVER_OK] Live window rendered, background UiWorkQueue connected & introspected DB, resized cleanly, 0 command errors, 0 leaks"
 else

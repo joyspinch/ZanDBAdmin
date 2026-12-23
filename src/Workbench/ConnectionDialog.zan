@@ -63,7 +63,7 @@ public class ConnectionDialog {
     public void OpenNewInGroup(string groupName) {
         ConnectionProfile p = new ConnectionProfile();
         p.id = "conn-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
-        p.name = "新建连接";
+        p.name = "";
         p.groupName = (groupName != null && groupName.Trim().Length > 0) ? groupName.Trim() : "默认分组";
         p.engine = EngineKind.MySQL;
         p.host = "127.0.0.1";
@@ -144,7 +144,7 @@ public class ConnectionDialog {
         this.engineSelect!.Change.Add(() => { this.OnEngineChanged(); });
         fg.Add("数据库引擎", this.engineSelect);
 
-        this.nameInput = new Input("例如：生产订单库只读");
+        this.nameInput = new Input("留空自动按 库名@主机 命名（如 duiyuan@127.0.0.1）");
         this.nameInput!.SetText(this.editing!.name);
         fg.Add("连接名称", this.nameInput);
 
@@ -356,10 +356,6 @@ public class ConnectionDialog {
     ConnectionProfile CollectProfile() {
         ConnectionProfile p = this.editing!.Clone();
         p.engine = this.CurrentEngineKind();
-        p.name = this.nameInput!.GetText().Trim();
-        if (p.name.Length == 0) {
-            p.name = EngineKind.DisplayName(p.engine) + " 连接";
-        }
         p.groupName = this.groupInput!.GetText().Trim();
         if (p.groupName.Length == 0) { p.groupName = "默认分组"; }
         p.host = this.hostInput!.GetText().Trim();
@@ -385,6 +381,10 @@ public class ConnectionDialog {
         p.readOnly = this.readOnlyCheck!.IsChecked();
         if (this.envGuardSelect != null) {
             p.colorTag = SqlSafetyGuard.EnvTagFromOptionIndex(this.envGuardSelect!.SelectedIndex);
+        }
+        p.name = this.nameInput!.GetText().Trim();
+        if (p.name.Length == 0 || p.name == "新建连接") {
+            p.name = MainWindow.DeriveAutoProfileName(p);
         }
         return p;
     }

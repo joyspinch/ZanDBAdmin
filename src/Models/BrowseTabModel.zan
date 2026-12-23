@@ -6,12 +6,13 @@ using Zan.Gui.DataTable;
 namespace ZanDBAdmin;
 
 // 单个已打开数据表/视图或 Redis 逻辑库 (db0..dbN) 浏览标签页的完整会话状态：
-// - SQL 表/视图：独立保存所属连接、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集、勾选状态与待提交草稿集；
+// - SQL 表/视图：独立保存所属连接、所属数据库名 dbName（多库实例免切库并发浏览）、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集、勾选状态与待提交草稿集；
 // - Redis 逻辑库：独立保存目标库号 redisDbIndex 与增量 SCAN 游标链 redisCursors（支持 10 万 / 100 万+ Key 游标翻页零阻塞浏览）。
 [ThreadSafe]
 public class BrowseTabModel {
     public string connId = "";
     public string connName = "";
+    public string dbName = "";
     public string tableName = "";
     public bool isView = false;
     public bool isRedisDb = false;
@@ -44,6 +45,21 @@ public class BrowseTabModel {
         this.connName = connName != null ? connName : "";
         this.tableName = tableName != null ? tableName : "";
         this.isView = isView;
+    }
+
+    public BrowseTabModel WithDatabase(string dbName) {
+        this.dbName = dbName != null ? dbName.Trim() : "";
+        return this;
+    }
+
+    public string SqlTargetName() {
+        if (this.tableMeta != null) {
+            return this.tableMeta!.QualifiedSqlName();
+        }
+        if (this.dbName != null && this.dbName.Length > 0 && this.tableName.IndexOf(".", 0) < 0) {
+            return this.dbName + "." + this.tableName;
+        }
+        return this.tableName;
     }
 
     public static BrowseTabModel ForRedisDb(string connId, string connName, int dbIndex) {
@@ -100,6 +116,9 @@ public class BrowseTabModel {
         if (this.isRedisDb) {
             return this.connId + "|RDB:" + Convert.ToString(this.redisDbIndex);
         }
+        if (this.dbName != null && this.dbName.Length > 0) {
+            return this.connId + "|DB:" + this.dbName + "|" + (this.isView ? "V:" : "T:") + this.tableName;
+        }
         return this.connId + "|" + (this.isView ? "V:" : "T:") + this.tableName;
     }
 
@@ -127,7 +146,9 @@ public class BrowseTabModel {
 
     public string TabTitle() {
         string dirtyPrefix = (this.staged != null && this.staged.HasChanges()) ? "● " : "";
-        string tag = BrowseTabModel.ShortConnTag(this.connName);
+        string tag = (this.dbName != null && this.dbName.Length > 0)
+            ? BrowseTabModel.TruncateUtf8(this.dbName, 20, "…")
+            : BrowseTabModel.ShortConnTag(this.connName);
         if (tag.Length > 0) {
             return dirtyPrefix + this.tableName + " @" + tag;
         }
