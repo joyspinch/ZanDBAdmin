@@ -13,113 +13,11 @@ using Zan.Data.Odbc;
 
 namespace ZanDBAdmin;
 
-// Fail-loud MySQL / MariaDB 连接适配器：
-// - 封装 MySqlSyncConnection（在 UiWorkQueue 后台工作线程执行，精确识别 ECONNREFUSED 端口未监听，
-//   支持 MySQL 8/9 caching_sha2_password 快速 + RSA-OAEP 完整认证、mysql_native_password 与可选 TLS）；
-// - 严格兑现 IDbExecutor 失败即抛 DbException 的契约（避免底层将 SQL 错误静默置为空结果集或 -1）；
-// - 零参数调用自动收敛到 COM_QUERY (0x03)，从驱动边界杜绝 USE / SHOW CREATE TABLE / DDL 误走 COM_STMT_PREPARE 触发 err 1295。
-[ThreadSafe]
-public class FailLoudMySqlConnection : IDbConnection {
-    MySqlSyncConnection inner;
-    int providerId;
-    object ioLock = new object();
-
-    public FailLoudMySqlConnection(MySqlSyncConnection inner, int providerId) {
-        this.inner = inner;
-        this.providerId = providerId;
-    }
-
-    void ThrowIfError(int execRc, string fallbackMsg) {
-        string err = this.inner != null ? this.inner.GetError() : "MySQL connection is null";
-        if ((err != null && err.Length > 0) || execRc < 0) {
-            string msg = (err != null && err.Length > 0) ? err : fallbackMsg;
-            throw new DbException(msg, 0, this.providerId);
-        }
-    }
-
-    public DbResult Query(string sql) {
-        lock (this.ioLock) {
-            DbResult r = this.inner.Query(sql);
-            this.ThrowIfError(0, "MySQL query failed");
-            return r;
-        }
-    }
-
-    public DbResult Query(string sql, DbParams prms) {
-        if (prms == null || prms.Count() == 0) {
-            return this.Query(sql);
-        }
-        lock (this.ioLock) {
-            DbResult r = this.inner.Query(sql, prms);
-            this.ThrowIfError(0, "MySQL parameterized query failed");
-            return r;
-        }
-    }
-
-    public int Execute(string sql) {
-        lock (this.ioLock) {
-            int n = this.inner.Execute(sql);
-            this.ThrowIfError(n, "MySQL statement execution failed");
-            return n;
-        }
-    }
-
-    public int Execute(string sql, DbParams prms) {
-        if (prms == null || prms.Count() == 0) {
-            return this.Execute(sql);
-        }
-        lock (this.ioLock) {
-            int n = this.inner.Execute(sql, prms);
-            this.ThrowIfError(n, "MySQL parameterized execution failed");
-            return n;
-        }
-    }
-
-    public string ExecuteScalar(string sql) {
-        DbResult r = this.Query(sql);
-        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
-    }
-
-    public string ExecuteScalar(string sql, DbParams prms) {
-        DbResult r = this.Query(sql, prms);
-        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
-    }
-
-    public async DbResult QueryAsync(string sql) { return this.Query(sql); }
-    public async DbResult QueryAsync(string sql, DbParams prms) { return this.Query(sql, prms); }
-    public async int ExecuteAsync(string sql) { return this.Execute(sql); }
-    public async int ExecuteAsync(string sql, DbParams prms) { return this.Execute(sql, prms); }
-    public async string ExecuteScalarAsync(string sql) { return this.ExecuteScalar(sql); }
-    public async string ExecuteScalarAsync(string sql, DbParams prms) { return this.ExecuteScalar(sql, prms); }
-
-    public void BeginTransaction() { this.Execute("START TRANSACTION"); }
-    public void Commit() { this.Execute("COMMIT"); }
-    public void Rollback() { this.Execute("ROLLBACK"); }
-
-    public async bool BeginTransactionAsync() { this.BeginTransaction(); return true; }
-    public async bool CommitAsync() { this.Commit(); return true; }
-    public async bool RollbackAsync() { this.Rollback(); return true; }
-
-    public int GetProvider() { return this.providerId; }
-    public string GetError() { return this.inner != null ? this.inner.GetError() : ""; }
-    public bool IsConnected() { return this.inner != null && this.inner.IsConnected(); }
-
-    public void Close() {
-        lock (this.ioLock) {
-            if (this.inner != null) {
-                this.inner.Close();
-            }
-        }
-    }
-
-    public void Dispose() {
-        this.Close();
-    }
-}
-
-// DbSession 多引擎连接工厂分片：对接 Zan.Data 全部原生驱动 + ODBC，统一主机地址归一化与底层详细错误诊断。
+// DbSession 多引擎连接工厂分片：对接 Zan.Data 原生驱动、MySql8Client 双栈/TLS 客户端与 ODBC，
+// 统一主机地址归一化与跨平台（Windows Winsock / Linux / macOS）精确根因诊断。
 public partial class DbSession {
-    // 将空主机名、localhost、[::1] 统一归一为 IPv4 127.0.0.1，避免 macOS/Windows getaddrinfo 先返回 IPv6 ::1 与 AF_INET 套接字失配。
+    // 将空主机名、localhost、[::1] 归一为 IPv4 127.0.0.1（供仅支持单栈 AF_INET 的驱动使用；
+    // MySql8Client 另行接收原始 host 以支持 localhost 下 127.0.0.1 -> [::1] 双栈自动回退）。
     public static string NormalizeTcpHost(string rawHost) {
         if (rawHost == null) { return "127.0.0.1"; }
         string h = rawHost.Trim();
@@ -131,32 +29,55 @@ public partial class DbSession {
         return h;
     }
 
-    // 将驱动底层 GetError() 格式化为可行动的中文根因诊断 + 原始驱动错误码详情。
+    // 将驱动底层错误格式化为精准、无平台偏见的中文根因诊断 + 原始错误码详情。
     public static string FormatConnectError(int kind, string host, int port, string rawErr) {
+        string dispHost = (host != null && host.Trim().Length > 0) ? host.Trim() : "127.0.0.1";
         string eng = EngineKind.DisplayName(kind);
-        string endpoint = host + ":" + Convert.ToString(port);
+        string endpoint = dispHost + ":" + Convert.ToString(port);
         string detail = rawErr != null ? rawErr.Trim() : "";
         string low = detail.ToLower();
+
+        if (low.IndexOf("connect timeout", 0) >= 0
+            || low.IndexOf("timed out", 0) >= 0
+            || low.IndexOf("10060", 0) >= 0) {
+            return eng + " 连接超时 (" + endpoint + ")：目标地址无响应，请核对主机地址、端口号及防火墙放行策略"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+
+        if (low.IndexOf("dns resolve failed", 0) >= 0) {
+            return eng + " 域名解析失败 (" + endpoint + ")：无法解析主机名，请检查网络 DNS 或改用 IP 地址"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
 
         bool isRefused = low.IndexOf("connect failed:", 0) >= 0
             || low.IndexOf("econnrefused", 0) >= 0
             || low.IndexOf("connection refused", 0) >= 0
+            || low.IndexOf("10061", 0) >= 0
             || low.IndexOf("cannot reach ", 0) >= 0
             || low.IndexOf("could not connect", 0) >= 0
+            || low.IndexOf("connect refused", 0) >= 0
             || low.IndexOf("no handshake from server", 0) >= 0
             || low.IndexOf("could not send startup", 0) >= 0;
 
         if (isRefused) {
-            if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
-                return eng + " 连接被拒绝 (" + endpoint + ")：本机或目标端口未在监听，请确认 MySQL 服务已启动（若使用 MAMP，请启动 MySQL、开启网络访问并核对端口 8889 或 3306）"
-                    + (detail.Length > 0 ? (" [" + detail + "]") : "");
-            }
-            return eng + " 连接被拒绝 (" + endpoint + ")：目标端口未在监听，请确认数据库服务已启动且主机/端口填写正确"
+            return eng + " 连接被拒绝 (" + endpoint + ")：目标端口未在监听，请确认 " + eng + " 服务已启动且监听地址/端口配置正确"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+
+        if (low.IndexOf("3159", 0) >= 0 || low.IndexOf("insecure transport", 0) >= 0) {
+            return eng + " 要求加密连接 (" + endpoint + ")：服务端已开启 require_secure_transport，请勾选“启用 TLS 加密传输”"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+
+        if (low.IndexOf("2061", 0) >= 0 || low.IndexOf("requires secure connection", 0) >= 0) {
+            return eng + " 认证需要安全通道 (" + endpoint + ")：caching_sha2_password 首次认证未开放明文公钥，请勾选“启用 TLS 加密传输”"
                 + (detail.Length > 0 ? (" [" + detail + "]") : "");
         }
 
         if (low.IndexOf("1045", 0) >= 0 || low.IndexOf("access denied", 0) >= 0
             || low.IndexOf("password authentication failed", 0) >= 0
+            || low.IndexOf("wrongpass", 0) >= 0
+            || low.IndexOf("noauth", 0) >= 0
             || low.IndexOf("login failed", 0) >= 0
             || low.IndexOf("srp challenge", 0) >= 0) {
             return eng + " 认证失败 (" + endpoint + ")：用户名、密码或账号主机权限不匹配"
@@ -174,8 +95,13 @@ public partial class DbSession {
                 + (detail.Length > 0 ? (" [" + detail + "]") : "");
         }
 
+        if (low.IndexOf("1251", 0) >= 0 || low.IndexOf("2059", 0) >= 0 || low.IndexOf("unsupported mysql auth", 0) >= 0) {
+            return eng + " 认证插件不受支持 (" + endpoint + ")：请检查账号认证插件配置"
+                + (detail.Length > 0 ? (" [" + detail + "]") : "");
+        }
+
         if (low.IndexOf("tls", 0) >= 0 || low.IndexOf("ssl", 0) >= 0 || low.IndexOf("certificate", 0) >= 0) {
-            return eng + " TLS/SSL 握手失败 (" + endpoint + ")：若本机或内网库未配置证书，请取消勾选“启用 TLS 加密传输”"
+            return eng + " TLS/SSL 握手失败 (" + endpoint + ")：请确认服务端已启用 SSL/TLS 支持，或取消勾选“启用 TLS 加密传输”"
                 + (detail.Length > 0 ? (" [" + detail + "]") : "");
         }
 
@@ -188,7 +114,10 @@ public partial class DbSession {
     // 统一 SQL 物理连接工厂（主会话与查询页签独立槽位共用同一实现，杜绝配置与错误处理漂移）。
     internal async IDbConnection? OpenCoreSqlConnectionAsync() {
         int kind = this.profile.engine;
-        string host = DbSession.NormalizeTcpHost(this.profile.host);
+        string rawHost = (this.profile.host != null && this.profile.host.Trim().Length > 0)
+            ? this.profile.host.Trim()
+            : "127.0.0.1";
+        string host = DbSession.NormalizeTcpHost(rawHost);
         int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
 
         if (kind == EngineKind.SQLite) {
@@ -205,19 +134,22 @@ public partial class DbSession {
         }
 
         if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
-            MySqlSyncConnection rawConn = MySqlSyncConnection.OpenParams(
-                host, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls, "");
-            if (rawConn == null || !rawConn.IsConnected()) {
-                string raw = rawConn != null ? rawConn.GetError() : "";
-                if (rawConn != null) { try { rawConn.Close(); } catch (Exception) { } }
-                this.lastError = DbSession.FormatConnectError(kind, host, port, raw);
+            int prov = kind == EngineKind.MariaDB ? DbProvider.MariaDB : DbProvider.MySQL;
+            MySql8Client c = await MySql8Client.OpenAsync(
+                rawHost, port, this.profile.database, this.profile.user, this.profile.password, this.profile.useTls, prov);
+            if (c == null || !c.IsConnected()) {
+                string raw = c != null ? c.GetError() : "";
+                if (c != null) { try { c.Close(); } catch (Exception) { } }
+                this.lastError = DbSession.FormatConnectError(kind, rawHost, port, raw);
                 return null;
             }
-            int prov = kind == EngineKind.MariaDB ? DbProvider.MariaDB : DbProvider.MySQL;
-            return new FailLoudMySqlConnection(rawConn, prov);
+            return c;
         }
 
         if (EngineKind.IsPgFamily(kind)) {
+            if (this.profile.useTls) {
+                PgConnection.SetTlsVerify(false);
+            }
             string safeUser = (this.profile.user != null && this.profile.user.Trim().Length > 0)
                 ? this.profile.user.Trim()
                 : EngineKind.DefaultUser(kind);
@@ -234,6 +166,9 @@ public partial class DbSession {
         }
 
         if (kind == EngineKind.SqlServer) {
+            if (this.profile.useTls) {
+                SqlServerConnection.SetTlsVerify(false);
+            }
             SqlServerConnection c = this.profile.useTls
                 ? await SqlServerConnection.OpenSecureAsync(host, port, this.profile.database, this.profile.user, this.profile.password)
                 : await SqlServerConnection.OpenAsync(host, port, this.profile.database, this.profile.user, this.profile.password);
@@ -297,22 +232,28 @@ public partial class DbSession {
         this.Close();
         this.lastError = "";
         int kind = this.profile.engine;
-        string host = DbSession.NormalizeTcpHost(this.profile.host);
+        string rawHost = (this.profile.host != null && this.profile.host.Trim().Length > 0)
+            ? this.profile.host.Trim()
+            : "127.0.0.1";
+        string host = DbSession.NormalizeTcpHost(rawHost);
         int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
 
         try {
             if (kind == EngineKind.Redis) {
+                if (this.profile.useTls) {
+                    RedisClient.SetTlsVerify(false);
+                }
                 RedisOptions opt = new RedisOptions();
                 opt.host = host;
                 opt.port = port;
                 opt.user = this.profile.user;
                 opt.password = this.profile.password;
-                opt.database = this.profile.redisDb;
+                opt.database = this.profile.redisDb >= 0 ? this.profile.redisDb : 0;
                 opt.ssl = this.profile.useTls;
                 opt.connectTimeoutMs = 4000;
                 RedisClient rc = await RedisClient.ConnectAsync(opt);
                 if (rc == null) {
-                    this.lastError = DbSession.FormatConnectError(kind, host, port, "connect refused or timeout");
+                    this.lastError = DbSession.FormatConnectError(kind, rawHost, port, "connect refused or timeout");
                     return false;
                 }
                 bool pong = false;
@@ -320,15 +261,16 @@ public partial class DbSession {
                     pong = await rc.PingAsync();
                 } catch (Exception pex) {
                     rc.Close();
-                    this.lastError = DbSession.FormatConnectError(kind, host, port, pex.Message);
+                    this.lastError = DbSession.FormatConnectError(kind, rawHost, port, pex.Message);
                     return false;
                 }
                 if (!pong) {
                     rc.Close();
-                    this.lastError = "Redis PING 握手失败 (" + host + ":" + Convert.ToString(port) + ")";
+                    this.lastError = "Redis PING 握手失败 (" + rawHost + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
                 this.redisClient = rc;
+                this.activeRedisSelectedDb = opt.database;
                 this.connected = true;
                 return true;
             }
@@ -337,7 +279,7 @@ public partial class DbSession {
             if (opened == null || !opened.IsConnected()) {
                 if (opened != null) { try { opened.Close(); } catch (Exception) { } }
                 if (this.lastError.Length == 0) {
-                    this.lastError = DbSession.FormatConnectError(kind, host, port, "");
+                    this.lastError = DbSession.FormatConnectError(kind, rawHost, port, "");
                 }
                 return false;
             }
@@ -345,7 +287,7 @@ public partial class DbSession {
             this.connected = true;
             return true;
         } catch (Exception ex) {
-            this.lastError = DbSession.FormatConnectError(kind, host, port, ex.Message);
+            this.lastError = DbSession.FormatConnectError(kind, rawHost, port, ex.Message);
             this.Close();
             return false;
         }

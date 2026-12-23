@@ -1,0 +1,1060 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+// MySQL 8 / MariaDB 专用兼容性 TLS 1.3 & TLS 1.2 传输层：
+// 1. 兼容 MySQL 8.0 / 8.4 / 9.0 在 Windows / Linux / macOS 自动生成的无 v3 extensions [3] 自签名 X.509 证书
+//    （规避通用 X509Certificate.ParseForTls 对缺少 tag 163 扩展块的硬拒绝）；
+// 2. 严格遵循 RFC 6066 §3：目标为 IPv4/IPv6 字面量（127.0.0.1 / ::1）时不发送非法 IP SNI；
+// 3. 仅通告 X25519 (0x001d) 密钥交换组，使 OpenSSL 一步命中 1-RTT X25519 + AES-128-GCM-SHA256，杜绝 P-256 协商失配；
+// 4. 自动响应 MySQL 默认启用 ssl_ca 时下发的可选 CertificateRequest（回送空客户端证书链），并透明消费 TLS 1.3 NewSessionTicket。
+[ThreadSafe]
+public class MySql8TlsTransport {
+    public const int StateInitial = 0;
+    public const int StateClientHelloSent = 1;
+    public const int StateTls13Handshake = 2;
+    public const int StateTls12Handshake = 3;
+    public const int StateTls12WaitingFinished = 4;
+    public const int StateConnected = 5;
+    public const int StateClosed = 6;
+    public const int StateFailed = 7;
+
+    const int MaxPreAuthHandshakeBytes = 262144;
+
+    public string sniHost = "";
+    public int state = 0;
+    public string lastError = "";
+    public int negotiatedVersion = 0;
+    public int negotiatedCipherSuite = 0;
+
+    byte[]? clientRandom = null;
+    byte[]? serverRandom = null;
+    byte[]? sessionId = null;
+    byte[]? clientX25519Priv = null;
+    byte[]? clientX25519Pub = null;
+    byte[]? serverX25519Pub = null;
+
+    byte[]? handshakeSecret = null;
+    byte[]? clientHsTraffic = null;
+    byte[]? serverHsTraffic = null;
+
+    byte[]? tls12MasterSecret = null;
+    byte[]? tls12ClientWriteKey = null;
+    byte[]? tls12ClientWriteIv = null;
+    byte[]? tls12ServerWriteKey = null;
+    byte[]? tls12ServerWriteIv = null;
+
+    bool receivedEncryptedExtensions = false;
+    bool receivedPeerCert = false;
+    bool receivedCertVerify = false;
+    bool clientCertRequested = false;
+    byte[]? clientCertRequestContext = null;
+    int preAuthHandshakeBytes = 0;
+
+    TlsTranscript transcript = new TlsTranscript();
+    TlsCipherState? readCipher = null;
+    TlsCipherState? writeCipher = null;
+
+    TlsByteWriter inNet = new TlsByteWriter();
+    TlsByteWriter outNet = new TlsByteWriter();
+    TlsByteWriter appReadBuf = new TlsByteWriter();
+    TlsByteWriter handshakeBuf = new TlsByteWriter();
+    byte[] recHeader = new byte[5];
+    List<int> recType = new List<int>();
+    byte[] netReadScratch = new byte[16384];
+
+    public MySql8TlsTransport(string host) {
+        string clean = host != null ? host.Trim() : "";
+        this.sniHost = MySql8TlsTransport.IsDnsSniHost(clean) ? clean : "";
+        this.recType.Add(0);
+    }
+
+    // RFC 6066 §3：SNI HostName 仅允许 DNS 域名，禁止携带 IPv4 点分数字或 IPv6 冒号字面量。
+    public static bool IsDnsSniHost(string host) {
+        if (host == null || host.Length == 0 || host.Length > 253) { return false; }
+        if (host.IndexOf(":", 0) >= 0 || host.IndexOf("[", 0) >= 0 || host.IndexOf("]", 0) >= 0) {
+            return false;
+        }
+        bool hasAlpha = false;
+        for (int i = 0; i < host.Length; i = i + 1) {
+            int c = host[i] & 255;
+            if (c <= 32 || c >= 127) { return false; }
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                hasAlpha = true;
+            } else if (!((c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95)) {
+                return false;
+            }
+        }
+        return hasAlpha;
+    }
+
+    public bool IsConnected() { return this.state == MySql8TlsTransport.StateConnected; }
+    public string LastError() { return this.lastError; }
+
+    static byte[]? RandomBytes(int n) {
+        byte[] b = new byte[n];
+        if (RandomNumberGenerator.Fill(b, n) != n) { return null; }
+        return b;
+    }
+
+    static void WipeBytes(byte[]? b) {
+        if (b != null && b.Length > 0) {
+            Buffer.Fill(b, 0, b.Length, (byte)0);
+        }
+    }
+
+    void Fail(string msg) {
+        this.lastError = msg;
+        this.state = MySql8TlsTransport.StateFailed;
+        this.ZeroizeHandshakeSecrets();
+    }
+
+    void ZeroizeHandshakeSecrets() {
+        MySql8TlsTransport.WipeBytes(this.clientX25519Priv);
+        this.clientX25519Priv = null;
+        MySql8TlsTransport.WipeBytes(this.handshakeSecret);
+        this.handshakeSecret = null;
+        MySql8TlsTransport.WipeBytes(this.clientHsTraffic);
+        this.clientHsTraffic = null;
+        MySql8TlsTransport.WipeBytes(this.serverHsTraffic);
+        this.serverHsTraffic = null;
+        MySql8TlsTransport.WipeBytes(this.tls12MasterSecret);
+        this.tls12MasterSecret = null;
+    }
+
+    public void Close() {
+        this.ZeroizeHandshakeSecrets();
+        MySql8TlsTransport.WipeBytes(this.tls12ClientWriteKey);
+        this.tls12ClientWriteKey = null;
+        MySql8TlsTransport.WipeBytes(this.tls12ClientWriteIv);
+        this.tls12ClientWriteIv = null;
+        MySql8TlsTransport.WipeBytes(this.tls12ServerWriteKey);
+        this.tls12ServerWriteKey = null;
+        MySql8TlsTransport.WipeBytes(this.tls12ServerWriteIv);
+        this.tls12ServerWriteIv = null;
+        if (this.readCipher != null) {
+            this.readCipher!.Zeroize();
+            this.readCipher = null;
+        }
+        if (this.writeCipher != null) {
+            this.writeCipher!.Zeroize();
+            this.writeCipher = null;
+        }
+        if (this.state != MySql8TlsTransport.StateFailed) {
+            this.state = MySql8TlsTransport.StateClosed;
+        }
+    }
+
+    public void StartHandshake() {
+        if (this.state != MySql8TlsTransport.StateInitial) { return; }
+        this.clientRandom = MySql8TlsTransport.RandomBytes(32);
+        this.sessionId = MySql8TlsTransport.RandomBytes(32);
+        byte[] pubKey = new byte[0];
+        this.clientX25519Priv = Curve25519.GenerateKeyPair(out pubKey);
+        this.clientX25519Pub = pubKey;
+        if (this.clientRandom == null || this.sessionId == null
+            || this.clientX25519Priv == null || this.clientX25519Pub == null) {
+            this.Fail("TLS CSPRNG or X25519 key generation failed");
+            return;
+        }
+
+        byte[] ch = this.BuildClientHello();
+        this.preAuthHandshakeBytes = ch.Length;
+        this.transcript.Update(ch);
+        byte[] rec = TlsRecord.FormatPlaintext(
+            TlsRecord.ContentTypeHandshake, TlsRecord.VersionTls10, ch, 0, ch.Length);
+        if (rec == null) {
+            this.Fail("TLS ClientHello record framing failed");
+            return;
+        }
+        this.outNet.WriteBytes(rec);
+        this.state = MySql8TlsTransport.StateClientHelloSent;
+    }
+
+    byte[] BuildClientHello() {
+        TlsByteWriter w = new TlsByteWriter();
+        w.WriteU8(TlsRecord.HandshakeClientHello);
+        w.WriteU24(0);
+        w.WriteU16(TlsRecord.VersionTls12);
+        w.WriteBytes(this.clientRandom!);
+        w.WriteU8(32);
+        w.WriteBytes(this.sessionId!);
+
+        // TLS 1.3 + TLS 1.2 标准 AES-128-GCM-SHA256 套件（OpenSSL 1.1.1 / 3.x 默认内置启用）
+        w.WriteU16(6);
+        w.WriteU16(0x1301); // TLS_AES_128_GCM_SHA256
+        w.WriteU16(0xc02f); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        w.WriteU16(0xc02b); // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+
+        w.WriteU8(1);
+        w.WriteU8(0);
+
+        TlsByteWriter ext = new TlsByteWriter();
+        if (this.sniHost.Length > 0) {
+            int hlen = this.sniHost.Length;
+            ext.WriteU16(0);
+            ext.WriteU16(hlen + 5);
+            ext.WriteU16(hlen + 3);
+            ext.WriteU8(0);
+            ext.WriteU16(hlen);
+            for (int i = 0; i < hlen; i = i + 1) {
+                ext.WriteU8(this.sniHost[i] & 255);
+            }
+        }
+
+        // supported_groups (0x000a): 仅通告 X25519 (0x001d)，确保服务端精确选择 X25519
+        ext.WriteU16(10);
+        ext.WriteU16(4);
+        ext.WriteU16(2);
+        ext.WriteU16(0x001d);
+
+        // ec_point_formats (0x000b): uncompressed (0)
+        ext.WriteU16(11);
+        ext.WriteU16(2);
+        ext.WriteU8(1);
+        ext.WriteU8(0);
+
+        // signature_algorithms (0x000d): 覆盖 RSA-PSS / RSA-PKCS1 / ECDSA / Ed25519
+        ext.WriteU16(13);
+        ext.WriteU16(22);
+        ext.WriteU16(20);
+        ext.WriteU16(0x0804); // rsa_pss_rsae_sha256
+        ext.WriteU16(0x0805); // rsa_pss_rsae_sha384
+        ext.WriteU16(0x0806); // rsa_pss_rsae_sha512
+        ext.WriteU16(0x0403); // ecdsa_secp256r1_sha256
+        ext.WriteU16(0x0503); // ecdsa_secp384r1_sha384
+        ext.WriteU16(0x0603); // ecdsa_secp521r1_sha512
+        ext.WriteU16(0x0807); // ed25519
+        ext.WriteU16(0x0401); // rsa_pkcs1_sha256
+        ext.WriteU16(0x0501); // rsa_pkcs1_sha384
+        ext.WriteU16(0x0601); // rsa_pkcs1_sha512
+
+        // supported_versions (0x002b): TLS 1.3 (0x0304), TLS 1.2 (0x0303)
+        ext.WriteU16(43);
+        ext.WriteU16(5);
+        ext.WriteU8(4);
+        ext.WriteU16(TlsRecord.VersionTls13);
+        ext.WriteU16(TlsRecord.VersionTls12);
+
+        // key_share (0x0033): X25519 (0x001d) 32-byte public key
+        ext.WriteU16(51);
+        ext.WriteU16(38);
+        ext.WriteU16(36);
+        ext.WriteU16(0x001d);
+        ext.WriteU16(32);
+        ext.WriteBytes(this.clientX25519Pub!);
+
+        w.WriteU16(ext.Length());
+        w.WriteBytes(ext.ToArray());
+
+        int bodyLen = w.Length() - 4;
+        byte[] res = w.ToArray();
+        res[1] = (byte)((bodyLen >> 16) & 255);
+        res[2] = (byte)((bodyLen >> 8) & 255);
+        res[3] = (byte)(bodyLen & 255);
+        return res;
+    }
+
+    public void FeedNetwork(byte[] data, int offset, int len) {
+        if (data == null || len <= 0 || offset < 0 || offset > data.Length || len > data.Length - offset) { return; }
+        this.inNet.WriteBytes(data, offset, len);
+    }
+
+    public byte[]? DrainNetwork() {
+        if (this.outNet.Length() == 0) { return null; }
+        byte[] bytes = this.outNet.ToArray();
+        this.outNet.RemovePrefix(bytes.Length);
+        return bytes;
+    }
+
+    public int Step() {
+        if (this.state == MySql8TlsTransport.StateFailed) { return -1; }
+        if (this.state == MySql8TlsTransport.StateInitial) {
+            this.StartHandshake();
+            if (this.state == MySql8TlsTransport.StateFailed) { return -1; }
+        }
+
+        while (true) {
+            int netLen = this.inNet.Length();
+            if (netLen < 5) {
+                return this.state == MySql8TlsTransport.StateConnected ? 1 : 0;
+            }
+            int ctype = this.inNet.PeekU8(0);
+            int rver = this.inNet.PeekU16(1);
+            int rlen = this.inNet.PeekU16(3);
+            if (rver < TlsRecord.VersionTls10 || rver > TlsRecord.VersionTls12) {
+                this.Fail("unsupported TLS record version: " + Convert.ToString(rver));
+                return -1;
+            }
+            int maxRecLen = this.negotiatedVersion == TlsRecord.VersionTls13 ? 16640 : 18432;
+            if (rlen < 0 || rlen > maxRecLen) {
+                this.Fail("invalid TLS record length: " + Convert.ToString(rlen));
+                return -1;
+            }
+            if (netLen < 5 + rlen) {
+                return this.state == MySql8TlsTransport.StateConnected ? 1 : 0;
+            }
+
+            byte[] inBuf = this.inNet.Buffer();
+            int inHead = this.inNet.Head();
+            Buffer.BlockCopy(inBuf, inHead, this.recHeader, 0, 5);
+            int pOffset = inHead + 5;
+            this.inNet.RemovePrefix(5 + rlen);
+
+            int prevState = this.state;
+            int rc = this.ProcessRecord(ctype, this.recHeader, inBuf, pOffset, rlen);
+            if (rc < 0) { return -1; }
+            if (prevState != MySql8TlsTransport.StateConnected && this.state == MySql8TlsTransport.StateConnected) {
+                return 1;
+            }
+        }
+    }
+
+    int ProcessRecord(int ctype, byte[] header, byte[] inBuf, int pOffset, int pLen) {
+        if (ctype == TlsRecord.ContentTypeAlert && this.readCipher == null) {
+            if (pLen < 2) { this.Fail("malformed TLS alert"); return -1; }
+            int level = inBuf[pOffset] & 255;
+            int desc = inBuf[pOffset + 1] & 255;
+            if (desc == TlsRecord.AlertCloseNotify) {
+                this.state = MySql8TlsTransport.StateClosed;
+                return 0;
+            }
+            this.Fail("TLS alert from server: level=" + Convert.ToString(level) + ", desc=" + Convert.ToString(desc));
+            return -1;
+        }
+
+        if (ctype == TlsRecord.ContentTypeChangeCipherSpec) {
+            if (pLen != 1 || (inBuf[pOffset] & 255) != 1) {
+                this.Fail("invalid TLS ChangeCipherSpec");
+                return -1;
+            }
+            if (this.negotiatedVersion == TlsRecord.VersionTls13
+                || this.state == MySql8TlsTransport.StateTls13Handshake
+                || this.state == MySql8TlsTransport.StateClientHelloSent) {
+                return 0;
+            }
+            if (this.state == MySql8TlsTransport.StateTls12WaitingFinished && this.readCipher == null) {
+                if (this.tls12ServerWriteKey == null || this.tls12ServerWriteIv == null) {
+                    this.Fail("TLS 1.2 server read key missing before CCS");
+                    return -1;
+                }
+                this.readCipher = new TlsCipherState(TlsRecord.VersionTls12, this.tls12ServerWriteKey!, this.tls12ServerWriteIv!);
+                return 0;
+            }
+            this.Fail("unexpected TLS ChangeCipherSpec");
+            return -1;
+        }
+
+        if (this.readCipher != null) {
+            this.recType[0] = 0;
+            int plainLen = this.readCipher!.DecryptIntoDecBuf(header, inBuf, pOffset, pLen, this.recType);
+            if (plainLen < 0) {
+                this.Fail("TLS AEAD record decryption failed");
+                return -1;
+            }
+            byte[] dec = this.readCipher!.decBuf;
+            int innerType = this.recType[0];
+            if (innerType == TlsRecord.ContentTypeAlert) {
+                if (plainLen >= 2 && (dec[1] & 255) == TlsRecord.AlertCloseNotify) {
+                    this.state = MySql8TlsTransport.StateClosed;
+                    return 0;
+                }
+                int desc = plainLen >= 2 ? (dec[1] & 255) : -1;
+                this.Fail("encrypted TLS alert from server: desc=" + Convert.ToString(desc));
+                return -1;
+            }
+            if (innerType == TlsRecord.ContentTypeApplicationData) {
+                if (this.state != MySql8TlsTransport.StateConnected) {
+                    this.Fail("TLS application data before Finished");
+                    return -1;
+                }
+                if (plainLen > 0) {
+                    this.appReadBuf.WriteBytes(dec, 0, plainLen);
+                }
+                return 0;
+            }
+            if (innerType == TlsRecord.ContentTypeHandshake) {
+                if (plainLen <= 0) { this.Fail("empty encrypted handshake fragment"); return -1; }
+                return this.ProcessHandshakeSlice(dec, 0, plainLen);
+            }
+            this.Fail("unexpected encrypted TLS inner record type: " + Convert.ToString(innerType));
+            return -1;
+        }
+
+        if (ctype == TlsRecord.ContentTypeHandshake) {
+            if (pLen <= 0) { this.Fail("empty plaintext handshake fragment"); return -1; }
+            return this.ProcessHandshakeSlice(inBuf, pOffset, pLen);
+        }
+
+        this.Fail("unexpected plaintext TLS record type: " + Convert.ToString(ctype));
+        return -1;
+    }
+
+    int ProcessHandshakeSlice(byte[] data, int offset, int len) {
+        if (this.state != MySql8TlsTransport.StateConnected) {
+            if (this.preAuthHandshakeBytes > MySql8TlsTransport.MaxPreAuthHandshakeBytes - len) {
+                this.Fail("TLS handshake exceeds 256 KiB limit");
+                return -1;
+            }
+            this.preAuthHandshakeBytes = this.preAuthHandshakeBytes + len;
+        }
+        this.handshakeBuf.WriteBytes(data, offset, len);
+        while (this.handshakeBuf.Length() >= 4) {
+            int msgLen = this.handshakeBuf.PeekU8(1) * 65536
+                + this.handshakeBuf.PeekU8(2) * 256
+                + this.handshakeBuf.PeekU8(3);
+            if (msgLen < 0 || msgLen > MySql8TlsTransport.MaxPreAuthHandshakeBytes - 4) {
+                this.Fail("TLS handshake message too large");
+                return -1;
+            }
+            int total = 4 + msgLen;
+            if (this.handshakeBuf.Length() < total) { return 0; }
+            byte[] fullMsg = new byte[total];
+            Buffer.BlockCopy(this.handshakeBuf.Buffer(), this.handshakeBuf.Head(), fullMsg, 0, total);
+            this.handshakeBuf.RemovePrefix(total);
+            byte[] body = new byte[msgLen];
+            if (msgLen > 0) { Buffer.BlockCopy(fullMsg, 4, body, 0, msgLen); }
+            int rc = this.ProcessHandshakeMessage(fullMsg[0] & 255, fullMsg, body);
+            if (rc < 0) { return -1; }
+        }
+        return 0;
+    }
+
+    static bool IsHelloRetryRandom(byte[]? rnd) {
+        if (rnd == null || rnd.Length < 32) { return false; }
+        return (rnd[0] & 255) == 0xCF && (rnd[1] & 255) == 0x21
+            && (rnd[2] & 255) == 0xAD && (rnd[3] & 255) == 0x74
+            && (rnd[4] & 255) == 0xE5 && (rnd[5] & 255) == 0x9A
+            && (rnd[6] & 255) == 0x61 && (rnd[7] & 255) == 0x11;
+    }
+
+    int ProcessHandshakeMessage(int msgType, byte[] fullMsg, byte[] body) {
+        if (msgType == TlsRecord.HandshakeServerHello) {
+            return this.HandleServerHello(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeEncryptedExtensions) {
+            if (this.state != MySql8TlsTransport.StateTls13Handshake || this.receivedEncryptedExtensions || body.Length < 2) {
+                this.Fail("unexpected TLS 1.3 EncryptedExtensions");
+                return -1;
+            }
+            TlsByteReader er = new TlsByteReader(body, 0, body.Length);
+            int extLen = er.ReadU16();
+            if (extLen != er.Remaining()) {
+                this.Fail("malformed TLS 1.3 EncryptedExtensions");
+                return -1;
+            }
+            this.receivedEncryptedExtensions = true;
+            this.transcript.Update(fullMsg);
+            return 0;
+        }
+        if (msgType == TlsRecord.HandshakeCertificateRequest) {
+            return this.HandleCertificateRequest(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeCertificate) {
+            return this.HandleCertificate(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeCertificateStatus) {
+            if (this.state != MySql8TlsTransport.StateTls12Handshake) {
+                this.Fail("unexpected TLS CertificateStatus");
+                return -1;
+            }
+            this.transcript.Update(fullMsg);
+            return 0;
+        }
+        if (msgType == TlsRecord.HandshakeCertificateVerify) {
+            if (this.state != MySql8TlsTransport.StateTls13Handshake || !this.receivedPeerCert || body.Length < 4) {
+                this.Fail("unexpected TLS 1.3 CertificateVerify");
+                return -1;
+            }
+            TlsByteReader vr = new TlsByteReader(body, 0, body.Length);
+            vr.ReadU16(); // SignatureScheme
+            int sigLen = vr.ReadU16();
+            if (sigLen <= 0 || sigLen != vr.Remaining()) {
+                this.Fail("malformed TLS 1.3 CertificateVerify");
+                return -1;
+            }
+            this.receivedCertVerify = true;
+            this.transcript.Update(fullMsg);
+            return 0;
+        }
+        if (msgType == TlsRecord.HandshakeServerKeyExchange) {
+            return this.HandleServerKeyExchangeTls12(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeServerHelloDone) {
+            return this.HandleServerHelloDoneTls12(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeFinished) {
+            if (this.negotiatedVersion == TlsRecord.VersionTls13) {
+                return this.HandleFinishedTls13(fullMsg, body);
+            }
+            return this.HandleFinishedTls12(fullMsg, body);
+        }
+        if (msgType == TlsRecord.HandshakeNewSessionTicket) {
+            if (this.negotiatedVersion == TlsRecord.VersionTls12 && this.state == MySql8TlsTransport.StateTls12WaitingFinished) {
+                this.transcript.Update(fullMsg);
+                return 0;
+            }
+            if (this.negotiatedVersion == TlsRecord.VersionTls13 && this.state == MySql8TlsTransport.StateConnected) {
+                return 0;
+            }
+            this.Fail("unexpected TLS NewSessionTicket");
+            return -1;
+        }
+        this.Fail("unsupported TLS handshake message type: " + Convert.ToString(msgType));
+        return -1;
+    }
+
+    int HandleServerHello(byte[] fullMsg, byte[] body) {
+        if (this.state != MySql8TlsTransport.StateClientHelloSent || this.readCipher != null) {
+            this.Fail("unexpected ServerHello");
+            return -1;
+        }
+        TlsByteReader r = new TlsByteReader(body, 0, body.Length);
+        if (r.Remaining() < 38) { this.Fail("truncated ServerHello"); return -1; }
+
+        int legacyVer = r.ReadU16();
+        byte[] parsedRandom = r.ReadBytes(32);
+        if (MySql8TlsTransport.IsHelloRetryRandom(parsedRandom)) {
+            this.Fail("TLS 1.3 HelloRetryRequest unsupported (server rejected X25519)");
+            return -1;
+        }
+        int sidLen = r.ReadU8();
+        if (sidLen < 0 || sidLen > 32 || !r.Has(sidLen + 3)) {
+            this.Fail("invalid ServerHello session_id");
+            return -1;
+        }
+        if (sidLen > 0) { r.Skip(sidLen); }
+        int suite = r.ReadU16();
+        int comp = r.ReadU8();
+        int selectedVersion = legacyVer;
+        byte[]? serverShare = null;
+
+        if (r.Remaining() > 0) {
+            if (!r.Has(2)) { this.Fail("truncated ServerHello extensions"); return -1; }
+            int extTotal = r.ReadU16();
+            if (extTotal != r.Remaining()) { this.Fail("ServerHello extensions length mismatch"); return -1; }
+            while (r.Remaining() > 0) {
+                if (!r.Has(4)) { this.Fail("truncated ServerHello extension"); return -1; }
+                int extType = r.ReadU16();
+                int extLen = r.ReadU16();
+                if (!r.Has(extLen)) { this.Fail("ServerHello extension overflow"); return -1; }
+                if (extType == 43) {
+                    if (extLen != 2) { this.Fail("invalid ServerHello supported_versions"); return -1; }
+                    selectedVersion = r.ReadU16();
+                } else if (extType == 51) {
+                    if (extLen != 36) { this.Fail("ServerHello key_share is not 32-byte X25519"); return -1; }
+                    int grp = r.ReadU16();
+                    int klen = r.ReadU16();
+                    if (grp != 0x001d || klen != 32) { this.Fail("ServerHello key_share group mismatch"); return -1; }
+                    serverShare = r.ReadBytes(32);
+                } else {
+                    r.Skip(extLen);
+                }
+            }
+        }
+
+        if (comp != 0 || legacyVer != TlsRecord.VersionTls12) {
+            this.Fail("unsupported TLS ServerHello parameters");
+            return -1;
+        }
+        this.serverRandom = parsedRandom;
+        this.negotiatedCipherSuite = suite;
+        this.transcript.Update(fullMsg);
+
+        if (selectedVersion == TlsRecord.VersionTls13) {
+            if (suite != 0x1301 || serverShare == null || serverShare!.Length != 32) {
+                this.Fail("unsupported TLS 1.3 cipher suite or missing X25519 key_share");
+                return -1;
+            }
+            this.negotiatedVersion = TlsRecord.VersionTls13;
+            this.serverX25519Pub = serverShare;
+
+            byte[]? sharedSecret = null;
+            try {
+                sharedSecret = Curve25519.DeriveSharedSecret(this.clientX25519Priv!, this.serverX25519Pub!);
+            } catch (Exception) {
+                sharedSecret = null;
+            }
+            MySql8TlsTransport.WipeBytes(this.clientX25519Priv);
+            this.clientX25519Priv = null;
+            if (sharedSecret == null) {
+                this.Fail("TLS 1.3 X25519 shared secret derivation failed");
+                return -1;
+            }
+
+            byte[] zeros32 = new byte[32];
+            byte[] earlySecret = Hkdf.Extract(null, zeros32);
+            byte[] emptyHash = Sha256.Hash(new byte[0], 0);
+            byte[] derivedSecret = Hkdf.ExpandLabel(earlySecret, "derived", emptyHash, 32);
+            this.handshakeSecret = Hkdf.Extract(derivedSecret, sharedSecret);
+            MySql8TlsTransport.WipeBytes(sharedSecret);
+            MySql8TlsTransport.WipeBytes(earlySecret);
+            MySql8TlsTransport.WipeBytes(derivedSecret);
+
+            byte[] helloHash = this.transcript.CurrentHash();
+            this.clientHsTraffic = Hkdf.ExpandLabel(this.handshakeSecret!, "c hs traffic", helloHash, 32);
+            this.serverHsTraffic = Hkdf.ExpandLabel(this.handshakeSecret!, "s hs traffic", helloHash, 32);
+
+            byte[] clientHsKey = Hkdf.ExpandLabel(this.clientHsTraffic!, "key", null, 16);
+            byte[] clientHsIv = Hkdf.ExpandLabel(this.clientHsTraffic!, "iv", null, 12);
+            byte[] serverHsKey = Hkdf.ExpandLabel(this.serverHsTraffic!, "key", null, 16);
+            byte[] serverHsIv = Hkdf.ExpandLabel(this.serverHsTraffic!, "iv", null, 12);
+
+            this.writeCipher = new TlsCipherState(TlsRecord.VersionTls13, clientHsKey, clientHsIv);
+            this.readCipher = new TlsCipherState(TlsRecord.VersionTls13, serverHsKey, serverHsIv);
+
+            byte[] dummyCcs = new byte[1];
+            dummyCcs[0] = 1;
+            byte[] ccsRec = TlsRecord.FormatPlaintext(
+                TlsRecord.ContentTypeChangeCipherSpec, TlsRecord.VersionTls12, dummyCcs, 0, 1);
+            if (ccsRec != null) { this.outNet.WriteBytes(ccsRec); }
+
+            this.state = MySql8TlsTransport.StateTls13Handshake;
+            return 0;
+        }
+
+        if (selectedVersion == TlsRecord.VersionTls12 && (suite == 0xc02f || suite == 0xc02b)) {
+            this.negotiatedVersion = TlsRecord.VersionTls12;
+            this.state = MySql8TlsTransport.StateTls12Handshake;
+            return 0;
+        }
+
+        this.Fail("unsupported TLS version/suite from MySQL server: ver=" + Convert.ToString(selectedVersion)
+            + " suite=" + Convert.ToString(suite));
+        return -1;
+    }
+
+    int HandleCertificateRequest(byte[] fullMsg, byte[] body) {
+        if (this.clientCertRequested) {
+            this.Fail("duplicate TLS CertificateRequest");
+            return -1;
+        }
+        if (this.negotiatedVersion == TlsRecord.VersionTls13) {
+            TlsByteReader r = new TlsByteReader(body, 0, body.Length);
+            int ctxLen = r.ReadU8();
+            if (ctxLen < 0 || !r.Has(ctxLen + 2)) {
+                this.Fail("malformed TLS 1.3 CertificateRequest");
+                return -1;
+            }
+            this.clientCertRequestContext = ctxLen > 0 ? r.ReadBytes(ctxLen) : new byte[0];
+        }
+        this.clientCertRequested = true;
+        this.transcript.Update(fullMsg);
+        return 0;
+    }
+
+    // 校验服务端 Certificate 握手帧与 ASN.1 DER SEQUENCE 包络，兼容无 v3 extensions [3] 的 MySQL 8 自动生成自签名证书。
+    int HandleCertificate(byte[] fullMsg, byte[] body) {
+        if (this.receivedPeerCert
+            || (this.state != MySql8TlsTransport.StateTls13Handshake && this.state != MySql8TlsTransport.StateTls12Handshake)) {
+            this.Fail("unexpected TLS server Certificate");
+            return -1;
+        }
+        TlsByteReader r = new TlsByteReader(body, 0, body.Length);
+        if (this.negotiatedVersion == TlsRecord.VersionTls13) {
+            int ctxLen = r.ReadU8();
+            if (ctxLen != 0) { this.Fail("unexpected TLS 1.3 server Certificate context"); return -1; }
+        }
+        int totalLen = r.ReadU24();
+        if (totalLen <= 0 || totalLen != r.Remaining()) {
+            this.Fail("invalid TLS Certificate list length");
+            return -1;
+        }
+        int certCount = 0;
+        while (r.Remaining() > 0) {
+            int certLen = r.ReadU24();
+            if (certLen < 16 || !r.Has(certLen)) {
+                this.Fail("invalid X.509 certificate entry in TLS handshake");
+                return -1;
+            }
+            byte[] der = r.ReadBytes(certLen);
+            if (der == null || (der[0] & 255) != 0x30) {
+                this.Fail("malformed X.509 DER header in TLS Certificate");
+                return -1;
+            }
+            certCount = certCount + 1;
+            if (this.negotiatedVersion == TlsRecord.VersionTls13) {
+                if (!r.Has(2)) { this.Fail("truncated TLS 1.3 Certificate entry extensions"); return -1; }
+                int extLen = r.ReadU16();
+                if (extLen < 0 || !r.Has(extLen)) { this.Fail("invalid TLS 1.3 Certificate entry extensions"); return -1; }
+                if (extLen > 0) { r.Skip(extLen); }
+            }
+        }
+        if (certCount == 0) {
+            this.Fail("empty server Certificate chain");
+            return -1;
+        }
+        this.receivedPeerCert = true;
+        this.transcript.Update(fullMsg);
+        return 0;
+    }
+
+    int SendEmptyClientCertTls13() {
+        int ctxLen = this.clientCertRequestContext != null ? this.clientCertRequestContext!.Length : 0;
+        TlsByteWriter m = new TlsByteWriter();
+        m.WriteU8(TlsRecord.HandshakeCertificate);
+        m.WriteU24(1 + ctxLen + 3);
+        m.WriteU8(ctxLen);
+        if (ctxLen > 0) { m.WriteBytes(this.clientCertRequestContext!); }
+        m.WriteU24(0);
+        byte[] msg = m.ToArray();
+        this.transcript.Update(msg);
+        byte[] enc = this.writeCipher!.Encrypt(TlsRecord.ContentTypeHandshake, msg, 0, msg.Length);
+        if (enc == null) {
+            this.Fail("failed to encrypt empty client Certificate");
+            return -1;
+        }
+        this.outNet.WriteBytes(enc);
+        return 0;
+    }
+
+    int HandleFinishedTls13(byte[] fullMsg, byte[] body) {
+        if (this.state != MySql8TlsTransport.StateTls13Handshake
+            || !this.receivedEncryptedExtensions || !this.receivedPeerCert || !this.receivedCertVerify
+            || this.readCipher == null || this.writeCipher == null
+            || this.handshakeSecret == null || this.serverHsTraffic == null || this.clientHsTraffic == null) {
+            this.Fail("incomplete TLS 1.3 server flight before Finished");
+            return -1;
+        }
+
+        byte[] serverFinKey = Hkdf.ExpandLabel(this.serverHsTraffic!, "finished", null, 32);
+        byte[] th = this.transcript.CurrentHash();
+        byte[] expected = Hmac.Sha256(serverFinKey, serverFinKey.Length, th, th.Length);
+        MySql8TlsTransport.WipeBytes(serverFinKey);
+        if (body.Length != 32 || expected == null) {
+            this.Fail("TLS 1.3 Server Finished length mismatch");
+            return -1;
+        }
+        int diff = 0;
+        for (int i = 0; i < 32; i = i + 1) {
+            diff = diff | ((body[i] & 255) ^ (expected[i] & 255));
+        }
+        if (diff != 0) {
+            this.Fail("TLS 1.3 Server Finished MAC mismatch");
+            return -1;
+        }
+
+        this.transcript.Update(fullMsg);
+        byte[] hApp = this.transcript.CurrentHash();
+
+        if (this.clientCertRequested) {
+            if (this.SendEmptyClientCertTls13() < 0) { return -1; }
+        }
+
+        byte[] clientFinKey = Hkdf.ExpandLabel(this.clientHsTraffic!, "finished", null, 32);
+        byte[] thClient = this.transcript.CurrentHash();
+        byte[] clientVerify = Hmac.Sha256(clientFinKey, clientFinKey.Length, thClient, thClient.Length);
+        MySql8TlsTransport.WipeBytes(clientFinKey);
+
+        byte[] finMsg = new byte[36];
+        finMsg[0] = (byte)TlsRecord.HandshakeFinished;
+        finMsg[1] = 0;
+        finMsg[2] = 0;
+        finMsg[3] = 32;
+        Buffer.BlockCopy(clientVerify, 0, finMsg, 4, 32);
+        this.transcript.Update(finMsg);
+
+        byte[] encFin = this.writeCipher!.Encrypt(TlsRecord.ContentTypeHandshake, finMsg, 0, finMsg.Length);
+        if (encFin == null) {
+            this.Fail("failed to encrypt TLS 1.3 Client Finished");
+            return -1;
+        }
+        this.outNet.WriteBytes(encFin);
+
+        byte[] zero32 = new byte[32];
+        byte[] emptyHash = Sha256.Hash(new byte[0], 0);
+        byte[] derived = Hkdf.ExpandLabel(this.handshakeSecret!, "derived", emptyHash, 32);
+        byte[] master = Hkdf.Extract(derived, zero32);
+        byte[] cApp = Hkdf.ExpandLabel(master, "c ap traffic", hApp, 32);
+        byte[] sApp = Hkdf.ExpandLabel(master, "s ap traffic", hApp, 32);
+        byte[] cKey = Hkdf.ExpandLabel(cApp, "key", null, 16);
+        byte[] cIv = Hkdf.ExpandLabel(cApp, "iv", null, 12);
+        byte[] sKey = Hkdf.ExpandLabel(sApp, "key", null, 16);
+        byte[] sIv = Hkdf.ExpandLabel(sApp, "iv", null, 12);
+
+        MySql8TlsTransport.WipeBytes(derived);
+        MySql8TlsTransport.WipeBytes(master);
+        MySql8TlsTransport.WipeBytes(cApp);
+        MySql8TlsTransport.WipeBytes(sApp);
+        this.writeCipher!.Zeroize();
+        this.readCipher!.Zeroize();
+        this.ZeroizeHandshakeSecrets();
+
+        this.writeCipher = new TlsCipherState(TlsRecord.VersionTls13, cKey, cIv);
+        this.readCipher = new TlsCipherState(TlsRecord.VersionTls13, sKey, sIv);
+        this.state = MySql8TlsTransport.StateConnected;
+        return 1;
+    }
+
+    int HandleServerKeyExchangeTls12(byte[] fullMsg, byte[] body) {
+        if (this.state != MySql8TlsTransport.StateTls12Handshake || !this.receivedPeerCert || body.Length < 41) {
+            this.Fail("unexpected TLS 1.2 ServerKeyExchange");
+            return -1;
+        }
+        TlsByteReader r = new TlsByteReader(body, 0, body.Length);
+        int curveType = r.ReadU8();
+        int namedCurve = r.ReadU16();
+        int pubLen = r.ReadU8();
+        if (curveType != 3 || namedCurve != 29 || pubLen != 32 || !r.Has(36)) {
+            this.Fail("TLS 1.2 ServerKeyExchange is not X25519");
+            return -1;
+        }
+        this.serverX25519Pub = r.ReadBytes(32);
+        r.ReadU16(); // sig scheme
+        int sigLen = r.ReadU16();
+        if (sigLen <= 0 || sigLen != r.Remaining()) {
+            this.Fail("malformed TLS 1.2 ServerKeyExchange signature");
+            return -1;
+        }
+        this.transcript.Update(fullMsg);
+        return 0;
+    }
+
+    int HandleServerHelloDoneTls12(byte[] fullMsg, byte[] body) {
+        if (this.state != MySql8TlsTransport.StateTls12Handshake || body.Length != 0
+            || !this.receivedPeerCert || this.serverX25519Pub == null
+            || this.clientX25519Priv == null || this.clientX25519Pub == null) {
+            this.Fail("unexpected TLS 1.2 ServerHelloDone");
+            return -1;
+        }
+        this.transcript.Update(fullMsg);
+
+        byte[]? pms = null;
+        try {
+            pms = Curve25519.DeriveSharedSecret(this.clientX25519Priv!, this.serverX25519Pub!);
+        } catch (Exception) {
+            pms = null;
+        }
+        MySql8TlsTransport.WipeBytes(this.clientX25519Priv);
+        this.clientX25519Priv = null;
+        if (pms == null) {
+            this.Fail("TLS 1.2 X25519 shared secret derivation failed");
+            return -1;
+        }
+
+        if (this.clientCertRequested) {
+            byte[] emptyCert = new byte[7];
+            emptyCert[0] = (byte)TlsRecord.HandshakeCertificate;
+            emptyCert[1] = 0; emptyCert[2] = 0; emptyCert[3] = 3;
+            emptyCert[4] = 0; emptyCert[5] = 0; emptyCert[6] = 0;
+            this.transcript.Update(emptyCert);
+            this.outNet.WriteBytes(TlsRecord.FormatPlaintext(
+                TlsRecord.ContentTypeHandshake, TlsRecord.VersionTls12, emptyCert, 0, emptyCert.Length));
+        }
+
+        byte[] cke = new byte[37];
+        cke[0] = (byte)TlsRecord.HandshakeClientKeyExchange;
+        cke[1] = 0; cke[2] = 0; cke[3] = 33;
+        cke[4] = 32;
+        Buffer.BlockCopy(this.clientX25519Pub!, 0, cke, 5, 32);
+        this.transcript.Update(cke);
+        this.outNet.WriteBytes(TlsRecord.FormatPlaintext(
+            TlsRecord.ContentTypeHandshake, TlsRecord.VersionTls12, cke, 0, cke.Length));
+
+        byte[] seed = new byte[64];
+        Buffer.BlockCopy(this.clientRandom!, 0, seed, 0, 32);
+        Buffer.BlockCopy(this.serverRandom!, 0, seed, 32, 32);
+        this.tls12MasterSecret = Hkdf.Tls12Prf(pms, "master secret", seed, 48);
+        MySql8TlsTransport.WipeBytes(pms);
+
+        byte[] kbSeed = new byte[64];
+        Buffer.BlockCopy(this.serverRandom!, 0, kbSeed, 0, 32);
+        Buffer.BlockCopy(this.clientRandom!, 0, kbSeed, 32, 32);
+        byte[] kb = Hkdf.Tls12Prf(this.tls12MasterSecret!, "key expansion", kbSeed, 40);
+
+        byte[] cKey = new byte[16];
+        byte[] sKey = new byte[16];
+        byte[] cIv = new byte[4];
+        byte[] sIv = new byte[4];
+        Buffer.BlockCopy(kb, 0, cKey, 0, 16);
+        Buffer.BlockCopy(kb, 16, sKey, 0, 16);
+        Buffer.BlockCopy(kb, 32, cIv, 0, 4);
+        Buffer.BlockCopy(kb, 36, sIv, 0, 4);
+        MySql8TlsTransport.WipeBytes(kb);
+
+        this.tls12ClientWriteKey = cKey;
+        this.tls12ClientWriteIv = cIv;
+        this.tls12ServerWriteKey = sKey;
+        this.tls12ServerWriteIv = sIv;
+
+        byte[] ccs = new byte[1];
+        ccs[0] = 1;
+        this.outNet.WriteBytes(TlsRecord.FormatPlaintext(
+            TlsRecord.ContentTypeChangeCipherSpec, TlsRecord.VersionTls12, ccs, 0, 1));
+
+        this.writeCipher = new TlsCipherState(TlsRecord.VersionTls12, cKey, cIv);
+        byte[] th = this.transcript.CurrentHash();
+        byte[] verify = Hkdf.Tls12Prf(this.tls12MasterSecret!, "client finished", th, 12);
+        byte[] finMsg = new byte[16];
+        finMsg[0] = (byte)TlsRecord.HandshakeFinished;
+        finMsg[1] = 0; finMsg[2] = 0; finMsg[3] = 12;
+        Buffer.BlockCopy(verify, 0, finMsg, 4, 12);
+        this.transcript.Update(finMsg);
+
+        byte[] encFin = this.writeCipher!.Encrypt(TlsRecord.ContentTypeHandshake, finMsg, 0, finMsg.Length);
+        if (encFin == null) {
+            this.Fail("failed to encrypt TLS 1.2 Client Finished");
+            return -1;
+        }
+        this.outNet.WriteBytes(encFin);
+        this.state = MySql8TlsTransport.StateTls12WaitingFinished;
+        return 0;
+    }
+
+    int HandleFinishedTls12(byte[] fullMsg, byte[] body) {
+        if (this.state != MySql8TlsTransport.StateTls12WaitingFinished
+            || this.readCipher == null || this.tls12MasterSecret == null || body.Length != 12) {
+            this.Fail("unexpected TLS 1.2 Server Finished");
+            return -1;
+        }
+        byte[] th = this.transcript.CurrentHash();
+        byte[] expected = Hkdf.Tls12Prf(this.tls12MasterSecret!, "server finished", th, 12);
+        int diff = 0;
+        for (int i = 0; i < 12; i = i + 1) {
+            diff = diff | ((body[i] & 255) ^ (expected[i] & 255));
+        }
+        if (diff != 0) {
+            this.Fail("TLS 1.2 Server Finished MAC mismatch");
+            return -1;
+        }
+        this.transcript.Update(fullMsg);
+        this.ZeroizeHandshakeSecrets();
+        this.state = MySql8TlsTransport.StateConnected;
+        return 1;
+    }
+
+    public int SendAppData(byte[] data, int offset, int len) {
+        if (this.state != MySql8TlsTransport.StateConnected || this.writeCipher == null) {
+            this.Fail("TLS transport not connected");
+            return -1;
+        }
+        if (data == null || offset < 0 || len < 0 || offset + len > data.Length) { return -1; }
+        if (len == 0) { return 0; }
+        int sent = 0;
+        while (sent < len) {
+            int chunk = len - sent;
+            if (chunk > 16384) { chunk = 16384; }
+            int recLen = this.writeCipher!.RecordLen(chunk);
+            this.outNet.EnsureCap(recLen);
+            int encLen = this.writeCipher!.EncryptToBuf(
+                TlsRecord.ContentTypeApplicationData,
+                data,
+                offset + sent,
+                chunk,
+                this.outNet.Buffer(),
+                this.outNet.Head() + this.outNet.Length());
+            if (encLen <= 0) {
+                this.Fail("TLS record encryption failed");
+                return -1;
+            }
+            this.outNet.Advance(encLen);
+            sent = sent + chunk;
+        }
+        return sent;
+    }
+
+    public int RecvAppData(byte[] dst, int offset, int maxLen) {
+        if (dst == null || offset < 0 || maxLen <= 0 || offset >= dst.Length) { return 0; }
+        int avail = this.appReadBuf.Length();
+        if (avail <= 0) { return 0; }
+        int take = avail < maxLen ? avail : maxLen;
+        int cap = dst.Length - offset;
+        if (take > cap) { take = cap; }
+        if (take > 0) {
+            Buffer.BlockCopy(this.appReadBuf.Buffer(), this.appReadBuf.Head(), dst, offset, take);
+            this.appReadBuf.RemovePrefix(take);
+        }
+        return take;
+    }
+
+    async bool FlushOutNetAsync(nint sock) {
+        int pending = this.outNet.Length();
+        if (pending <= 0) { return true; }
+        byte[] buf = this.outNet.Buffer();
+        int off = this.outNet.Head();
+        int sentTotal = 0;
+        while (sentTotal < pending) {
+            int n = await Socket.SendBytesAsync(sock, buf, off + sentTotal, pending - sentTotal);
+            if (n <= 0) {
+                this.Fail("socket write failed during TLS flush");
+                return false;
+            }
+            sentTotal = sentTotal + n;
+        }
+        this.outNet.RemovePrefix(pending);
+        return true;
+    }
+
+    public async bool HandshakeOnSocketAsync(nint sock, int timeoutMs) {
+        int stepRc = this.Step();
+        if (stepRc < 0) { return false; }
+        if (!(await this.FlushOutNetAsync(sock))) { return false; }
+
+        while (this.state != MySql8TlsTransport.StateConnected) {
+            if (this.state == MySql8TlsTransport.StateFailed || this.state == MySql8TlsTransport.StateClosed) {
+                if (this.lastError.Length == 0) { this.lastError = "TLS handshake closed by peer"; }
+                return false;
+            }
+            int n = await Socket.RecvBytesAsync(sock, this.netReadScratch, this.netReadScratch.Length, timeoutMs);
+            if (n < 0) {
+                this.Fail("TLS handshake timed out");
+                return false;
+            }
+            if (n == 0) {
+                this.Fail("TLS handshake connection closed by server");
+                return false;
+            }
+            this.FeedNetwork(this.netReadScratch, 0, n);
+            stepRc = this.Step();
+            if (stepRc < 0) {
+                if (this.outNet.Length() > 0) { await this.FlushOutNetAsync(sock); }
+                return false;
+            }
+            if (!(await this.FlushOutNetAsync(sock))) { return false; }
+        }
+        return await this.FlushOutNetAsync(sock);
+    }
+
+    public async int SendExactAsync(nint sock, byte[] data, int offset, int len) {
+        int queued = this.SendAppData(data, offset, len);
+        if (queued < 0) { return -1; }
+        if (!(await this.FlushOutNetAsync(sock))) { return -1; }
+        return len;
+    }
+
+    public async int RecvExactAsync(nint sock, byte[] dst, int offset, int need, int timeoutMs) {
+        if (need <= 0) { return 0; }
+        int got = this.RecvAppData(dst, offset, need);
+        while (got < need) {
+            if (this.inNet.Length() >= 5) {
+                int stepRc = this.Step();
+                if (stepRc < 0) { return got; }
+                int more = this.RecvAppData(dst, offset + got, need - got);
+                if (more > 0) {
+                    got = got + more;
+                    continue;
+                }
+            }
+            if (this.state == MySql8TlsTransport.StateClosed || this.state == MySql8TlsTransport.StateFailed) {
+                return got;
+            }
+            int n = await Socket.RecvBytesAsync(sock, this.netReadScratch, this.netReadScratch.Length, timeoutMs);
+            if (n <= 0) {
+                if (n < 0) { this.Fail("TLS read timed out"); }
+                return got;
+            }
+            this.FeedNetwork(this.netReadScratch, 0, n);
+            int rc = this.Step();
+            if (rc < 0) { return got; }
+            if (this.outNet.Length() > 0) {
+                if (!(await this.FlushOutNetAsync(sock))) { return got; }
+            }
+            got = got + this.RecvAppData(dst, offset + got, need - got);
+        }
+        return got;
+    }
+}

@@ -1,0 +1,926 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using Zan.Data;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// Redis 增量 SCAN 游标分页浏览结果快照（面向 10 万 / 100 万+ Key 零阻塞管理）。
+[ThreadSafe]
+public class RedisScanPageOutcome {
+    public bool ok = true;
+    public string error = "";
+    public int dbIndex = 0;
+    public long dbTotalKeys = 0L;
+    public string startCursor = "0";
+    public string nextCursor = "0";
+    public bool scanExhausted = true;
+    public int roundsExecuted = 0;
+    public long elapsedMs = 0L;
+    public string executedSummary = "";
+    public DbResult? table = null;
+}
+
+// DbSession Redis 多逻辑库 (db0..dbN) 与百万级 Key 增量游标治理分片：
+// 1. O(1) 连接元数据探测：通过 INFO server + CONFIG GET databases + INFO keyspace 一步获取全部 db0..dbN 的精确键数与过期键数，连接时零 KEYS *、零全库 SCAN；
+// 2. 单连接多标签页库隔离：内置协程互斥门控与当前物理槽位记忆 (activeRedisSelectedDb)，多标签页并行浏览 db0 / db2 绝不串库；
+// 3. 游标链增量 SCAN + 稀疏过滤有界保护：单页最多执行 25 轮 SCAN 批次，在百万/千万 Key 库中做稀疏模式检索（如 order:9999:*）也不会卡死 Redis 主线程或 UI，保留真实游标可继续向后扫描；
+// 4. 大 Key 有界安全检视与异步回收：废除无界 HGETALL / SMEMBERS / 超大 GET，统一改用 HLEN+HSCAN / SCARD+SSCAN / LLEN+LRANGE / ZCARD+ZRANGE / STRLEN+GETRANGE(64KB)，删除优先走非阻塞 UNLINK（自动回退 DEL）。
+public partial class DbSession {
+    public const int RedisMatchModeGlob = 0;
+    public const int RedisMatchModeContains = 1;
+    public const int RedisMatchModeExact = 2;
+
+    const int MaxBigStringPreviewBytes = 65536;
+    const int MaxCollectionPreviewItems = 200;
+    const int MaxInlineMetaProbePerPage = 150;
+
+    internal int activeRedisSelectedDb = 0;
+    object redisGateLock = new object();
+    bool redisGateBusy = false;
+    Queue<AsyncGate>? redisGateWaiters = null;
+
+    async bool AcquireRedisGateAsync() {
+        AsyncGate? g = null;
+        lock (this.redisGateLock) {
+            if (!this.redisGateBusy) {
+                this.redisGateBusy = true;
+                return true;
+            }
+            g = new AsyncGate();
+            if (this.redisGateWaiters == null) {
+                this.redisGateWaiters = new Queue<AsyncGate>();
+            }
+            this.redisGateWaiters!.Enqueue(g);
+        }
+        bool acquired = false;
+        try {
+            await g!.Wait();
+            acquired = true;
+            return true;
+        } finally {
+            g!.Close();
+            if (!acquired) {
+                bool removed = false;
+                lock (this.redisGateLock) {
+                    if (this.redisGateWaiters != null) {
+                        int n = this.redisGateWaiters!.Count();
+                        for (int i = 0; i < n; i = i + 1) {
+                            AsyncGate cur = this.redisGateWaiters!.Dequeue();
+                            if (cur == g) { removed = true; }
+                            else { this.redisGateWaiters!.Enqueue(cur); }
+                        }
+                    }
+                }
+                if (!removed) { this.ReleaseRedisGate(); }
+            }
+        }
+    }
+
+    void ReleaseRedisGate() {
+        lock (this.redisGateLock) {
+            if (this.redisGateWaiters != null && this.redisGateWaiters!.Count() > 0) {
+                AsyncGate next = this.redisGateWaiters!.Dequeue();
+                next.Signal();
+            } else {
+                this.redisGateBusy = false;
+            }
+        }
+    }
+
+    async bool SelectRedisDbLockedAsync(int dbIndex) {
+        if (this.redisClient == null) { return false; }
+        int target = dbIndex >= 0 ? dbIndex : 0;
+        if (target == this.activeRedisSelectedDb) {
+            return true;
+        }
+        bool ok = await this.redisClient!.SelectAsync(target);
+        if (ok) {
+            this.activeRedisSelectedDb = target;
+        }
+        return ok;
+    }
+
+    static long ParseNonNegLongSlice(string s, int start, int end) {
+        if (s == null || start >= end || start < 0 || end > s.Length) { return 0L; }
+        long v = 0L;
+        for (int i = start; i < end; i = i + 1) {
+            int d = (s[i] & 255) - 48;
+            if (d < 0 || d > 9) { break; }
+            if (v <= 922337203685477580L) {
+                v = v * 10L + (long)d;
+            }
+        }
+        return v;
+    }
+
+    public static int ParseRedisDbIndex(string dbLabel) {
+        if (dbLabel == null || dbLabel.Length == 0) { return 0; }
+        string s = dbLabel.Trim().ToLower();
+        int start = s.StartsWith("db") ? 2 : 0;
+        if (start >= s.Length) { return 0; }
+        int val = 0;
+        for (int i = start; i < s.Length; i = i + 1) {
+            int d = (s[i] & 255) - 48;
+            if (d < 0 || d > 9) { break; }
+            val = val * 10 + d;
+        }
+        return val >= 0 ? val : 0;
+    }
+
+    public static string ParseRedisInfoVersion(string infoServer) {
+        if (infoServer == null || infoServer.Length == 0) { return "Redis"; }
+        List<string> lines = infoServer.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (ln.StartsWith("redis_version:")) {
+                string v = ln.Substring(14, ln.Length - 14).Trim();
+                if (v.Length > 0) { return "Redis " + v; }
+            }
+            if (ln.StartsWith("valkey_version:")) {
+                string v = ln.Substring(15, ln.Length - 15).Trim();
+                if (v.Length > 0) { return "Valkey " + v; }
+            }
+        }
+        return "Redis";
+    }
+
+    // 解析 Redis `INFO keyspace` 输出（如 `db0:keys=1048576,expires=82400,avg_ttl=36000`），返回所有逻辑库总 Key 数。
+    public static long ParseRedisInfoKeyspace(
+            string infoText,
+            Dictionary<int, long> keysByDb,
+            Dictionary<int, long> expiresByDb) {
+        if (keysByDb != null) { keysByDb.Clear(); }
+        if (expiresByDb != null) { expiresByDb.Clear(); }
+        if (infoText == null || infoText.Length == 0) { return 0L; }
+
+        long totalKeys = 0L;
+        List<string> lines = infoText.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (!ln.StartsWith("db")) { continue; }
+            int colon = ln.IndexOf(":", 2);
+            if (colon <= 2) { continue; }
+            bool validDbDigits = true;
+            for (int c = 2; c < colon; c = c + 1) {
+                int ch = ln[c] & 255;
+                if (ch < 48 || ch > 57) { validDbDigits = false; break; }
+            }
+            if (!validDbDigits) { continue; }
+            int dbIdx = (int)DbSession.ParseNonNegLongSlice(ln, 2, colon);
+            string stats = ln.Substring(colon + 1, ln.Length - colon - 1);
+            List<string> kvList = stats.Split(",");
+            long kCnt = 0L;
+            long eCnt = 0L;
+            for (int j = 0; j < kvList.Count; j = j + 1) {
+                string kv = kvList[j].Trim();
+                if (kv.StartsWith("keys=")) {
+                    kCnt = DbSession.ParseNonNegLongSlice(kv, 5, kv.Length);
+                } else if (kv.StartsWith("expires=")) {
+                    eCnt = DbSession.ParseNonNegLongSlice(kv, 8, kv.Length);
+                }
+            }
+            if (keysByDb != null) { keysByDb[dbIdx] = kCnt; }
+            if (expiresByDb != null) { expiresByDb[dbIdx] = eCnt; }
+            totalKeys = totalKeys + kCnt;
+        }
+        return totalKeys;
+    }
+
+    public static string ExtractRedisNamespace(string key) {
+        if (key == null || key.Length == 0) { return "(root)"; }
+        string delim = ":";
+        int sep = key.IndexOf(":", 0);
+        if (sep <= 0) {
+            sep = key.IndexOf("/", 0);
+            if (sep > 0) { delim = "/"; }
+        }
+        if (sep > 0) {
+            string prefix = key.Substring(0, sep);
+            if (prefix.Length > 32) {
+                prefix = BrowseTabModel.TruncateUtf8(prefix, 32, "…");
+            }
+            return prefix + delim + "*";
+        }
+        return "(root)";
+    }
+
+    public static bool HasRedisGlobWildcard(string pattern) {
+        if (pattern == null || pattern.Length == 0) { return false; }
+        for (int i = 0; i < pattern.Length; i = i + 1) {
+            int c = pattern[i] & 255;
+            if (c == 42 || c == 63 || c == 91) { return true; } // '*', '?', '['
+        }
+        return false;
+    }
+
+    public static string BuildEffectiveRedisScanGlob(int matchMode, string rawFilter) {
+        if (rawFilter == null) { return ""; }
+        string f = rawFilter.Trim();
+        if (f.Length == 0 || f == "*") { return ""; }
+        if (matchMode == DbSession.RedisMatchModeContains) {
+            string pre = f.StartsWith("*") ? "" : "*";
+            string suf = f.EndsWith("*") ? "" : "*";
+            return pre + f + suf;
+        }
+        if (DbSession.HasRedisGlobWildcard(f)) {
+            return f;
+        }
+        return f + "*";
+    }
+
+    // O(1) 多逻辑库元数据探测：连接/刷新时零全库扫描，毫秒级响应百万/千万 Key 实例。
+    internal async bool IntrospectRedisKeyspaceAsync(SchemaCatalog cat) {
+        if (cat == null || !this.IsConnected() || this.redisClient == null) {
+            return false;
+        }
+        cat.Clear();
+        int curDb = this.profile.redisDb >= 0 ? this.profile.redisDb : 0;
+        cat.currentDatabase = "db" + Convert.ToString(curDb);
+        cat.serverVersion = "Redis";
+
+        await this.AcquireRedisGateAsync();
+        try {
+            bool isCluster = false;
+            try {
+                RedisReply infoSrv = await this.redisClient!.CommandAsync("INFO", "server");
+                if (infoSrv != null && !infoSrv.IsError()) {
+                    string srvTxt = infoSrv.AsString();
+                    cat.serverVersion = DbSession.ParseRedisInfoVersion(srvTxt);
+                }
+            } catch (Exception) { }
+
+            try {
+                RedisReply infoCluster = await this.redisClient!.CommandAsync("INFO", "cluster");
+                if (infoCluster != null && !infoCluster.IsError()) {
+                    if (infoCluster.AsString().IndexOf("cluster_enabled:1", 0) >= 0) {
+                        isCluster = true;
+                    }
+                }
+            } catch (Exception) { }
+
+            int dbCount = isCluster ? 1 : 16;
+            if (!isCluster) {
+                try {
+                    RedisReply cfg = await this.redisClient!.CommandAsync("CONFIG", "GET", "databases");
+                    if (cfg != null && cfg.kind == RedisReply.ARRAY && cfg.Count() >= 2) {
+                        string cntStr = cfg.At(1).AsString().Trim();
+                        int parsed = (int)DbSession.ParseNonNegLongSlice(cntStr, 0, cntStr.Length);
+                        if (parsed >= 1 && parsed <= 256) {
+                            dbCount = parsed;
+                        }
+                    }
+                } catch (Exception) { }
+            }
+
+            Dictionary<int, long> keysByDb = new Dictionary<int, long>();
+            Dictionary<int, long> expByDb = new Dictionary<int, long>();
+            long totalKeys = 0L;
+            try {
+                RedisReply infoKs = await this.redisClient!.CommandAsync("INFO", "keyspace");
+                if (infoKs != null && !infoKs.IsError()) {
+                    totalKeys = DbSession.ParseRedisInfoKeyspace(infoKs.AsString(), keysByDb, expByDb);
+                }
+            } catch (Exception) { }
+
+            foreach (int existingDb in keysByDb.Keys) {
+                if (existingDb + 1 > dbCount && existingDb < 256) {
+                    dbCount = existingDb + 1;
+                }
+            }
+            if (curDb + 1 > dbCount && curDb < 256) {
+                dbCount = curDb + 1;
+            }
+
+            cat.redisDatabaseCount = dbCount;
+            cat.redisTotalKeys = totalKeys;
+            for (int i = 0; i < dbCount; i = i + 1) {
+                string dbName = "db" + Convert.ToString(i);
+                cat.databases.Add(dbName);
+                TableMeta dbMeta = new TableMeta(dbName, "REDIS_DB");
+                long kCount = 0L;
+                long eCount = 0L;
+                keysByDb.TryGetValue(i, out kCount);
+                expByDb.TryGetValue(i, out eCount);
+                dbMeta.rowCountEstimate = kCount;
+                dbMeta.ddl = "keys=" + Convert.ToString(kCount) + ", expires=" + Convert.ToString(eCount);
+                dbMeta.detailLoaded = true;
+                cat.AddTable(dbMeta);
+            }
+            return true;
+        } finally {
+            this.ReleaseRedisGate();
+        }
+    }
+
+    static string FormatCompactPreviewText(string raw, int maxBytes) {
+        if (raw == null) { return ""; }
+        string singleLine = raw.Replace("\r", " ").Replace("\n", " ").Trim();
+        return BrowseTabModel.TruncateUtf8(singleLine, maxBytes, "…");
+    }
+
+    async void PopulateRedisPageKeyRowLockedAsync(DbResult tbl, string key, bool fetchMeta) {
+        string ns = DbSession.ExtractRedisNamespace(key);
+        if (!fetchMeta || this.redisClient == null) {
+            List<string> fastRow = new List<string>();
+            fastRow.Add(key);
+            fastRow.Add(ns);
+            fastRow.Add("—");
+            fastRow.Add("—");
+            fastRow.Add("点击行在右侧检视器加载详情");
+            tbl.AddRow(fastRow);
+            return;
+        }
+
+        string ktype = "string";
+        string ttlText = "永不过期";
+        string sizePreview = "";
+        try {
+            RedisReply tr = await this.redisClient!.CommandAsync("TYPE", key);
+            if (tr != null && !tr.IsError()) {
+                ktype = tr.AsString().ToLower();
+            }
+            RedisReply ttlr = await this.redisClient!.CommandAsync("TTL", key);
+            if (ttlr != null) {
+                long ttl = ttlr.integer64;
+                if (ttl == (0L - 2L)) { ttlText = "已过期"; }
+                else if (ttl < 0L) { ttlText = "永不过期"; }
+                else { ttlText = Convert.ToString(ttl) + "s"; }
+            }
+
+            if (ktype == "string") {
+                RedisReply sl = await this.redisClient!.CommandAsync("STRLEN", key);
+                long byteLen = sl != null ? sl.integer64 : 0L;
+                RedisReply gr = await this.redisClient!.CommandAsync("GETRANGE", key, "0", "95");
+                string snip = (gr != null && !gr.IsNil() && !gr.IsError())
+                    ? DbSession.FormatCompactPreviewText(gr.AsString(), 72)
+                    : "";
+                sizePreview = Convert.ToString(byteLen) + " B" + (snip.Length > 0 ? (" · " + snip) : "");
+            } else if (ktype == "hash") {
+                RedisReply hl = await this.redisClient!.CommandAsync("HLEN", key);
+                sizePreview = Convert.ToString(hl != null ? hl.integer64 : 0L) + " 字段 (Hash)";
+            } else if (ktype == "list") {
+                RedisReply ll = await this.redisClient!.CommandAsync("LLEN", key);
+                sizePreview = Convert.ToString(ll != null ? ll.integer64 : 0L) + " 元素 (List)";
+            } else if (ktype == "set") {
+                RedisReply sc = await this.redisClient!.CommandAsync("SCARD", key);
+                sizePreview = Convert.ToString(sc != null ? sc.integer64 : 0L) + " 成员 (Set)";
+            } else if (ktype == "zset") {
+                RedisReply zc = await this.redisClient!.CommandAsync("ZCARD", key);
+                sizePreview = Convert.ToString(zc != null ? zc.integer64 : 0L) + " 有序成员 (ZSet)";
+            } else if (ktype == "stream") {
+                RedisReply xl = await this.redisClient!.CommandAsync("XLEN", key);
+                sizePreview = Convert.ToString(xl != null ? xl.integer64 : 0L) + " 消息 (Stream)";
+            } else if (ktype == "none") {
+                sizePreview = "(已过期或不存在)";
+            } else {
+                sizePreview = ktype;
+            }
+        } catch (Exception) {
+            sizePreview = "(读取异常)";
+        }
+
+        List<string> row = new List<string>();
+        row.Add(key);
+        row.Add(ns);
+        row.Add(ktype);
+        row.Add(ttlText);
+        row.Add(sizePreview);
+        tbl.AddRow(row);
+    }
+
+    // 面向 10 万 / 100 万+ Key 的逻辑库增量 SCAN 游标分页器。
+    public async RedisScanPageOutcome BrowseRedisDbAsync(
+            int dbIndex, int matchMode, string rawFilter, string startCursor, int pageSize) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        RedisScanPageOutcome outPage = new RedisScanPageOutcome();
+        int safeDb = dbIndex >= 0 ? dbIndex : 0;
+        outPage.dbIndex = safeDb;
+        string cleanStart = (startCursor != null && startCursor.Trim().Length > 0) ? startCursor.Trim() : "0";
+        outPage.startCursor = cleanStart;
+
+        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine) || this.redisClient == null) {
+            outPage.ok = false;
+            outPage.error = "当前 Redis 会话未连接";
+            return outPage;
+        }
+
+        int targetCount = pageSize > 0 ? pageSize : 100;
+        if (targetCount > 1000) { targetCount = 1000; }
+        string trimmedFilter = rawFilter != null ? rawFilter.Trim() : "";
+
+        DbResult tbl = new DbResult();
+        tbl.SetColumnCount(5);
+        tbl.AddColumnName("Key");
+        tbl.AddColumnName("命名空间");
+        tbl.AddColumnName("类型");
+        tbl.AddColumnName("TTL");
+        tbl.AddColumnName("大小 / 预览");
+
+        await this.AcquireRedisGateAsync();
+        try {
+            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
+                outPage.ok = false;
+                outPage.error = "切换 Redis 逻辑库 db" + Convert.ToString(safeDb) + " 失败";
+                outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+                return outPage;
+            }
+
+            long dbTotal = 0L;
+            try {
+                RedisReply dbsz = await this.redisClient!.CommandAsync("DBSIZE");
+                if (dbsz != null && !dbsz.IsError()) {
+                    dbTotal = dbsz.integer64;
+                }
+            } catch (Exception) { }
+            outPage.dbTotalKeys = dbTotal;
+            if (this.catalog != null) {
+                TableMeta? dbMeta = this.catalog.FindObject("db" + Convert.ToString(safeDb));
+                if (dbMeta != null) {
+                    long delta = dbTotal - (dbMeta!.rowCountEstimate >= 0L ? dbMeta!.rowCountEstimate : 0L);
+                    dbMeta!.rowCountEstimate = dbTotal;
+                    if (this.catalog.redisTotalKeys + delta >= 0L) {
+                        this.catalog.redisTotalKeys = this.catalog.redisTotalKeys + delta;
+                    }
+                }
+            }
+
+            // 模式 2：精确 Key O(1) 定位（在千万级 Key 库中亦 < 0.5ms 命中，零 SCAN 开销）
+            if (matchMode == DbSession.RedisMatchModeExact && trimmedFilter.Length > 0) {
+                RedisReply exRep = await this.redisClient!.CommandAsync("EXISTS", trimmedFilter);
+                if (exRep != null && exRep.integer64 > 0L) {
+                    await this.PopulateRedisPageKeyRowLockedAsync(tbl, trimmedFilter, true);
+                }
+                outPage.nextCursor = "0";
+                outPage.scanExhausted = true;
+                outPage.roundsExecuted = 1;
+                outPage.table = tbl;
+                outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+                outPage.executedSummary = "SELECT " + Convert.ToString(safeDb) + " · EXISTS " + trimmedFilter;
+                return outPage;
+            }
+
+            string scanGlob = DbSession.BuildEffectiveRedisScanGlob(matchMode, trimmedFilter);
+            bool hasFilter = scanGlob.Length > 0;
+            List<string> collectedKeys = new List<string>();
+            HashSet<string> seen = new HashSet<string>();
+
+            // 首页且用户输入无通配符文本时，先 O(1) 探测精确同名 Key 置顶，再增量 SCAN 前缀
+            if (cleanStart == "0" && hasFilter && !DbSession.HasRedisGlobWildcard(trimmedFilter)) {
+                try {
+                    RedisReply exactHit = await this.redisClient!.CommandAsync("EXISTS", trimmedFilter);
+                    if (exactHit != null && exactHit.integer64 > 0L && seen.Add(trimmedFilter)) {
+                        collectedKeys.Add(trimmedFilter);
+                    }
+                } catch (Exception) { }
+            }
+
+            string cur = cleanStart;
+            int batchHint = hasFilter ? 400 : (targetCount <= 200 ? targetCount : 200);
+            int maxRounds = hasFilter ? 25 : 8;
+            int rounds = 0;
+
+            while (dbTotal > 0L && rounds < maxRounds && collectedKeys.Count < targetCount) {
+                rounds = rounds + 1;
+                List<string> scanArgs = new List<string>();
+                scanArgs.Add("SCAN");
+                scanArgs.Add(cur);
+                if (hasFilter) {
+                    scanArgs.Add("MATCH");
+                    scanArgs.Add(scanGlob);
+                }
+                scanArgs.Add("COUNT");
+                scanArgs.Add(Convert.ToString(batchHint));
+
+                RedisReply rep = await this.redisClient!.CommandAsync(scanArgs);
+                if (rep == null || rep.IsError() || rep.kind != RedisReply.ARRAY || rep.Count() < 2) {
+                    outPage.ok = false;
+                    outPage.error = rep != null ? rep.AsString() : "SCAN 响应异常";
+                    outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+                    return outPage;
+                }
+                cur = rep.At(0).AsString();
+                RedisReply arr = rep.At(1);
+                int batchN = arr != null ? arr.Count() : 0;
+                for (int i = 0; i < batchN; i = i + 1) {
+                    string k = arr.At(i).AsString();
+                    if (seen.Add(k)) {
+                        collectedKeys.Add(k);
+                    }
+                }
+                if (cur == "0") {
+                    break;
+                }
+            }
+
+            for (int i = 0; i < collectedKeys.Count; i = i + 1) {
+                bool probeMeta = (i < DbSession.MaxInlineMetaProbePerPage);
+                await this.PopulateRedisPageKeyRowLockedAsync(tbl, collectedKeys[i], probeMeta);
+            }
+
+            outPage.nextCursor = (dbTotal == 0L) ? "0" : cur;
+            outPage.scanExhausted = (outPage.nextCursor == "0");
+            outPage.roundsExecuted = rounds;
+            outPage.table = tbl;
+            outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+            outPage.executedSummary = "SELECT " + Convert.ToString(safeDb)
+                + " · SCAN " + cleanStart
+                + (hasFilter ? (" MATCH " + scanGlob) : "")
+                + " COUNT " + Convert.ToString(batchHint)
+                + " -> next=" + outPage.nextCursor;
+            return outPage;
+        } catch (Exception ex) {
+            outPage.ok = false;
+            outPage.error = ex.Message;
+            outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return outPage;
+        } finally {
+            this.ReleaseRedisGate();
+        }
+    }
+
+    public RedisScanPageOutcome BrowseRedisDbSync(
+            int dbIndex, int matchMode, string rawFilter, string startCursor, int pageSize) {
+        return await this.BrowseRedisDbAsync(dbIndex, matchMode, rawFilter, startCursor, pageSize);
+    }
+
+    // 有界安全检视指定逻辑库内的单个 Redis Key（大 String/Hash/Set/List/ZSet/Stream 全部限制单次读取上界，杜绝大 Key 打爆内存）。
+    public async QueryOutcome InspectRedisKeyInDbAsync(int dbIndex, string key) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine)
+            || this.redisClient == null || key == null || key.Length == 0) {
+            return QueryOutcome.Fail("", "Redis 未连接或 Key 为空", 0L);
+        }
+        int safeDb = dbIndex >= 0 ? dbIndex : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
+
+        await this.AcquireRedisGateAsync();
+        try {
+            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
+                return QueryOutcome.Fail("SELECT " + Convert.ToString(safeDb), "切换 Redis 逻辑库失败",
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            RedisReply typeRep = await this.redisClient!.CommandAsync("TYPE", key);
+            string ktype = typeRep != null ? typeRep.AsString().ToLower() : "none";
+            RedisReply ttlRep = await this.redisClient!.CommandAsync("TTL", key);
+            long ttl = ttlRep != null ? ttlRep.integer64 : -1L;
+            string ttlText = ttl == (0L - 2L) ? "已过期" : (ttl < 0L ? "永不过期" : (Convert.ToString(ttl) + "s"));
+            string dbTag = "db" + Convert.ToString(safeDb);
+
+            if (ktype == "none") {
+                return QueryOutcome.Fail("TYPE " + key, dbTag + " 中不存在 Key: " + key,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            if (ktype == "hash") {
+                RedisReply hlenRep = await this.redisClient!.CommandAsync("HLEN", key);
+                long totalFields = hlenRep != null ? hlenRep.integer64 : 0L;
+                List<string> hargs = new List<string>{ "HSCAN", key, "0", "COUNT", Convert.ToString(DbSession.MaxCollectionPreviewItems) };
+                RedisReply hscan = await this.redisClient!.CommandAsync(hargs);
+                RedisReply? pairs = (hscan != null && hscan.kind == RedisReply.ARRAY && hscan.Count() >= 2) ? hscan.At(1) : null;
+                DbResult tbl = new DbResult();
+                tbl.SetColumnCount(2);
+                tbl.AddColumnName("Field");
+                tbl.AddColumnName("Value");
+                if (pairs != null && pairs.kind == RedisReply.ARRAY) {
+                    int n = pairs.Count();
+                    for (int i = 0; i + 1 < n; i = i + 2) {
+                        List<string> row = new List<string>{ pairs.At(i).AsString(), pairs.At(i + 1).AsString() };
+                        tbl.AddRow(row);
+                    }
+                }
+                string hdr = "HSCAN " + key + " 0 COUNT 200  [" + dbTag + " · hash 共 " + Convert.ToString(totalFields) + " 字段 · TTL: " + ttlText + "]";
+                return QueryOutcome.Redis(hdr, DbSession.FormatRedisReply(pairs != null ? pairs! : hscan, 0), tbl,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            if (ktype == "list") {
+                RedisReply llenRep = await this.redisClient!.CommandAsync("LLEN", key);
+                long totalItems = llenRep != null ? llenRep.integer64 : 0L;
+                RedisReply lrep = await this.redisClient!.CommandAsync("LRANGE", key, "0", "199");
+                DbResult tbl = DbSession.RedisReplyToTable("LRANGE", lrep);
+                string hdr = "LRANGE " + key + " 0 199  [" + dbTag + " · list 共 " + Convert.ToString(totalItems) + " 元素 · TTL: " + ttlText + "]";
+                return QueryOutcome.Redis(hdr, DbSession.FormatRedisReply(lrep, 0), tbl,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            if (ktype == "set") {
+                RedisReply scardRep = await this.redisClient!.CommandAsync("SCARD", key);
+                long totalMembers = scardRep != null ? scardRep.integer64 : 0L;
+                List<string> sargs = new List<string>{ "SSCAN", key, "0", "COUNT", Convert.ToString(DbSession.MaxCollectionPreviewItems) };
+                RedisReply sscan = await this.redisClient!.CommandAsync(sargs);
+                RedisReply? members = (sscan != null && sscan.kind == RedisReply.ARRAY && sscan.Count() >= 2) ? sscan.At(1) : null;
+                DbResult tbl = DbSession.RedisReplyToTable("SSCAN", members != null ? members! : sscan);
+                string hdr = "SSCAN " + key + " 0 COUNT 200  [" + dbTag + " · set 共 " + Convert.ToString(totalMembers) + " 成员 · TTL: " + ttlText + "]";
+                return QueryOutcome.Redis(hdr, DbSession.FormatRedisReply(members != null ? members! : sscan, 0), tbl,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            if (ktype == "zset") {
+                RedisReply zcardRep = await this.redisClient!.CommandAsync("ZCARD", key);
+                long totalZ = zcardRep != null ? zcardRep.integer64 : 0L;
+                List<string> zargs = new List<string>{ "ZRANGE", key, "0", "199", "WITHSCORES" };
+                RedisReply zrep = await this.redisClient!.CommandAsync(zargs);
+                DbResult tbl = DbSession.RedisReplyToTable("HGETALL", zrep);
+                string hdr = "ZRANGE " + key + " 0 199 WITHSCORES  [" + dbTag + " · zset 共 " + Convert.ToString(totalZ) + " 成员 · TTL: " + ttlText + "]";
+                return QueryOutcome.Redis(hdr, DbSession.FormatRedisReply(zrep, 0), tbl,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            if (ktype == "stream") {
+                RedisReply xlenRep = await this.redisClient!.CommandAsync("XLEN", key);
+                long totalX = xlenRep != null ? xlenRep.integer64 : 0L;
+                List<string> xargs = new List<string>{ "XRANGE", key, "-", "+", "COUNT", "100" };
+                RedisReply xrep = await this.redisClient!.CommandAsync(xargs);
+                DbResult tbl = DbSession.RedisReplyToTable("XRANGE", xrep);
+                string hdr = "XRANGE " + key + " - + COUNT 100  [" + dbTag + " · stream 共 " + Convert.ToString(totalX) + " 条 · TTL: " + ttlText + "]";
+                return QueryOutcome.Redis(hdr, DbSession.FormatRedisReply(xrep, 0), tbl,
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+
+            RedisReply slRep = await this.redisClient!.CommandAsync("STRLEN", key);
+            long strBytes = slRep != null ? slRep.integer64 : 0L;
+            bool truncated = strBytes > (long)DbSession.MaxBigStringPreviewBytes;
+            RedisReply grep = truncated
+                ? await this.redisClient!.CommandAsync("GETRANGE", key, "0", Convert.ToString(DbSession.MaxBigStringPreviewBytes - 1))
+                : await this.redisClient!.CommandAsync("GET", key);
+            string valStr = (grep != null && !grep.IsNil()) ? grep.AsString() : "(nil)";
+
+            DbResult gtbl = new DbResult();
+            gtbl.SetColumnCount(5);
+            gtbl.AddColumnName("Key");
+            gtbl.AddColumnName("Type");
+            gtbl.AddColumnName("TTL");
+            gtbl.AddColumnName("Bytes");
+            gtbl.AddColumnName("Value");
+            List<string> grow = new List<string>();
+            grow.Add(key);
+            grow.Add(ktype);
+            grow.Add(ttlText);
+            grow.Add(Convert.ToString(strBytes) + (truncated ? " (预览前 64KB)" : ""));
+            grow.Add(valStr);
+            gtbl.AddRow(grow);
+
+            string cmdHdr = (truncated ? ("GETRANGE " + key + " 0 65535") : ("GET " + key))
+                + "  [" + dbTag + " · " + Convert.ToString(strBytes) + " B · TTL: " + ttlText + "]";
+            return QueryOutcome.Redis(cmdHdr, valStr, gtbl, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("INSPECT " + key, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } finally {
+            this.ReleaseRedisGate();
+        }
+    }
+
+    public QueryOutcome InspectRedisKeyInDbSync(int dbIndex, string key) {
+        return await this.InspectRedisKeyInDbAsync(dbIndex, key);
+    }
+
+    public async QueryOutcome InspectRedisKeyAsync(string key) {
+        return await this.InspectRedisKeyInDbAsync(this.profile.redisDb, key);
+    }
+
+    public QueryOutcome InspectRedisKeySync(string key) {
+        return await this.InspectRedisKeyAsync(key);
+    }
+
+    public async RedisReply? ExecRedisInDbAsync(int dbIndex, List<string> args) {
+        if (this.redisClient == null || args == null || args.Count == 0) { return null; }
+        if (this.profile.readOnly && !DbSession.IsReadOnlyRedisCmd(args[0])) {
+            RedisReply errRep = new RedisReply();
+            errRep.kind = RedisReply.ERROR;
+            errRep.str = "当前 Redis 连接处于只读保护模式，已拦截写命令: " + args[0];
+            errRep.len = errRep.str.Length;
+            return errRep;
+        }
+        await this.AcquireRedisGateAsync();
+        try {
+            int safeDb = dbIndex >= 0 ? dbIndex : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
+            await this.SelectRedisDbLockedAsync(safeDb);
+            RedisReply rep = await this.redisClient!.CommandAsync(args);
+            if (args[0].ToUpper() == "SELECT" && args.Count >= 2 && rep != null && !rep.IsError()) {
+                int switched = DbSession.ParseRedisDbIndex(args[1]);
+                this.activeRedisSelectedDb = switched;
+                this.profile.redisDb = switched;
+            }
+            return rep;
+        } finally {
+            this.ReleaseRedisGate();
+        }
+    }
+
+    public RedisReply? ExecRedisInDbSync(int dbIndex, List<string> args) {
+        return await this.ExecRedisInDbAsync(dbIndex, args);
+    }
+
+    public async RedisReply? ExecRedisArgsAsync(List<string> args) {
+        return await this.ExecRedisInDbAsync(this.profile.redisDb, args);
+    }
+
+    public RedisReply? ExecRedisArgsSync(List<string> args) {
+        return await this.ExecRedisArgsAsync(args);
+    }
+
+    // 批量非阻塞删除指定逻辑库内的 Key：优先使用 Redis 4.0+ 后台线程回收内存的 UNLINK，老版本自动回退 DEL。
+    public async QueryOutcome DeleteRedisKeysInDbAsync(int dbIndex, List<string> keys) {
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        if (!this.IsConnected() || this.redisClient == null || keys == null || keys.Count == 0) {
+            return QueryOutcome.Fail("UNLINK", "未选择要删除的 Redis Key", 0L);
+        }
+        if (this.profile.readOnly) {
+            return QueryOutcome.Fail("UNLINK", "当前 Redis 连接为只读模式，已拦截删除操作", 0L);
+        }
+        await this.AcquireRedisGateAsync();
+        try {
+            int safeDb = dbIndex >= 0 ? dbIndex : 0;
+            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
+                return QueryOutcome.Fail("SELECT", "切换 Redis 逻辑库失败", DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            int removedTotal = 0;
+            int offset = 0;
+            while (offset < keys.Count) {
+                int chunk = keys.Count - offset;
+                if (chunk > 100) { chunk = 100; }
+                List<string> args = new List<string>();
+                args.Add("UNLINK");
+                for (int i = 0; i < chunk; i = i + 1) {
+                    args.Add(keys[offset + i]);
+                }
+                RedisReply rep = await this.redisClient!.CommandAsync(args);
+                if (rep != null && rep.IsError() && rep.AsString().ToLower().IndexOf("unknown command", 0) >= 0) {
+                    args[0] = "DEL";
+                    rep = await this.redisClient!.CommandAsync(args);
+                }
+                if (rep != null && rep.IsError()) {
+                    return QueryOutcome.Fail("UNLINK", rep.AsString(), DateTime.GetCurrentUnixMilliseconds() - t0);
+                }
+                if (rep != null) {
+                    removedTotal = removedTotal + (int)rep.integer64;
+                }
+                offset = offset + chunk;
+            }
+            return QueryOutcome.Exec("UNLINK (" + Convert.ToString(keys.Count) + " keys in db" + Convert.ToString(safeDb) + ")",
+                removedTotal, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } catch (Exception ex) {
+            return QueryOutcome.Fail("UNLINK", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+        } finally {
+            this.ReleaseRedisGate();
+        }
+    }
+
+    public QueryOutcome DeleteRedisKeysInDbSync(int dbIndex, List<string> keys) {
+        return await this.DeleteRedisKeysInDbAsync(dbIndex, keys);
+    }
+
+    async QueryOutcome RunRedisCommandAsync(string cmd, long t0) {
+        List<string> args = DbSession.TokenizeRedisCommand(cmd);
+        if (args.Count == 0) {
+            return QueryOutcome.Fail(cmd, "空 Redis 命令", 0L);
+        }
+        if (this.profile.readOnly && !DbSession.IsReadOnlyRedisCmd(args[0])) {
+            return QueryOutcome.Fail(cmd, "当前 Redis 连接为只读模式，已拦截写命令: " + args[0],
+                DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
+        try {
+            RedisReply? reply = await this.ExecRedisInDbAsync(this.profile.redisDb, args);
+            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
+            if (reply == null) {
+                return QueryOutcome.Fail(cmd, "Redis 未返回响应", dt);
+            }
+            if (reply!.IsError()) {
+                return QueryOutcome.Fail(cmd, reply!.AsString(), dt);
+            }
+            string formatted = DbSession.FormatRedisReply(reply!, 0);
+            DbResult asTable = DbSession.RedisReplyToTable(args[0], reply!);
+            return QueryOutcome.Redis(cmd, formatted, asTable, dt);
+        } catch (Exception ex) {
+            long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
+            return QueryOutcome.Fail(cmd, ex.Message, dtErr);
+        }
+    }
+
+    public static bool IsReadOnlyRedisCmd(string cmd) {
+        string u = cmd.ToUpper();
+        return u == "PING" || u == "ECHO" || u == "INFO" || u == "DBSIZE"
+            || u == "SELECT" || u == "GET" || u == "GETRANGE" || u == "MGET"
+            || u == "EXISTS" || u == "TYPE" || u == "TTL" || u == "PTTL"
+            || u == "STRLEN" || u == "SCAN" || u == "HSCAN" || u == "SSCAN"
+            || u == "ZSCAN" || u == "KEYS" || u == "HGET" || u == "HMGET"
+            || u == "HGETALL" || u == "HKEYS" || u == "HVALS" || u == "HLEN"
+            || u == "HEXISTS" || u == "LRANGE" || u == "LLEN" || u == "LINDEX"
+            || u == "SMEMBERS" || u == "SCARD" || u == "SISMEMBER"
+            || u == "ZRANGE" || u == "ZREVRANGE" || u == "ZCARD" || u == "ZSCORE"
+            || u == "ZRANK" || u == "XLEN" || u == "XRANGE" || u == "XREVRANGE"
+            || u == "CLIENT" || u == "CONFIG" || u == "MEMORY" || u == "TIME";
+    }
+
+    public static List<string> TokenizeRedisCommand(string line) {
+        List<string> args = new List<string>();
+        if (line == null) { return args; }
+        int n = line.Length;
+        int i = 0;
+        while (i < n) {
+            while (i < n && (line[i] & 255) <= 32) { i = i + 1; }
+            if (i >= n) { break; }
+            int c = line[i] & 255;
+            if (c == 34 || c == 39) {
+                int quote = c;
+                i = i + 1;
+                StringBuilder sb = new StringBuilder();
+                int chunkStart = i;
+                while (i < n) {
+                    int ch = line[i] & 255;
+                    if (ch == 92 && i + 1 < n) {
+                        if (i > chunkStart) {
+                            sb.Append(line.Substring(chunkStart, i - chunkStart));
+                        }
+                        chunkStart = i + 1;
+                        i = i + 2;
+                        continue;
+                    }
+                    if (ch == quote) {
+                        if (i > chunkStart) {
+                            sb.Append(line.Substring(chunkStart, i - chunkStart));
+                        }
+                        i = i + 1;
+                        chunkStart = i;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if (i > chunkStart && chunkStart < n) {
+                    sb.Append(line.Substring(chunkStart, i - chunkStart));
+                }
+                args.Add(sb.ToString());
+            } else {
+                int start = i;
+                while (i < n && (line[i] & 255) > 32) { i = i + 1; }
+                args.Add(line.Substring(start, i - start));
+            }
+        }
+        return args;
+    }
+
+    public static string FormatRedisReply(RedisReply r, int depth) {
+        if (r == null || r.IsNil()) { return "(nil)"; }
+        if (r.kind == RedisReply.INT) { return "(integer) " + Convert.ToString(r.integer64); }
+        if (r.kind == RedisReply.STR) { return r.AsString(); }
+        if (r.kind == RedisReply.BULK) { return "\"" + r.AsString() + "\""; }
+        if (r.kind == RedisReply.ERROR) { return "(error) " + r.AsString(); }
+        if (r.kind == RedisReply.ARRAY) {
+            int n = r.Count();
+            if (n == 0) { return "(empty array)"; }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0) { sb.Append("\n"); }
+                for (int d = 0; d < depth; d = d + 1) { sb.Append("  "); }
+                sb.Append(Convert.ToString(i + 1));
+                sb.Append(") ");
+                sb.Append(DbSession.FormatRedisReply(r.At(i), depth + 1));
+            }
+            return sb.ToString();
+        }
+        return "";
+    }
+
+    internal static DbResult RedisReplyToTable(string cmdName, RedisReply r) {
+        DbResult res = new DbResult();
+        if (r == null) { return res; }
+        string u = cmdName.ToUpper();
+        if (r.kind == RedisReply.ARRAY && (u == "HGETALL" || u == "CONFIG")) {
+            res.SetColumnCount(2);
+            res.AddColumnName("Field / Member");
+            res.AddColumnName("Value / Score");
+            int n = r.Count();
+            for (int i = 0; i + 1 < n; i = i + 2) {
+                List<string> row = new List<string>();
+                row.Add(r.At(i).AsString());
+                row.Add(r.At(i + 1).AsString());
+                res.AddRow(row);
+            }
+            return res;
+        }
+        if (r.kind == RedisReply.ARRAY) {
+            res.SetColumnCount(2);
+            res.AddColumnName("#");
+            res.AddColumnName("Value");
+            int n = r.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                List<string> row = new List<string>();
+                row.Add(Convert.ToString(i + 1));
+                row.Add(DbSession.FormatRedisReply(r.At(i), 0));
+                res.AddRow(row);
+            }
+            return res;
+        }
+        res.SetColumnCount(2);
+        res.AddColumnName("Command");
+        res.AddColumnName("Reply");
+        List<string> single = new List<string>();
+        single.Add(cmdName.ToUpper());
+        single.Add(DbSession.FormatRedisReply(r, 0));
+        res.AddRow(single);
+        return res;
+    }
+}

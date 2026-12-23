@@ -677,6 +677,45 @@ public partial class MainWindow {
         if (res == null || row < 0 || row >= res.RowCount()) {
             return items;
         }
+        if (this.IsCurrentBrowseTabRedis()) {
+            BrowseTabModel? rbt = this.CurrentBrowseTab();
+            DbSession? rsess = this.ActiveSession();
+            string rKey = res.GetString(row, 0);
+            string rNs = res.ColumnCount() > 1 ? res.GetString(row, 1) : "";
+            int rDb = rbt != null ? rbt.redisDbIndex : 0;
+            string rCid = rsess != null ? rsess.profile.id : "";
+            items.Add(TableContextMenuItem.Item("在命令台完整检视 Key (" + rKey + ")", "terminal", (s, ds, r, c) => {
+                this.InspectRedisKeyInDbWorkspace(rCid, rDb, rKey);
+            }));
+            items.Add(TableContextMenuItem.Item("设置过期时间 (TTL)...", "edit", (s, ds, r, c) => {
+                this.OpenEditRedisTtlInDbDialog(rCid, rDb, rKey);
+            }));
+            if (rNs.Length > 0 && rNs != "(root)") {
+                items.Add(TableContextMenuItem.Item("按此命名空间过滤 (" + rNs + ")", "filter", (s, ds, r, c) => {
+                    if (this.filterColSelect != null) { this.filterColSelect!.SetIndex(0); }
+                    if (this.whereInput != null) { this.whereInput!.SetText(rNs); }
+                    if (rbt != null) { rbt.ResetRedisCursors(); }
+                    this.browsePage = 0;
+                    this.SyncPagerPage(1);
+                    this.SaveCurrentBrowseTabUiState();
+                    this.LoadActiveTableRows();
+                }));
+            }
+            items.Add(TableContextMenuItem.Item("复制 Key 名称", "copy", (s, ds, r, c) => {
+                NativeClipboard.SetText(rKey);
+                Toast.Show(this.app, "已复制 Key: " + rKey);
+            }));
+            items.Add(TableContextMenuItem.Item("复制当前页为 TSV (直贴 Excel)", "table", (s, ds, r, c) => {
+                NativeClipboard.SetText(DataExporter.ToTsv(res));
+                Toast.Show(this.app, "已复制 TSV 表格");
+            }));
+            if (rsess != null && !rsess.profile.readOnly) {
+                items.Add(TableContextMenuItem.Danger("删除选中 Key (UNLINK)...", "trash", (s, ds, r, c) => {
+                    this.PromptDeleteSelectedRedisKeys();
+                }));
+            }
+            return items;
+        }
 
         // 绝不让在其他行右键破坏用户已勾选的选中行集合
         List<int> curSel = this.dataGridState != null ? this.dataGridState!.SelectedRowIndices() : new List<int>();
@@ -950,35 +989,10 @@ public partial class MainWindow {
     }
 
     public void OpenCreateRedisKeyDialog(string connId) {
-        this.ActivateConnectionSilent(connId);
-        DbSession? sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
-            Toast.Show(this.app, "请先连接一个 Redis 实例");
-            return;
-        }
-        string targetConnId = sess.profile.id;
-        RedisKeyDialog dlg = new RedisKeyDialog(this.app!, this.workQueue, sess, (string savedKey) => {
-            this.SyncActiveSessionHeader();
-            this.RebuildObjectTree();
-            if (savedKey != null && savedKey.Length > 0) {
-                this.InspectRedisKeyInWorkspace(targetConnId, savedKey);
-                Toast.Show(this.app, "已保存 Redis Key: " + savedKey);
-            }
-        });
-        dlg.OpenCreateKey();
+        this.OpenCreateRedisKeyInDbDialog(connId, -1);
     }
 
     public void OpenEditRedisTtlDialog(string connId, string key) {
-        this.ActivateConnectionSilent(connId);
-        DbSession? sess = this.ActiveSession();
-        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
-            return;
-        }
-        string targetConnId = sess.profile.id;
-        RedisKeyDialog dlg = new RedisKeyDialog(this.app!, this.workQueue, sess, (string savedKey) => {
-            this.InspectRedisKeyInWorkspace(targetConnId, savedKey);
-            Toast.Show(this.app, "已更新 TTL: " + savedKey);
-        });
-        dlg.OpenEditTtl(key);
+        this.OpenEditRedisTtlInDbDialog(connId, -1, key);
     }
 }

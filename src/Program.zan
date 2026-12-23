@@ -623,11 +623,17 @@ public class Program {
             return 1;
         }
 
+        // 12. MySQL 8 双栈 [::1] 回退 / SSL_MODE_PREFERRED 自动升级 / 无 MAMP 诊断 + Redis 多逻辑库百万 Key 增量 SCAN 与有界大 Key 检视回归
+        if (!(await SmokeMysql8AndRedisVerify.RunAllAsync())) {
+            mgr.CloseAll();
+            return 1;
+        }
+
         mgr.CloseAll();
         try { Directory.DeleteRecursive(tmpDir); } catch (Exception cleanEx) { }
         Console.WriteLine("SMOKE PASS: vault_aes256gcm=OK, sql_guard=OK, tab_pool_cancel_ms=" + Convert.ToString(cancelElapsed)
             + ", staged_tx_nopk=OK, fk_jump=OK, migrate_conflicts=" + Convert.ToString(pre.conflictTableCount)
-            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql_diag=OK");
+            + ", ac_chain=OK, history_favorites=OK, keyrouter_clipboard=OK, mysql8_tls_dualstack=OK, redis_multidb_1m=OK");
         return 0;
     }
 
@@ -661,7 +667,7 @@ public class Program {
         string diagRefused = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "connect failed: 61");
         string diagAuth = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1045: Access denied for user 'root'@'localhost'");
         string diagNoDb = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "auth err 1049: Unknown database 'missing_db'");
-        if (diagRefused.IndexOf("连接被拒绝", 0) < 0 || diagRefused.IndexOf("MAMP", 0) < 0
+        if (diagRefused.IndexOf("连接被拒绝", 0) < 0 || diagRefused.IndexOf("MAMP", 0) >= 0
             || diagAuth.IndexOf("认证失败", 0) < 0 || diagAuth.IndexOf("1045", 0) < 0
             || diagNoDb.IndexOf("目标数据库不存在", 0) < 0 || diagNoDb.IndexOf("1049", 0) < 0) {
             Console.WriteLine("FAIL: DbSession.FormatConnectError diagnostic regression");

@@ -1,0 +1,668 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Redis;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow Redis 多逻辑库 (db0..dbN) 键空间标签页与百万级 Key 增量游标浏览分片：
+// - 支持同时把多个逻辑库（如 db0、db2、db5）作为独立标签页在「数据浏览」并行打开；
+// - 基于 BrowseTabModel.redisCursors 游标链做增量 SCAN 分页，并内置精确 Key O(1) EXISTS 直查与稀疏 MATCH 有界扫描；
+// - 右侧检视器异步加载有界键值详情（HSCAN/SSCAN/LRANGE/ZRANGE/GETRANGE），支持直接编辑 String 值与任意类型 TTL，以及勾选批量 UNLINK 删除。
+public partial class MainWindow {
+    string redisInspKey = "";
+    string redisInspType = "";
+    int redisInspDbIdx = 0;
+    bool redisInspCanEditString = false;
+    Input? redisInspTtlInput = null;
+    TextArea? redisInspValueArea = null;
+
+    bool IsCurrentBrowseTabRedis() {
+        BrowseTabModel? bt = this.CurrentBrowseTab();
+        return bt != null && bt.isRedisDb;
+    }
+
+    public static string FormatCompactKeyCount(long count) {
+        if (count < 0L) { return "0"; }
+        if (count < 1000L) { return Convert.ToString(count); }
+        string raw = Convert.ToString(count);
+        int n = raw.Length;
+        string res = "";
+        int firstGroup = n % 3;
+        if (firstGroup == 0) { firstGroup = 3; }
+        res = raw.Substring(0, firstGroup);
+        int pos = firstGroup;
+        while (pos < n) {
+            res = res + "," + raw.Substring(pos, 3);
+            pos = pos + 3;
+        }
+        return res;
+    }
+
+    public void OpenOrActivateRedisDbTab(string connId, int dbIndex) {
+        int safeDb = dbIndex >= 0 ? dbIndex : 0;
+        this.SaveCurrentBrowseTabUiState();
+        this.ActivateConnectionSilent(connId);
+
+        ConnectionProfile? prof = this.FindProfileById(connId);
+        string connName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
+        string wantKey = connId + "|RDB:" + Convert.ToString(safeDb);
+
+        int existingIdx = -1;
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            if (this.browseTabs[i].TabKey() == wantKey) {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        if (existingIdx >= 0) {
+            this.activeBrowseTabIdx = existingIdx;
+            this.RebuildBrowseTabStrip();
+            this.ShowWorkspaceTab(0);
+            this.ApplyActiveBrowseTabToView(false);
+            return;
+        }
+
+        BrowseTabModel created = BrowseTabModel.ForRedisDb(connId, connName, safeDb);
+        this.browseTabs.Add(created);
+        this.activeBrowseTabIdx = this.browseTabs.Count - 1;
+        this.RebuildBrowseTabStrip();
+        this.ShowWorkspaceTab(0);
+        this.ApplyActiveBrowseTabToView(true);
+    }
+
+    void PopulateRedisFilterControls(BrowseTabModel tab) {
+        this.suppressFilterUi = true;
+        this.filterColNames.Clear();
+        this.filterColSelect!.ClearOptions();
+        this.filterColNames.Add("__REDIS_GLOB__");
+        this.filterColSelect!.AddOption("前缀 / 通配 (MATCH)");
+        this.filterColNames.Add("__REDIS_CONTAINS__");
+        this.filterColSelect!.AddOption("包含子串 (*key*)");
+        this.filterColNames.Add("__REDIS_EXACT__");
+        this.filterColSelect!.AddOption("精确 Key (=)");
+
+        int modeIdx = (tab != null && tab.filterColIdx >= 0 && tab.filterColIdx < 3) ? tab.filterColIdx : 0;
+        this.filterColSelect!.SetIndex(modeIdx);
+        this.filterOpSelect!.SetShown(false);
+        if (this.browseSortColSelect != null) {
+            this.browseSortColSelect!.SetShown(false);
+        }
+        if (this.btnBrowseSortDir != null) {
+            this.btnBrowseSortDir!.SetShown(false);
+        }
+        this.whereInput!.Disabled.Set(false);
+        this.SyncRedisFilterHint(modeIdx);
+        this.whereInput!.SetText(tab != null && tab.whereText != null ? tab.whereText : "");
+        this.suppressFilterUi = false;
+    }
+
+    void SyncRedisFilterHint(int modeIdx) {
+        if (this.whereInput == null) { return; }
+        if (modeIdx == DbSession.RedisMatchModeExact) {
+            this.whereInput!.hint = "输入精确 Key 名称（O(1) EXISTS 毫秒直查，百万/千万 Key 零扫描开销）";
+        } else if (modeIdx == DbSession.RedisMatchModeContains) {
+            this.whereInput!.hint = "输入包含关键词（自动按 *keyword* 增量有界 SCAN）";
+        } else {
+            this.whereInput!.hint = "输入前缀或通配模式（如 user: 或 order:2026:*），回车增量游标 SCAN";
+        }
+    }
+
+    void ApplyActiveRedisBrowseTabToView(BrowseTabModel tab, bool forceReload) {
+        if (this.browseSortColSelect != null) {
+            this.browseSortColSelect!.SetShown(false);
+        }
+        if (this.btnBrowseSortDir != null) {
+            this.btnBrowseSortDir!.SetShown(false);
+        }
+        this.structTitle!.Text = "Redis 键空间 · " + tab.tableName
+            + (tab.connName.Length > 0 ? (" @" + BrowseTabModel.ShortConnTag(tab.connName)) : "");
+        this.PopulateRedisFilterControls(tab);
+        this.SyncRedisFooterButtonsUi(true);
+        this.RebuildObjectTree();
+
+        if (!forceReload && tab.lastResult != null) {
+            this.lastBrowseResult = tab.lastResult;
+            this.MountGridEx(this.dataGridHost!, tab.lastResult!, true, false, this.inlineColFilterOpen, tab.gridState, tab.rowSource);
+            this.UpdateRedisPagerAndTotalUi(tab);
+            this.SyncBrowseStagingUi();
+            int restoreRow = this.ResolvePrimarySelectedBrowseRow();
+            this.PopulateRedisInspectorForRow(restoreRow >= 0 ? restoreRow : 0);
+            this.UpdateBrowseSelectionActionLabels();
+            this.SetStatus("已切换 Redis 逻辑库页签 -> " + tab.TabTitle());
+            this.app!.RequestRedraw();
+            return;
+        }
+
+        this.SyncBrowseStagingUi();
+        DbSession? sess = this.ActiveSession();
+        if (sess != null && sess.IsConnected()) {
+            this.LoadRedisDbBrowseBundle(sess, tab);
+        }
+    }
+
+    void SyncRedisFooterButtonsUi(bool isRedisTab) {
+        if (this.btnCloneRow != null) { this.btnCloneRow!.SetShown(!isRedisTab); }
+        if (this.btnDirectCloneRow != null) { this.btnDirectCloneRow!.SetShown(!isRedisTab); }
+        if (this.btnAddRow != null) {
+            this.btnAddRow!.SetText(isRedisTab ? "+ 新建 Key" : "+ 新增");
+        }
+        if (this.btnEditRow != null) {
+            this.btnEditRow!.SetText(isRedisTab ? "设置 TTL" : "编辑");
+        }
+    }
+
+    void UpdateRedisPagerAndTotalUi(BrowseTabModel tab) {
+        int limit = this.browsePageSize > 0 ? this.browsePageSize : 100;
+        int curRows = (tab.lastResult != null) ? tab.lastResult!.RowCount() : 0;
+        bool hasFilter = tab.whereText != null && tab.whereText.Trim().Length > 0;
+
+        long pagerVirtualTotal = tab.totalRows;
+        if (hasFilter) {
+            pagerVirtualTotal = tab.redisScanExhausted
+                ? ((long)(tab.page * limit) + (long)curRows)
+                : (long)((tab.page + 2) * limit);
+        } else if (!tab.redisScanExhausted && pagerVirtualTotal < (long)((tab.page + 2) * limit)) {
+            pagerVirtualTotal = (long)((tab.page + 2) * limit);
+        }
+        if (pagerVirtualTotal < (long)curRows) {
+            pagerVirtualTotal = (long)curRows;
+        }
+
+        string cursorHint = tab.redisScanExhausted
+            ? "游标已到底"
+            : ("下一游标 " + tab.redisNextCursor);
+        this.totalRowsLabel!.Text = "db" + Convert.ToString(tab.redisDbIndex)
+            + " 共 " + MainWindow.FormatCompactKeyCount(tab.totalRows) + " Keys · " + cursorHint;
+        this.SyncPagerTotals(pagerVirtualTotal, tab.page + 1);
+    }
+
+    void LoadRedisDbBrowseBundle(DbSession sess, BrowseTabModel targetTab) {
+        if (sess == null || !sess.IsConnected() || targetTab == null) { return; }
+        int matchMode = this.filterColSelect != null ? this.filterColSelect!.SelectedIndex : 0;
+        if (matchMode < 0 || matchMode > 2) { matchMode = 0; }
+        string rawFilter = this.whereInput != null ? this.whereInput!.GetText().Trim() : "";
+        int page = this.browsePage >= 0 ? this.browsePage : 0;
+        if (page == 0) {
+            targetTab.ResetRedisCursors();
+        }
+        string startCursor = targetTab.CursorForPage(page);
+        int limit = this.browsePageSize > 0 ? this.browsePageSize : 100;
+
+        this.SetStatus("正在增量扫描 " + targetTab.TabTitle() + " (游标 " + startCursor + ") ...");
+        RedisScanPageOutcome? scanOut = null;
+        this.workQueue.Submit(this.app!, () => {
+            scanOut = sess.BrowseRedisDbSync(targetTab.redisDbIndex, matchMode, rawFilter, startCursor, limit);
+        }, (Exception ex) => {
+            if (ex != null || scanOut == null || !scanOut.ok || scanOut.table == null) {
+                string err = ex != null ? ex.Message : (scanOut != null ? scanOut.error : "Redis SCAN 失败");
+                this.SetStatus("Redis 键空间加载失败: " + err);
+                Toast.Show(this.app, "加载失败: " + err);
+                this.app!.RequestRedraw();
+                return;
+            }
+
+            targetTab.staged.Clear();
+            targetTab.lastResult = scanOut.table;
+            targetTab.totalRows = scanOut.dbTotalKeys;
+            targetTab.page = page;
+            targetTab.filterColIdx = matchMode;
+            targetTab.whereText = rawFilter;
+            targetTab.RecordNextPageCursor(page, scanOut.nextCursor);
+            targetTab.gridState = null;
+            targetTab.rowSource = null;
+
+            if (this.CurrentBrowseTab() == targetTab) {
+                this.SyncRedisFooterButtonsUi(true);
+                this.lastBrowseResult = scanOut.table!;
+                this.browseTotalRows = scanOut.dbTotalKeys;
+                this.MountGridEx(this.dataGridHost!, scanOut.table!, true, false, this.inlineColFilterOpen, null, null);
+                this.UpdateRedisPagerAndTotalUi(targetTab);
+                this.SyncBrowseStagingUi();
+                this.PopulateRedisInspectorForRow(0);
+                this.UpdateBrowseSelectionActionLabels();
+
+                int gotRows = scanOut.table!.RowCount();
+                string sparseNote = (gotRows == 0 && !scanOut.scanExhausted)
+                    ? (" · 当前批次未命中，点下一页继续向后扫描游标 " + scanOut.nextCursor)
+                    : "";
+                this.SetStatus(targetTab.TabTitle() + " · 本页 " + Convert.ToString(gotRows) + " Keys ("
+                    + Convert.ToString(scanOut.elapsedMs) + " ms)" + sparseNote);
+            }
+
+            this.perfMonitor.Record("Redis", scanOut.executedSummary, scanOut.elapsedMs, scanOut.table!.RowCount(), true);
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            this.app!.RequestRedraw();
+        });
+    }
+
+    void PopulateRedisInspectorForRow(int rowIdx) {
+        this.inspectorInsertMode = false;
+        if (this.btnInspCancel != null) { this.btnInspCancel!.SetShown(false); }
+        if (this.btnInspClone != null) { this.btnInspClone!.SetShown(false); }
+
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? tab = this.CurrentBrowseTab();
+        bool writable = sess != null && sess.IsConnected() && !sess.profile.readOnly;
+        if (this.btnInspNew != null) { this.btnInspNew!.SetShown(writable); }
+
+        if (this.lastBrowseResult == null || this.lastBrowseResult!.RowCount() == 0 || tab == null || sess == null) {
+            this.selectedBrowseRow = -1;
+            this.redisInspKey = "";
+            string emptyMsg = (tab != null && !tab.redisScanExhausted)
+                ? ("当前 SCAN 批次暂未命中匹配 Key（库共 " + MainWindow.FormatCompactKeyCount(tab.totalRows) + " Keys），可点击右下角下一页继续向后扫描。")
+                : "当前逻辑库暂无匹配 Key，可点击“+ 新建 Key”录入数据。";
+            this.RebuildInspectorEmpty(emptyMsg);
+            if (this.btnInspNew != null) { this.btnInspNew!.SetShown(writable); }
+            return;
+        }
+
+        if (rowIdx < 0 || rowIdx >= this.lastBrowseResult!.RowCount()) {
+            rowIdx = 0;
+        }
+        this.selectedBrowseRow = rowIdx;
+        tab.selectedRow = rowIdx;
+        if (this.inspScroll == null) { return; }
+
+        string key = this.lastBrowseResult!.GetString(rowIdx, 0);
+        string ktype = this.lastBrowseResult!.ColumnCount() > 2 ? this.lastBrowseResult!.GetString(rowIdx, 2) : "string";
+        string ttlDisp = this.lastBrowseResult!.ColumnCount() > 3 ? this.lastBrowseResult!.GetString(rowIdx, 3) : "永不过期";
+        int dbIdx = tab.redisDbIndex;
+
+        this.redisInspKey = key;
+        this.redisInspType = ktype;
+        this.redisInspDbIdx = dbIdx;
+        this.redisInspCanEditString = false;
+
+        this.ClearHost(this.inspScroll!);
+        this.inspColNames.Clear();
+        this.inspColIsPk.Clear();
+        this.inspInputs.Clear();
+        this.inspNullChecks.Clear();
+
+        this.inspTitleLabel!.Text = "Key 检视 · db" + Convert.ToString(dbIdx);
+        if (this.btnInspJson != null) { this.btnInspJson!.SetShown(true); }
+        if (this.btnInspSave != null) {
+            this.btnInspSave!.SetText("保存键值/TTL");
+            this.btnInspSave!.SetShown(writable);
+        }
+
+        Panel keyBox = Panel.Column();
+        keyBox.AddClass("db-insp-field");
+        Flex keyHead = Flex.Row().Between().AlignCenter();
+        Label kTitle = new Label("Key (db" + Convert.ToString(dbIdx) + " · " + ktype + ")");
+        kTitle.AddClass("db-insp-key");
+        Button btnCopyKey = new Button("复制 Key").Ghost().Small();
+        btnCopyKey.Click.Add(() => {
+            NativeClipboard.SetText(key);
+            Toast.Show(this.app, "已复制 Key: " + key);
+        });
+        keyHead.Add(kTitle);
+        keyHead.Add(btnCopyKey);
+        keyBox.Add(keyHead);
+
+        Input keyReadOnlyInp = new Input("");
+        keyReadOnlyInp.SetText(key);
+        keyReadOnlyInp.Disabled.Set(true);
+        keyBox.Add(keyReadOnlyInp);
+        this.inspScroll!.Add(keyBox);
+
+        Panel ttlBox = Panel.Column();
+        ttlBox.AddClass("db-insp-field");
+        Label ttlLbl = new Label("TTL 过期秒数（-1 表示永不过期 PERSIST）");
+        ttlLbl.AddClass("db-insp-key");
+        ttlBox.Add(ttlLbl);
+        string initTtl = "-1";
+        if (ttlDisp.EndsWith("s") && ttlDisp.Length > 1) {
+            initTtl = ttlDisp.Substring(0, ttlDisp.Length - 1);
+        }
+        this.redisInspTtlInput = new Input("-1 为永不过期，正整数为秒数");
+        this.redisInspTtlInput!.SetText(initTtl);
+        this.redisInspTtlInput!.Disabled.Set(!writable);
+        ttlBox.Add(this.redisInspTtlInput);
+        this.inspScroll!.Add(ttlBox);
+
+        Panel valBox = Panel.Column();
+        valBox.AddClass("db-insp-field");
+        Flex valHead = Flex.Row().Between().AlignCenter();
+        Label valTitle = new Label("有界值预览 (加载中...)");
+        valTitle.AddClass("db-insp-key");
+        string capConnId = sess.profile.id;
+        Button btnToConsole = new Button("在命令台打开").Ghost().Small();
+        btnToConsole.Click.Add(() => {
+            this.InspectRedisKeyInDbWorkspace(capConnId, dbIdx, key);
+        });
+        valHead.Add(valTitle);
+        valHead.Add(btnToConsole);
+        valBox.Add(valHead);
+
+        this.redisInspValueArea = new TextArea("正在后台有界读取 Key 内容...");
+        this.redisInspValueArea!.AddClass("db-editor");
+        this.redisInspValueArea!.InlineStyle("min-height: 220px;");
+        this.redisInspValueArea!.Disabled.Set(true);
+        valBox.Add(this.redisInspValueArea);
+        this.inspScroll!.Add(valBox);
+        this.app!.RequestRedraw();
+
+        DbSession sessSnap = sess;
+        QueryOutcome? detailOut = null;
+        this.workQueue.Submit(this.app!, () => {
+            detailOut = sessSnap.InspectRedisKeyInDbSync(dbIdx, key);
+        }, (Exception ex) => {
+            if (this.redisInspKey != key || this.redisInspDbIdx != dbIdx || this.redisInspValueArea == null) {
+                return;
+            }
+            if (ex != null || detailOut == null || !detailOut.ok) {
+                valTitle.Text = "读取失败";
+                this.redisInspValueArea!.SetText(ex != null ? ex.Message : (detailOut != null ? detailOut.error : "读取失败"));
+                this.app!.RequestRedraw();
+                return;
+            }
+            bool isEditableStr = writable
+                && (detailOut.sql.StartsWith("GET "))
+                && detailOut.result != null
+                && detailOut.result!.RowCount() == 1
+                && detailOut.result!.ColumnCount() >= 5;
+            this.redisInspCanEditString = isEditableStr;
+            if (isEditableStr) {
+                valTitle.Text = "String 值（可直接编辑保存）";
+                this.redisInspValueArea!.SetText(detailOut.result!.GetString(0, 4));
+                this.redisInspValueArea!.Disabled.Set(false);
+            } else {
+                valTitle.Text = detailOut.sql;
+                string bodyText = (detailOut.redisOutput != null && detailOut.redisOutput.Length > 0)
+                    ? detailOut.redisOutput
+                    : DataExporter.ToTsv(detailOut.result!);
+                this.redisInspValueArea!.SetText(bodyText);
+                this.redisInspValueArea!.Disabled.Set(true);
+            }
+            this.app!.RequestRedraw();
+        });
+    }
+
+    void SaveRedisInspectorChanges() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || sess.profile.readOnly || this.redisInspKey.Length == 0) {
+            return;
+        }
+        string key = this.redisInspKey;
+        int dbIdx = this.redisInspDbIdx;
+        bool saveVal = this.redisInspCanEditString && this.redisInspValueArea != null;
+        string nextVal = saveVal ? this.redisInspValueArea!.GetText() : "";
+        int ttlSec = -1;
+        if (this.redisInspTtlInput != null) {
+            try { ttlSec = Convert.ToInt(this.redisInspTtlInput!.GetText().Trim()); } catch (Exception) { ttlSec = -1; }
+        }
+
+        if (this.btnInspSave != null) { this.btnInspSave!.Disabled.Set(true); }
+        string errMsg = "";
+        this.workQueue.Submit(this.app!, () => {
+            if (saveVal) {
+                List<string> setArgs = new List<string>{ "SET", key, nextVal };
+                RedisReply? sr = sess.ExecRedisInDbSync(dbIdx, setArgs);
+                if (sr != null && sr.IsError()) { errMsg = sr.AsString(); return; }
+            }
+            List<string> ttlArgs = new List<string>();
+            if (ttlSec > 0) {
+                ttlArgs.Add("EXPIRE"); ttlArgs.Add(key); ttlArgs.Add(Convert.ToString(ttlSec));
+            } else {
+                ttlArgs.Add("PERSIST"); ttlArgs.Add(key);
+            }
+            RedisReply? tr = sess.ExecRedisInDbSync(dbIdx, ttlArgs);
+            if (tr != null && tr.IsError()) { errMsg = tr.AsString(); }
+        }, (Exception ex) => {
+            if (this.btnInspSave != null) { this.btnInspSave!.Disabled.Set(false); }
+            if (ex != null || errMsg.Length > 0) {
+                Toast.Show(this.app, "保存失败: " + (ex != null ? ex.Message : errMsg));
+            } else {
+                Toast.Show(this.app, "已更新 db" + Convert.ToString(dbIdx) + " -> " + key);
+                this.LoadActiveTableRows();
+            }
+            this.app!.RequestRedraw();
+        });
+    }
+
+    public void OpenCreateRedisKeyInDbDialog(string connId, int dbIndex) {
+        this.ActivateConnectionSilent(connId);
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 Redis 实例");
+            return;
+        }
+        int safeDb = dbIndex >= 0 ? dbIndex : (sess.profile.redisDb >= 0 ? sess.profile.redisDb : 0);
+        string targetConnId = sess.profile.id;
+        RedisKeyDialog dlg = new RedisKeyDialog(this.app!, this.workQueue, sess, (string savedKey) => {
+            this.SyncActiveSessionHeader();
+            this.RebuildObjectTree();
+            BrowseTabModel? curBt = this.CurrentBrowseTab();
+            if (curBt != null && curBt.isRedisDb && curBt.connId == targetConnId && curBt.redisDbIndex == safeDb) {
+                this.LoadActiveTableRows();
+            } else {
+                this.OpenOrActivateRedisDbTab(targetConnId, safeDb);
+            }
+            if (savedKey != null && savedKey.Length > 0) {
+                Toast.Show(this.app, "已写入 db" + Convert.ToString(safeDb) + " Key: " + savedKey);
+            }
+        }).WithTargetDb(safeDb);
+        dlg.OpenCreateKey();
+    }
+
+    public void OpenEditRedisTtlInDbDialog(string connId, int dbIndex, string key) {
+        this.ActivateConnectionSilent(connId);
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine) || key.Length == 0) {
+            return;
+        }
+        int safeDb = dbIndex >= 0 ? dbIndex : 0;
+        RedisKeyDialog dlg = new RedisKeyDialog(this.app!, this.workQueue, sess, (string savedKey) => {
+            Toast.Show(this.app, "已更新 db" + Convert.ToString(safeDb) + " TTL: " + savedKey);
+            if (this.IsCurrentBrowseTabRedis()) {
+                this.LoadActiveTableRows();
+            }
+        }).WithTargetDb(safeDb);
+        dlg.OpenEditTtl(key);
+    }
+
+    void OpenCreateRedisKeyForActiveTab() {
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? bt = this.CurrentBrowseTab();
+        if (sess == null || !sess.IsConnected()) { return; }
+        int dbIdx = (bt != null && bt.isRedisDb) ? bt.redisDbIndex : sess.profile.redisDb;
+        this.OpenCreateRedisKeyInDbDialog(sess.profile.id, dbIdx);
+    }
+
+    void OpenEditSelectedRedisTtl() {
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? bt = this.CurrentBrowseTab();
+        int rIdx = this.ResolvePrimarySelectedBrowseRow();
+        if (sess == null || bt == null || !bt.isRedisDb || this.lastBrowseResult == null || rIdx < 0) {
+            Toast.Show(this.app, "请先在表格中选中一个 Redis Key");
+            return;
+        }
+        string key = this.lastBrowseResult!.GetString(rIdx, 0);
+        this.OpenEditRedisTtlInDbDialog(sess.profile.id, bt.redisDbIndex, key);
+    }
+
+    void PromptDeleteSelectedRedisKeys() {
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? bt = this.CurrentBrowseTab();
+        List<int> selRows = this.ResolveSelectedBrowseRows();
+        if (sess == null || bt == null || !bt.isRedisDb || this.lastBrowseResult == null || selRows.Count == 0) {
+            Toast.Show(this.app, "请先勾选或选中要删除的 Redis Key");
+            return;
+        }
+        if (sess.profile.readOnly) {
+            Toast.Show(this.app, "当前连接为只读保护模式，已拦截删除操作");
+            return;
+        }
+        List<string> keys = new List<string>();
+        for (int i = 0; i < selRows.Count; i = i + 1) {
+            int r = selRows[i];
+            if (r >= 0 && r < this.lastBrowseResult!.RowCount()) {
+                keys.Add(this.lastBrowseResult!.GetString(r, 0));
+            }
+        }
+        if (keys.Count == 0) { return; }
+
+        int dbIdx = bt.redisDbIndex;
+        string desc = keys.Count == 1
+            ? ("即将从 db" + Convert.ToString(dbIdx) + " 非阻塞删除 (UNLINK) Key「" + keys[0] + "」，此操作不可撤销。")
+            : ("即将从 db" + Convert.ToString(dbIdx) + " 批量非阻塞删除 (UNLINK) 选中的 " + Convert.ToString(keys.Count) + " 个 Key，此操作不可撤销。");
+        this.ConfirmDanger(
+            "确认删除 Redis Key",
+            desc,
+            "确认删除 (" + Convert.ToString(keys.Count) + ")",
+            () => {
+                QueryOutcome? delOut = null;
+                this.workQueue.Submit(this.app!, () => {
+                    delOut = sess.DeleteRedisKeysInDbSync(dbIdx, keys);
+                    SchemaIntrospector.RefreshCatalogSync(sess);
+                }, (Exception ex) => {
+                    if (ex != null || delOut == null || !delOut.ok) {
+                        Toast.Show(this.app, "删除失败: " + (ex != null ? ex.Message : (delOut != null ? delOut.error : "")));
+                    } else {
+                        Toast.Show(this.app, "已在 db" + Convert.ToString(dbIdx) + " 删除 " + Convert.ToString(delOut.affectedRows) + " 个 Key");
+                        this.LoadActiveTableRows();
+                        this.SyncActiveSessionHeader();
+                        this.RebuildObjectTree();
+                    }
+                    this.app!.RequestRedraw();
+                });
+            });
+    }
+
+    void InspectRedisKeyInDbWorkspace(string connId, int dbIndex, string key) {
+        this.ActivateConnectionSilent(connId);
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            return;
+        }
+        int safeDb = dbIndex >= 0 ? dbIndex : sess.profile.redisDb;
+        sess.profile.redisDb = safeDb;
+        this.ShowWorkspaceTab(2);
+        this.queryStatusLabel!.Text = "正在检视 db" + Convert.ToString(safeDb) + " Key: " + key + " ...";
+        this.SetStatus("正在检视 db" + Convert.ToString(safeDb) + " Key: " + key);
+        this.app!.RequestRedraw();
+
+        QueryOutcome? outcome = null;
+        this.workQueue.Submit(this.app!, () => {
+            outcome = sess.InspectRedisKeyInDbSync(safeDb, key);
+        }, (Exception ex) => {
+            this.RefreshDatabaseSelector(sess);
+            if (ex != null) {
+                this.queryStatusLabel!.Text = "检视异常: " + ex.Message;
+            } else if (outcome != null) {
+                if (outcome.sql != null && outcome.sql.Length > 0) {
+                    this.suppressEditorChangeCompletion = true;
+                    this.sqlEditor!.SetText(outcome.sql);
+                    this.sqlEditor!.cursorPos = outcome.sql.Length;
+                    this.sqlEditor!.ClampCursor();
+                    this.suppressEditorChangeCompletion = false;
+                    this.SaveCurrentQueryTabState();
+                }
+                this.queryStatusLabel!.Text = outcome.SummaryText();
+                this.SetStatus(outcome.SummaryText());
+                if (outcome.ok && outcome.result != null) {
+                    if (this.activeQueryTabIdx >= 0 && this.activeQueryTabIdx < this.queryTabs.Count) {
+                        QueryTabModel qt = this.queryTabs[this.activeQueryTabIdx];
+                        qt.resultTitles.Clear();
+                        qt.resultSets.Clear();
+                        qt.lastResult = outcome.result;
+                        qt.statusText = outcome.SummaryText();
+                        this.ApplyQueryTabResultsToUi(qt);
+                    } else {
+                        this.lastQueryResult = outcome.result!;
+                        this.MountGrid(this.queryGridHost!, outcome.result!, false);
+                    }
+                }
+            }
+            this.UpdateQueryCaretAndSelectionUi();
+            this.app!.RequestRedraw();
+        });
+    }
+
+    void OpenRedisDbInConsole(string connId, int dbIndex, string cmdText) {
+        this.ActivateConnectionSilent(connId);
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) { return; }
+        int safeDb = dbIndex >= 0 ? dbIndex : 0;
+        sess.profile.redisDb = safeDb;
+        this.RefreshDatabaseSelector(sess);
+        this.RebuildObjectTree();
+        string initCmd = (cmdText != null && cmdText.Length > 0) ? cmdText : "SCAN 0 MATCH * COUNT 50";
+        this.ShowWorkspaceTab(2);
+        this.AddNewQueryTab(initCmd);
+        Toast.Show(this.app, "命令台已切换到 db" + Convert.ToString(safeDb));
+    }
+
+    void OpenActiveRedisBrowseInQuery() {
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? bt = this.CurrentBrowseTab();
+        if (sess == null || bt == null || !bt.isRedisDb) { return; }
+        int mode = this.filterColSelect != null ? this.filterColSelect!.SelectedIndex : 0;
+        string raw = this.whereInput != null ? this.whereInput!.GetText().Trim() : "";
+        string cmd = "";
+        if (mode == DbSession.RedisMatchModeExact && raw.Length > 0) {
+            cmd = "TYPE " + raw;
+        } else {
+            string glob = DbSession.BuildEffectiveRedisScanGlob(mode, raw);
+            cmd = "SCAN 0" + (glob.Length > 0 ? (" MATCH " + glob) : "") + " COUNT " + Convert.ToString(this.browsePageSize);
+        }
+        this.OpenRedisDbInConsole(sess.profile.id, bt.redisDbIndex, cmd);
+    }
+
+    void PromptFlushRedisDb(string connId, int dbIndex) {
+        this.ActivateConnectionSilent(connId);
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) { return; }
+        if (sess.profile.readOnly) {
+            Toast.Show(this.app, "当前 Redis 连接为只读保护模式，已拦截 FLUSHDB");
+            return;
+        }
+        int safeDb = dbIndex >= 0 ? dbIndex : 0;
+        TableMeta? meta = sess.catalog != null ? sess.catalog.FindObject("db" + Convert.ToString(safeDb)) : null;
+        long est = (meta != null && meta.rowCountEstimate >= 0L) ? meta.rowCountEstimate : 0L;
+        this.ConfirmDanger(
+            "高危操作：清空 Redis 逻辑库 db" + Convert.ToString(safeDb),
+            "即将对「" + sess.profile.name + "」的逻辑库 db" + Convert.ToString(safeDb)
+                + "（当前约 " + MainWindow.FormatCompactKeyCount(est) + " Keys）执行 FLUSHDB ASYNC，该库所有键值将被永久清除且不可恢复！",
+            "确认清空 db" + Convert.ToString(safeDb),
+            () => {
+                string errMsg = "";
+                this.workQueue.Submit(this.app!, () => {
+                    List<string> args = new List<string>{ "FLUSHDB", "ASYNC" };
+                    RedisReply? rep = sess.ExecRedisInDbSync(safeDb, args);
+                    if (rep != null && rep.IsError()) {
+                        List<string> syncArgs = new List<string>{ "FLUSHDB" };
+                        rep = sess.ExecRedisInDbSync(safeDb, syncArgs);
+                    }
+                    if (rep != null && rep.IsError()) {
+                        errMsg = rep.AsString();
+                        return;
+                    }
+                    SchemaIntrospector.RefreshCatalogSync(sess);
+                }, (Exception ex) => {
+                    if (ex != null || errMsg.Length > 0) {
+                        Toast.Show(this.app, "清空失败: " + (ex != null ? ex.Message : errMsg));
+                    } else {
+                        Toast.Show(this.app, "已清空 db" + Convert.ToString(safeDb));
+                        BrowseTabModel? curBt = this.CurrentBrowseTab();
+                        if (curBt != null && curBt.isRedisDb && curBt.connId == sess.profile.id && curBt.redisDbIndex == safeDb) {
+                            this.browsePage = 0;
+                            curBt.ResetRedisCursors();
+                            this.LoadActiveTableRows();
+                        }
+                        this.SyncActiveSessionHeader();
+                        this.RebuildObjectTree();
+                    }
+                    this.app!.RequestRedraw();
+                });
+            });
+    }
+}

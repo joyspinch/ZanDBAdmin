@@ -113,11 +113,19 @@ public partial class MainWindow {
                         TableMeta tm = cat.tables[t];
                         string tname = tm.name;
                         if (q.Length > 0 && !connMatchesFilter && tname.ToLower().IndexOf(q, 0) < 0) { continue; }
-                        string disp = (!isRedis && tm.rowCountEstimate >= 0L)
-                            ? (tname + " (" + Convert.ToString(tm.rowCountEstimate) + ")")
-                            : tname;
-                        TreeNode tn = TreeNode.FileIcon(disp, 2, isRedis ? "key" : "table");
-                        tn.payload = (isRedis ? "rkey:" : "table:") + p.id + "|" + tname;
+                        string disp = tname;
+                        if (isRedis) {
+                            int rdbIdx = DbSession.ParseRedisDbIndex(tname);
+                            long kEst = tm.rowCountEstimate >= 0L ? tm.rowCountEstimate : 0L;
+                            string curTag = (rdbIdx == sess.profile.redisDb) ? " · 当前" : "";
+                            disp = tname + " (" + MainWindow.FormatCompactKeyCount(kEst) + ")" + curTag;
+                        } else if (tm.rowCountEstimate >= 0L) {
+                            disp = tname + " (" + Convert.ToString(tm.rowCountEstimate) + ")";
+                        }
+                        TreeNode tn = TreeNode.FileIcon(disp, 2, isRedis ? "database" : "table");
+                        tn.payload = isRedis
+                            ? ("rdb:" + p.id + "|" + Convert.ToString(DbSession.ParseRedisDbIndex(tname)))
+                            : ("table:" + p.id + "|" + tname);
                         if (isSelectedConn && !this.activeObjectIsView && this.activeTableName == tname) {
                             restoreSelectedRow = this.treeNodes.Count;
                         }
@@ -310,6 +318,35 @@ public partial class MainWindow {
             return;
         }
 
+        if (payload.StartsWith("rdb:")) {
+            string rest = payload.Substring(4, payload.Length - 4);
+            int bar = rest.IndexOf("|", 0);
+            if (bar <= 0) { return; }
+            string connId = rest.Substring(0, bar);
+            int dbIdx = DbSession.ParseRedisDbIndex(rest.Substring(bar + 1, rest.Length - bar - 1));
+            string dbLabel = "db" + Convert.ToString(dbIdx);
+
+            cm.AddItem("浏览 " + dbLabel + " 键空间 (增量 SCAN)", () => {
+                this.OpenOrActivateRedisDbTab(connId, dbIdx);
+            });
+            cm.AddItem("+ 在 " + dbLabel + " 新建 Redis Key...", () => {
+                this.OpenCreateRedisKeyInDbDialog(connId, dbIdx);
+            });
+            cm.AddItem("在命令台打开 " + dbLabel, () => {
+                this.OpenRedisDbInConsole(connId, dbIdx, "SCAN 0 MATCH * COUNT 50");
+            });
+            cm.AddItem("刷新各库 Key 统计 (INFO keyspace)", () => {
+                this.ActivateConnectionSilent(connId);
+                this.RefreshActiveSchema();
+            });
+            cm.AddSeparator();
+            cm.AddItem("清空 " + dbLabel + " 全部数据 (FLUSHDB)...", () => {
+                this.PromptFlushRedisDb(connId, dbIdx);
+            });
+            cm.ShowAt(this.app, x, y);
+            return;
+        }
+
         if (payload.StartsWith("rkey:")) {
             string rest = payload.Substring(5, payload.Length - 5);
             int bar = rest.IndexOf("|", 0);
@@ -469,6 +506,17 @@ public partial class MainWindow {
             return;
         }
 
+        if (payload.StartsWith("rdb:")) {
+            string rest = payload.Substring(4, payload.Length - 4);
+            int bar = rest.IndexOf("|", 0);
+            if (bar > 0) {
+                string connId = rest.Substring(0, bar);
+                int dbIdx = DbSession.ParseRedisDbIndex(rest.Substring(bar + 1, rest.Length - bar - 1));
+                this.OpenOrActivateRedisDbTab(connId, dbIdx);
+            }
+            return;
+        }
+
         if (payload.StartsWith("rkey:")) {
             string rest = payload.Substring(5, payload.Length - 5);
             int bar = rest.IndexOf("|", 0);
@@ -526,6 +574,13 @@ public partial class MainWindow {
         DbSession? sess = this.ActiveSession();
         BrowseTabModel? targetTab = this.CurrentBrowseTab();
         if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0 || targetTab == null) {
+            return;
+        }
+        if (targetTab.isRedisDb) {
+            if (refreshFilterCols) {
+                this.PopulateRedisFilterControls(targetTab);
+            }
+            this.LoadRedisDbBrowseBundle(sess, targetTab);
             return;
         }
         string tbl = this.activeTableName;

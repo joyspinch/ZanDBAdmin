@@ -1,17 +1,24 @@
 using System;
+using System.Collections.Generic;
 using Zan.Data;
 using Zan.Gui.DataTable;
 
 namespace ZanDBAdmin;
 
-// 单个已打开数据表/视图浏览标签页的完整会话状态（对标 Navicat 多表多标签页并行浏览 + TablePlus 草稿暂存：
-// 独立保存所属连接、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集、勾选状态与待提交草稿集）。
+// 单个已打开数据表/视图或 Redis 逻辑库 (db0..dbN) 浏览标签页的完整会话状态：
+// - SQL 表/视图：独立保存所属连接、表/视图标识、筛选条件、服务端 ORDER BY 排序列与方向、列快筛开关、当前页码、缓存结果集、勾选状态与待提交草稿集；
+// - Redis 逻辑库：独立保存目标库号 redisDbIndex 与增量 SCAN 游标链 redisCursors（支持 10 万 / 100 万+ Key 游标翻页零阻塞浏览）。
 [ThreadSafe]
 public class BrowseTabModel {
     public string connId = "";
     public string connName = "";
     public string tableName = "";
     public bool isView = false;
+    public bool isRedisDb = false;
+    public int redisDbIndex = 0;
+    public List<string> redisCursors = new List<string>{ "0" };
+    public string redisNextCursor = "0";
+    public bool redisScanExhausted = true;
 
     public int filterColIdx = 0;
     public int filterOpIdx = 0;
@@ -39,7 +46,60 @@ public class BrowseTabModel {
         this.isView = isView;
     }
 
+    public static BrowseTabModel ForRedisDb(string connId, string connName, int dbIndex) {
+        int safeIdx = dbIndex >= 0 ? dbIndex : 0;
+        BrowseTabModel m = new BrowseTabModel(connId, connName, "db" + Convert.ToString(safeIdx), false);
+        m.isRedisDb = true;
+        m.redisDbIndex = safeIdx;
+        m.ResetRedisCursors();
+        return m;
+    }
+
+    public void ResetRedisCursors() {
+        this.redisCursors.Clear();
+        this.redisCursors.Add("0");
+        this.redisNextCursor = "0";
+        this.redisScanExhausted = true;
+    }
+
+    public string CursorForPage(int pageIdx) {
+        if (pageIdx <= 0 || this.redisCursors == null || this.redisCursors.Count == 0) {
+            return "0";
+        }
+        if (pageIdx < this.redisCursors.Count) {
+            return this.redisCursors[pageIdx];
+        }
+        return this.redisCursors[this.redisCursors.Count - 1];
+    }
+
+    public void RecordNextPageCursor(int curPageIdx, string nextCursor) {
+        if (this.redisCursors == null) {
+            this.redisCursors = new List<string>{ "0" };
+        }
+        if (this.redisCursors.Count == 0) {
+            this.redisCursors.Add("0");
+        }
+        string cleanNext = (nextCursor != null && nextCursor.Length > 0) ? nextCursor : "0";
+        this.redisNextCursor = cleanNext;
+        this.redisScanExhausted = (cleanNext == "0");
+        if (cleanNext == "0") {
+            return;
+        }
+        int nextIdx = curPageIdx + 1;
+        while (this.redisCursors.Count < nextIdx) {
+            this.redisCursors.Add(cleanNext);
+        }
+        if (nextIdx == this.redisCursors.Count) {
+            this.redisCursors.Add(cleanNext);
+        } else if (nextIdx >= 0 && nextIdx < this.redisCursors.Count) {
+            this.redisCursors[nextIdx] = cleanNext;
+        }
+    }
+
     public string TabKey() {
+        if (this.isRedisDb) {
+            return this.connId + "|RDB:" + Convert.ToString(this.redisDbIndex);
+        }
         return this.connId + "|" + (this.isView ? "V:" : "T:") + this.tableName;
     }
 

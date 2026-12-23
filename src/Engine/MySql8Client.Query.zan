@@ -1,0 +1,726 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using Zan.Data;
+using Zan.Data.MySql;
+
+namespace ZanDBAdmin;
+
+// MySql8Client 查询执行与 IDbConnection 接口分片：
+// - COM_QUERY (0x03) 零参数执行 + COM_STMT_PREPARE / COM_STMT_EXECUTE (0x16 / 0x17) 二进制参数化预编译缓存；
+// - 自动排空存储过程或多语句尾随 SERVER_MORE_RESULTS_EXIST (0x0008) 附加包，防止后续查询失步；
+// - 严格兑现 Fail-loud 契约，SQL 错误均抛出带服务端错误码的 DbException。
+public partial class MySql8Client : IDbConnection {
+    bool IsEofPacket(byte[] pkt) {
+        return (pkt[0] & 255) == 254 && this.lastLen < 9;
+    }
+
+    static int ExtractOkStatusFlags(byte[] okPkt, int len) {
+        int p = 1;
+        MySqlWire.ReadLenencRaw(okPkt, ref p);
+        MySqlWire.ReadLenencRaw(okPkt, ref p);
+        if (p + 2 <= len) {
+            return (okPkt[p] & 255) | ((okPkt[p + 1] & 255) << 8);
+        }
+        return 0;
+    }
+
+    static int ExtractEofStatusFlags(byte[] eofPkt, int len) {
+        if (len >= 5) {
+            return (eofPkt[3] & 255) | ((eofPkt[4] & 255) << 8);
+        }
+        return 0;
+    }
+
+    async void DrainTrailingMoreResultsAsync(int initialStatusFlags) {
+        int flags = initialStatusFlags;
+        int guard = 0;
+        while ((flags & 8) != 0 && this.connected && guard < 32) {
+            guard = guard + 1;
+            byte[]? next = await this.ReadPacketAsync();
+            if (next == null || this.lastLen < 1) {
+                this.connected = false;
+                return;
+            }
+            int b0 = next[0] & 255;
+            if (b0 == 255) { return; }
+            if (b0 == 0) {
+                flags = MySql8Client.ExtractOkStatusFlags(next, this.lastLen);
+                continue;
+            }
+            if (this.IsEofPacket(next)) {
+                flags = MySql8Client.ExtractEofStatusFlags(next, this.lastLen);
+                continue;
+            }
+            int pcc = 0;
+            long ncols = MySqlWire.ReadLenencRaw(next, ref pcc);
+            if (ncols <= 0 || ncols > 65535) { return; }
+            for (int c = 0; c < (int)ncols; c = c + 1) {
+                byte[]? cd = await this.ReadPacketAsync();
+                if (cd == null) { this.connected = false; return; }
+            }
+            byte[]? ceof = await this.ReadPacketAsync();
+            if (ceof == null) { this.connected = false; return; }
+            while (true) {
+                byte[]? r = await this.ReadPacketAsync();
+                if (r == null) { this.connected = false; return; }
+                if ((r[0] & 255) == 255) { return; }
+                if (this.IsEofPacket(r)) {
+                    flags = MySql8Client.ExtractEofStatusFlags(r, this.lastLen);
+                    break;
+                }
+            }
+        }
+    }
+
+    static long ParseSignedLenencDecimal(byte[] buf, ref int p) {
+        if (buf == null || p < 0 || p >= buf.Length) { return 0L; }
+        if ((buf[p] & 255) == 251) { p = p + 1; return 0L; }
+        long rawLen = MySqlWire.ReadLenencRaw(buf, ref p);
+        if (rawLen <= 0 || rawLen > 2147483647L) { return 0L; }
+        int len = (int)rawLen;
+        int rem = buf.Length - p;
+        if (len > rem) { len = rem > 0 ? rem : 0; }
+        int i = p;
+        int end = p + len;
+        p = end;
+        bool neg = false;
+        if (i < end && (buf[i] & 255) == 45) {
+            neg = true;
+            i = i + 1;
+        }
+        long limit = neg ? (-9223372036854775807L - 1L) : -9223372036854775807L;
+        long multmin = limit / 10L;
+        long acc = 0L;
+        while (i < end) {
+            int d = (buf[i] & 255) - 48;
+            if (d >= 0 && d <= 9) {
+                if (acc < multmin) { return neg ? limit : 9223372036854775807L; }
+                acc = acc * 10L;
+                if (acc < limit + (long)d) { return neg ? limit : 9223372036854775807L; }
+                acc = acc - (long)d;
+            }
+            i = i + 1;
+        }
+        return neg ? acc : (0L - acc);
+    }
+
+    void ThrowFail() {
+        string msg = this.lastError.Length > 0 ? this.lastError : "MySQL statement execution failed";
+        throw new DbException(msg, this.lastNumber, this.providerId);
+    }
+
+    async DbResult QueryTextLockedAsync(string sql) {
+        DbResult result = new DbResult();
+        this.hadError = false;
+        this.lastAffected = 0;
+        this.lastError = "";
+        this.lastNumber = 0;
+
+        if (sql == null) {
+            this.hadError = true;
+            this.lastError = "sql is null";
+            this.ThrowFail();
+        }
+        if (!this.connected) {
+            this.hadError = true;
+            this.lastError = "MySQL connection is closed";
+            this.ThrowFail();
+        }
+
+        int payLen = sql.Length + 1;
+        byte[] pay = new byte[payLen + 1];
+        pay[0] = (byte)3;
+        if (sql.Length > 0) {
+            NativeMemory.PutString((nint)pay, 1, sql, sql.Length);
+        }
+        if (await this.WritePacketBytesAsync(pay, payLen, 0) <= 0) {
+            this.hadError = true;
+            this.lastError = "failed to send MySQL COM_QUERY";
+            this.connected = false;
+            this.ThrowFail();
+        }
+
+        byte[]? first = await this.ReadPacketAsync();
+        if (first == null || this.lastLen < 1) {
+            this.hadError = true;
+            if (this.lastError.Length == 0) { this.lastError = "MySQL connection closed by server"; }
+            this.connected = false;
+            this.ThrowFail();
+        }
+
+        int b0 = first![0] & 255;
+        if (b0 == 255) {
+            int code = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(first!, this.lastLen, "err", out code);
+            this.lastNumber = code;
+            this.hadError = true;
+            this.ThrowFail();
+        }
+        if (b0 == 0 || this.IsEofPacket(first!)) {
+            int p = 1;
+            this.lastAffected = (int)MySqlWire.ReadLenencRaw(first!, ref p);
+            int okFlags = b0 == 0
+                ? MySql8Client.ExtractOkStatusFlags(first!, this.lastLen)
+                : MySql8Client.ExtractEofStatusFlags(first!, this.lastLen);
+            if ((okFlags & 8) != 0) {
+                await this.DrainTrailingMoreResultsAsync(okFlags);
+            }
+            return result;
+        }
+
+        int pcc = 0;
+        long ncolsL = MySqlWire.ReadLenencRaw(first!, ref pcc);
+        if (ncolsL <= 0 || ncolsL > 65535) {
+            this.hadError = true;
+            this.lastError = "invalid MySQL column count";
+            this.connected = false;
+            this.ThrowFail();
+        }
+        int ncols = (int)ncolsL;
+        result.SetColumnCount(ncols);
+        List<int> colTypes = new List<int>();
+        List<int> colFlags = new List<int>();
+
+        for (int c = 0; c < ncols; c = c + 1) {
+            byte[]? cd = await this.ReadPacketAsync();
+            if (cd == null) {
+                this.hadError = true;
+                this.lastError = "truncated MySQL column definition";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            int p = 0;
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            result.AddColumnName(MySqlWire.ReadLenencStrRaw(cd!, ref p));
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencRaw(cd!, ref p);
+            if (p + 9 > cd!.Length) {
+                this.hadError = true;
+                this.lastError = "malformed MySQL column metadata";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            colTypes.Add(cd![p + 6] & 255);
+            colFlags.Add((cd![p + 7] & 255) | ((cd![p + 8] & 255) << 8));
+        }
+
+        byte[]? colEof = await this.ReadPacketAsync();
+        if (colEof == null) {
+            this.hadError = true;
+            this.lastError = "truncated MySQL column EOF";
+            this.connected = false;
+            this.ThrowFail();
+        }
+        if ((colEof![0] & 255) == 255) {
+            int code = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(colEof!, this.lastLen, "err", out code);
+            this.lastNumber = code;
+            this.hadError = true;
+            this.ThrowFail();
+        }
+
+        int rowCount = 0;
+        int endFlags = 0;
+        while (true) {
+            byte[]? row = await this.ReadPacketAsync();
+            if (row == null) {
+                this.hadError = true;
+                this.lastError = "unexpected EOF while reading MySQL rows";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            if ((row![0] & 255) == 255) {
+                int code = 0;
+                this.lastError = MySql8Client.DecodeErrPacket(row!, this.lastLen, "err", out code);
+                this.lastNumber = code;
+                this.hadError = true;
+                this.ThrowFail();
+            }
+            if (this.IsEofPacket(row!)) {
+                endFlags = MySql8Client.ExtractEofStatusFlags(row!, this.lastLen);
+                break;
+            }
+            int p = 0;
+            List<DbCell> cells = new List<DbCell>();
+            List<string> texts = new List<string>();
+            for (int c = 0; c < ncols; c = c + 1) {
+                if (p >= row!.Length) {
+                    this.hadError = true;
+                    this.lastError = "truncated MySQL text row";
+                    this.connected = false;
+                    this.ThrowFail();
+                }
+                DbCell cell = new DbCell();
+                if ((row![p] & 255) == 251) {
+                    p = p + 1;
+                    texts.Add("");
+                } else {
+                    int ct = colTypes[c];
+                    if ((ct == 1 || ct == 2 || ct == 3 || ct == 9 || ct == 13)
+                        || (ct == 8 && (colFlags[c] & 32) == 0)) {
+                        cell.kind = 1;
+                        cell.ival = MySql8Client.ParseSignedLenencDecimal(row!, ref p);
+                        texts.Add("");
+                    } else {
+                        cell.kind = 2;
+                        texts.Add(MySqlWire.ReadLenencStrRaw(row!, ref p));
+                    }
+                }
+                cells.Add(cell);
+            }
+            result.AddRowCells(cells, texts);
+            rowCount = rowCount + 1;
+        }
+        if ((endFlags & 8) != 0) {
+            await this.DrainTrailingMoreResultsAsync(endFlags);
+        }
+        this.lastAffected = rowCount;
+        return result;
+    }
+
+    static byte[]? BuildStmtExecuteBytes(int stmtId, DbParams prms, out int outLen) {
+        outLen = 0;
+        int n = prms != null ? prms.Count() : 0;
+        int bitmapLen = (n + 7) / 8;
+        long totalL = 10L;
+        if (n > 0) {
+            totalL = totalL + (long)bitmapLen + 1L + 2L * (long)n;
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.KindAt(i) == DbParams.KindInt) { totalL = totalL + 8L; }
+                else if (!prms.IsNull(i)) { totalL = totalL + 9L + (long)prms.AsText(i).Length; }
+                if (totalL > 67108800L) { return null; }
+            }
+        }
+        int total = (int)totalL;
+        byte[] pay = new byte[total + 1];
+        pay[0] = (byte)23;
+        pay[1] = (byte)(stmtId & 255);
+        pay[2] = (byte)((stmtId >> 8) & 255);
+        pay[3] = (byte)((stmtId >> 16) & 255);
+        pay[4] = (byte)((stmtId >> 24) & 255);
+        pay[5] = 0;
+        pay[6] = 1; pay[7] = 0; pay[8] = 0; pay[9] = 0;
+        int q = 10;
+        if (n > 0) {
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) {
+                    int off = q + (i / 8);
+                    pay[off] = (byte)((pay[off] & 255) | (1 << (i % 8)));
+                }
+            }
+            q = q + bitmapLen;
+            pay[q] = 1;
+            q = q + 1;
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) { pay[q] = (byte)6; }
+                else if (prms.KindAt(i) == DbParams.KindInt) { pay[q] = (byte)8; }
+                else { pay[q] = (byte)253; }
+                pay[q + 1] = 0;
+                q = q + 2;
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) { continue; }
+                if (prms.KindAt(i) == DbParams.KindInt) {
+                    long v = prms.IntAt(i);
+                    for (int j = 0; j < 8; j = j + 1) {
+                        pay[q + j] = (byte)((v >> (j * 8)) & 255);
+                    }
+                    q = q + 8;
+                } else {
+                    string t = prms.AsText(i);
+                    q = MySqlWire.WriteLenenc(pay, q, t.Length);
+                    if (t.Length > 0) {
+                        NativeMemory.PutString((nint)pay, q, t, t.Length);
+                        q = q + t.Length;
+                    }
+                }
+            }
+        }
+        outLen = q;
+        return pay;
+    }
+
+    async int CloseStmtHandleAsync(int stmtId) {
+        byte[] pay = new byte[6];
+        pay[0] = (byte)25;
+        pay[1] = (byte)(stmtId & 255);
+        pay[2] = (byte)((stmtId >> 8) & 255);
+        pay[3] = (byte)((stmtId >> 16) & 255);
+        pay[4] = (byte)((stmtId >> 24) & 255);
+        return await this.WritePacketBytesAsync(pay, 5, 0);
+    }
+
+    async bool PrepareStmtAsync(string sql, out int outStmtId) {
+        outStmtId = 0;
+        int payLen = sql.Length + 1;
+        byte[] pay = new byte[payLen + 1];
+        pay[0] = (byte)22;
+        if (sql.Length > 0) {
+            NativeMemory.PutString((nint)pay, 1, sql, sql.Length);
+        }
+        if (await this.WritePacketBytesAsync(pay, payLen, 0) <= 0) {
+            this.lastError = "failed to send COM_STMT_PREPARE";
+            this.connected = false;
+            return false;
+        }
+        byte[]? r = await this.ReadPacketAsync();
+        if (r == null || this.lastLen < 1) {
+            this.lastError = "connection closed during COM_STMT_PREPARE";
+            this.connected = false;
+            return false;
+        }
+        if ((r![0] & 255) == 255) {
+            int code = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(r!, this.lastLen, "prepare err", out code);
+            this.lastNumber = code;
+            return false;
+        }
+        if (this.lastLen < 9) {
+            this.lastError = "truncated COM_STMT_PREPARE response";
+            this.connected = false;
+            return false;
+        }
+        outStmtId = (r![1] & 255) | ((r![2] & 255) << 8) | ((r![3] & 255) << 16) | ((r![4] & 255) << 24);
+        int numCols = (r![5] & 255) | ((r![6] & 255) << 8);
+        int numParams = (r![7] & 255) | ((r![8] & 255) << 8);
+        int skip = (numParams > 0 ? (numParams + 1) : 0) + (numCols > 0 ? (numCols + 1) : 0);
+        for (int k = 0; k < skip; k = k + 1) {
+            byte[]? d = await this.ReadPacketAsync();
+            if (d == null) { this.connected = false; return false; }
+        }
+        return true;
+    }
+
+    async void CacheStmtAsync(string sql, int stmtId) {
+        while (this.stmtBySql.Count >= 32 && this.stmtOrder.Count() > 0) {
+            string oldSql = this.stmtOrder.Dequeue();
+            int oldId = 0;
+            if (this.stmtBySql.TryGetValue(oldSql, out oldId)) {
+                this.stmtBySql.Remove(oldSql);
+                await this.CloseStmtHandleAsync(oldId);
+                break;
+            }
+        }
+        bool existed = this.stmtBySql.ContainsKey(sql);
+        this.stmtBySql[sql] = stmtId;
+        if (!existed) {
+            this.stmtOrder.Enqueue(sql);
+        }
+    }
+
+    static long ReadBinarySignedLong(byte[] buf, int blen, ref int p, int type, int flags) {
+        bool uns = (flags & 32) != 0;
+        if (type == 1) {
+            if (p + 1 > blen) { p = blen; return 0L; }
+            int v = buf[p] & 255; p = p + 1;
+            if (!uns && v > 127) { v = v - 256; }
+            return (long)v;
+        }
+        if (type == 2 || type == 13) {
+            if (p + 2 > blen) { p = blen; return 0L; }
+            int v = (buf[p] & 255) | ((buf[p + 1] & 255) << 8); p = p + 2;
+            if (!uns && v > 32767) { v = v - 65536; }
+            return (long)v;
+        }
+        if (type == 3 || type == 9) {
+            if (p + 4 > blen) { p = blen; return 0L; }
+            long v = (long)(buf[p] & 255) | ((long)(buf[p + 1] & 255) << 8)
+                | ((long)(buf[p + 2] & 255) << 16) | ((long)(buf[p + 3] & 255) << 24);
+            p = p + 4;
+            if (!uns && v > 2147483647L) { v = v - 4294967296L; }
+            return v;
+        }
+        if (p + 8 > blen) { p = blen; return 0L; }
+        long w = 0L;
+        for (int i = 0; i < 8; i = i + 1) {
+            w = w | ((long)(buf[p + i] & 255) << (8 * i));
+        }
+        p = p + 8;
+        return w;
+    }
+
+    async DbResult QueryParamsLockedAsync(string sql, DbParams prms) {
+        DbResult result = new DbResult();
+        this.hadError = false;
+        this.lastAffected = 0;
+        this.lastError = "";
+        this.lastNumber = 0;
+
+        if (sql == null) {
+            this.hadError = true;
+            this.lastError = "sql is null";
+            this.ThrowFail();
+        }
+        if (!this.connected) {
+            this.hadError = true;
+            this.lastError = "MySQL connection is closed";
+            this.ThrowFail();
+        }
+
+        int stmtId = 0;
+        if (!this.stmtBySql.TryGetValue(sql, out stmtId)) {
+            if (!(await this.PrepareStmtAsync(sql, out stmtId))) {
+                this.hadError = true;
+                this.ThrowFail();
+            }
+            await this.CacheStmtAsync(sql, stmtId);
+        }
+
+        int execLen = 0;
+        byte[]? execPay = MySql8Client.BuildStmtExecuteBytes(stmtId, prms, out execLen);
+        if (execPay == null) {
+            this.hadError = true;
+            this.lastError = "prepared statement parameters exceed size limit";
+            this.ThrowFail();
+        }
+        if (await this.WritePacketBytesAsync(execPay!, execLen, 0) <= 0) {
+            this.hadError = true;
+            this.lastError = "failed to send COM_STMT_EXECUTE";
+            this.connected = false;
+            this.ThrowFail();
+        }
+
+        byte[]? first = await this.ReadPacketAsync();
+        if (first == null || this.lastLen < 1) {
+            this.hadError = true;
+            if (this.lastError.Length == 0) { this.lastError = "MySQL connection closed"; }
+            this.connected = false;
+            this.ThrowFail();
+        }
+
+        int b0 = first![0] & 255;
+        if (b0 == 255) {
+            int code = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(first!, this.lastLen, "err", out code);
+            this.lastNumber = code;
+            this.hadError = true;
+            this.stmtBySql.Remove(sql);
+            await this.CloseStmtHandleAsync(stmtId);
+            this.ThrowFail();
+        }
+        if (b0 == 0 || this.IsEofPacket(first!)) {
+            int p = 1;
+            this.lastAffected = (int)MySqlWire.ReadLenencRaw(first!, ref p);
+            int okFlags = b0 == 0
+                ? MySql8Client.ExtractOkStatusFlags(first!, this.lastLen)
+                : MySql8Client.ExtractEofStatusFlags(first!, this.lastLen);
+            if ((okFlags & 8) != 0) {
+                await this.DrainTrailingMoreResultsAsync(okFlags);
+            }
+            return result;
+        }
+
+        int pcc = 0;
+        long ncolsL = MySqlWire.ReadLenencRaw(first!, ref pcc);
+        if (ncolsL <= 0 || ncolsL > 65535) {
+            this.hadError = true;
+            this.lastError = "invalid MySQL binary column count";
+            this.connected = false;
+            this.ThrowFail();
+        }
+        int ncols = (int)ncolsL;
+        result.SetColumnCount(ncols);
+        List<int> colTypes = new List<int>();
+        List<int> colFlags = new List<int>();
+
+        for (int c = 0; c < ncols; c = c + 1) {
+            byte[]? cd = await this.ReadPacketAsync();
+            if (cd == null) {
+                this.hadError = true;
+                this.lastError = "truncated MySQL column definition";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            int p = 0;
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            result.AddColumnName(MySqlWire.ReadLenencStrRaw(cd!, ref p));
+            MySqlWire.ReadLenencStrRaw(cd!, ref p);
+            MySqlWire.ReadLenencRaw(cd!, ref p);
+            if (p + 9 > cd!.Length) {
+                this.hadError = true;
+                this.lastError = "malformed MySQL column metadata";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            colTypes.Add(cd![p + 6] & 255);
+            colFlags.Add((cd![p + 7] & 255) | ((cd![p + 8] & 255) << 8));
+        }
+
+        byte[]? colEof = await this.ReadPacketAsync();
+        if (colEof == null) {
+            this.hadError = true;
+            this.lastError = "truncated MySQL column EOF";
+            this.connected = false;
+            this.ThrowFail();
+        }
+        if ((colEof![0] & 255) == 255) {
+            int code = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(colEof!, this.lastLen, "err", out code);
+            this.lastNumber = code;
+            this.hadError = true;
+            this.ThrowFail();
+        }
+
+        int rowCount = 0;
+        int endFlags = 0;
+        while (true) {
+            byte[]? row = await this.ReadPacketAsync();
+            if (row == null) {
+                this.hadError = true;
+                this.lastError = "unexpected EOF while reading MySQL binary rows";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            if ((row![0] & 255) == 255) {
+                int code = 0;
+                this.lastError = MySql8Client.DecodeErrPacket(row!, this.lastLen, "err", out code);
+                this.lastNumber = code;
+                this.hadError = true;
+                this.ThrowFail();
+            }
+            if (this.IsEofPacket(row!)) {
+                endFlags = MySql8Client.ExtractEofStatusFlags(row!, this.lastLen);
+                break;
+            }
+            int rowLen = (this.lastLen >= 0 && this.lastLen <= row!.Length) ? this.lastLen : row!.Length;
+            int bmLen = (ncols + 9) / 8;
+            if (1 + bmLen > rowLen) {
+                this.hadError = true;
+                this.lastError = "truncated MySQL binary row";
+                this.connected = false;
+                this.ThrowFail();
+            }
+            int p = 1 + bmLen;
+            string rowView = row!.ToStr(0, rowLen);
+            List<DbCell> cells = new List<DbCell>();
+            List<string> texts = new List<string>();
+            for (int c = 0; c < ncols; c = c + 1) {
+                DbCell cell = new DbCell();
+                int bit = c + 2;
+                int nb = row![1 + (bit / 8)] & 255;
+                if (((nb >> (bit % 8)) & 1) == 1) {
+                    texts.Add("");
+                } else {
+                    int ct = colTypes[c];
+                    int cf = colFlags[c];
+                    if ((ct == 1 || ct == 2 || ct == 3 || ct == 9 || ct == 13)
+                        || (ct == 8 && (cf & 32) == 0)) {
+                        cell.kind = 1;
+                        cell.ival = MySql8Client.ReadBinarySignedLong(row!, rowLen, ref p, ct, cf);
+                        texts.Add("");
+                    } else {
+                        cell.kind = 2;
+                        texts.Add(MySqlConnection.ReadBinValueRaw(rowView, ref p, ct, cf));
+                    }
+                }
+                cells.Add(cell);
+            }
+            result.AddRowCells(cells, texts);
+            rowCount = rowCount + 1;
+        }
+        if ((endFlags & 8) != 0) {
+            await this.DrainTrailingMoreResultsAsync(endFlags);
+        }
+        this.lastAffected = rowCount;
+        return result;
+    }
+
+    public async DbResult QueryAsync(string sql) {
+        await this.AcquireGateAsync();
+        try {
+            return await this.QueryTextLockedAsync(sql);
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async DbResult QueryAsync(string sql, DbParams prms) {
+        if (prms == null || prms.Count() == 0) {
+            return await this.QueryAsync(sql);
+        }
+        await this.AcquireGateAsync();
+        try {
+            return await this.QueryParamsLockedAsync(sql, prms);
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async int ExecuteAsync(string sql) {
+        await this.AcquireGateAsync();
+        try {
+            await this.QueryTextLockedAsync(sql);
+            return this.lastAffected;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async int ExecuteAsync(string sql, DbParams prms) {
+        if (prms == null || prms.Count() == 0) {
+            return await this.ExecuteAsync(sql);
+        }
+        await this.AcquireGateAsync();
+        try {
+            await this.QueryParamsLockedAsync(sql, prms);
+            return this.lastAffected;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public async string ExecuteScalarAsync(string sql) {
+        DbResult r = await this.QueryAsync(sql);
+        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
+    }
+
+    public async string ExecuteScalarAsync(string sql, DbParams prms) {
+        DbResult r = await this.QueryAsync(sql, prms);
+        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
+    }
+
+    public DbResult Query(string sql) { return await this.QueryAsync(sql); }
+    public DbResult Query(string sql, DbParams prms) { return await this.QueryAsync(sql, prms); }
+    public int Execute(string sql) { return await this.ExecuteAsync(sql); }
+    public int Execute(string sql, DbParams prms) { return await this.ExecuteAsync(sql, prms); }
+    public string ExecuteScalar(string sql) { return await this.ExecuteScalarAsync(sql); }
+    public string ExecuteScalar(string sql, DbParams prms) { return await this.ExecuteScalarAsync(sql, prms); }
+
+    public async bool BeginTransactionAsync() {
+        await this.ExecuteAsync("START TRANSACTION");
+        return true;
+    }
+
+    public async bool CommitAsync() {
+        await this.ExecuteAsync("COMMIT");
+        return true;
+    }
+
+    public async bool RollbackAsync() {
+        await this.ExecuteAsync("ROLLBACK");
+        return true;
+    }
+
+    public void BeginTransaction() { this.Execute("START TRANSACTION"); }
+    public void Commit() { this.Execute("COMMIT"); }
+    public void Rollback() { this.Execute("ROLLBACK"); }
+
+    public int GetProvider() { return this.providerId; }
+    public string GetError() { return this.lastError; }
+    public bool IsConnected() { return this.connected; }
+
+    public void Close() {
+        this.CloseTransportOnly();
+    }
+
+    public void Dispose() {
+        this.CloseTransportOnly();
+    }
+}

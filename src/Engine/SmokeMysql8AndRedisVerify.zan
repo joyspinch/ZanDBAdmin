@@ -1,0 +1,924 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading.Tasks;
+using Zan.Data;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+[ThreadSafe]
+class SmokeProbeCounters {
+    object mu = new object();
+    bool tlsUpgraded = false;
+    bool forbiddenCmd = false;
+    bool scanDuringConnect = false;
+    bool connectDone = false;
+    int unlinked = 0;
+
+    public void MarkTlsUpgraded() { lock (this.mu) { this.tlsUpgraded = true; } }
+    public bool TlsUpgraded() { lock (this.mu) { return this.tlsUpgraded; } }
+    public void MarkForbiddenCmd() { lock (this.mu) { this.forbiddenCmd = true; } }
+    public bool ForbiddenCmd() { lock (this.mu) { return this.forbiddenCmd; } }
+    public void MarkConnectDone() { lock (this.mu) { this.connectDone = true; } }
+    public void OnScanObserved() { lock (this.mu) { if (!this.connectDone) { this.scanDuringConnect = true; } } }
+    public bool ScanDuringConnect() { lock (this.mu) { return this.scanDuringConnect; } }
+    public void AddUnlinked(int n) { lock (this.mu) { this.unlinked = this.unlinked + n; } }
+    public int Unlinked() { lock (this.mu) { return this.unlinked; } }
+}
+
+// MySQL 8 (Windows/macOS 双栈、自签名无扩展证书 TLS 1.3 握手、RSA-OAEP、无 MAMP 精准诊断)
+// 与 Redis 多逻辑库百万级 Key 游标治理回归自检套件。
+public class SmokeMysql8AndRedisVerify {
+    public static bool RunAllSync() {
+        return await SmokeMysql8AndRedisVerify.RunAllAsync();
+    }
+
+    public static async bool RunAllAsync() {
+        if (!SmokeMysql8AndRedisVerify.VerifyMySql8DiagnosticsAndCryptoPrimitives()) {
+            return false;
+        }
+        if (!SmokeMysql8AndRedisVerify.VerifyMySql8Tls13InMemoryHandshake()) {
+            return false;
+        }
+        if (!SmokeMysql8AndRedisVerify.VerifyRedisAlgorithmsAndCursorChain()) {
+            return false;
+        }
+        // 在允许本地回路监听的宿主环境下，进一步跑真实非阻塞 TCP 双栈 MySQL 8 与百万 Key 多库 RESP Redis 端到端集成验收。
+        if (SmokeMysql8AndRedisVerify.CanBindLoopbackIpv4()) {
+            if (!(await SmokeMysql8AndRedisVerify.VerifyMySql8LiveLoopbackAsync())) {
+                return false;
+            }
+            if (!(await SmokeMysql8AndRedisVerify.VerifyRedisLiveLoopbackMillionKeysAsync())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool CanBindLoopbackIpv4() {
+        Socket.Initialize();
+        nint probe = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(probe)) { return false; }
+        Socket.SetReuseAddr(probe);
+        bool ok = (Socket.Bind(probe, "127.0.0.1", 0) == 0 && Socket.Listen(probe, 1) == 0);
+        Socket.Close(probe);
+        return ok;
+    }
+
+    static byte[] BuildTestRsa1024SpkiDer() {
+        // 构造标准 SubjectPublicKeyInfo ASN.1 DER (1024-bit 奇数模数 N + e=65537)
+        TlsByteWriter inner = new TlsByteWriter();
+        inner.WriteU8(0x02); // INTEGER N (1 + 128 = 129 bytes -> 0x81 0x81)
+        inner.WriteU8(0x81);
+        inner.WriteU8(129);
+        inner.WriteU8(0x00);
+        for (int i = 0; i < 128; i = i + 1) {
+            int b = (i == 0) ? 0xC5 : ((i == 127) ? 0x9D : ((0x37 + i * 13) & 255));
+            inner.WriteU8(b);
+        }
+        inner.WriteU8(0x02); // INTEGER e = 65537
+        inner.WriteU8(0x03);
+        inner.WriteU8(0x01);
+        inner.WriteU8(0x00);
+        inner.WriteU8(0x01);
+        byte[] innerBytes = inner.ToArray();
+
+        TlsByteWriter seqInner = new TlsByteWriter();
+        seqInner.WriteU8(0x30);
+        seqInner.WriteU8(0x81);
+        seqInner.WriteU8(innerBytes.Length);
+        seqInner.WriteBytes(innerBytes);
+        byte[] seqInnerBytes = seqInner.ToArray();
+
+        // rsaEncryption OID 1.2.840.113549.1.1.1 + NULL
+        byte[] algSeq = new byte[]{
+            0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00
+        };
+
+        TlsByteWriter spkiBody = new TlsByteWriter();
+        spkiBody.WriteBytes(algSeq);
+        spkiBody.WriteU8(0x03); // BIT STRING
+        spkiBody.WriteU8(0x81);
+        spkiBody.WriteU8(seqInnerBytes.Length + 1);
+        spkiBody.WriteU8(0x00); // unused bits = 0
+        spkiBody.WriteBytes(seqInnerBytes);
+        byte[] bodyBytes = spkiBody.ToArray();
+
+        TlsByteWriter outer = new TlsByteWriter();
+        outer.WriteU8(0x30);
+        outer.WriteU8(0x81);
+        outer.WriteU8(bodyBytes.Length);
+        outer.WriteBytes(bodyBytes);
+        return outer.ToArray();
+    }
+
+    static bool VerifyMySql8DiagnosticsAndCryptoPrimitives() {
+        // 1. 校验诊断文案彻底不含 MAMP，且精确覆盖 Windows Winsock 10061/10060 与 MySQL 8 3159/2061/1045/1251
+        string dWinRefused = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306, "connect failed: 10061");
+        string dWinTimeout = DbSession.FormatConnectError(EngineKind.MySQL, "10.0.0.9", 3306, "connect failed: 10060");
+        string d3159 = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306,
+            "auth err 3159: Connections using insecure transport are prohibited while --require_secure_transport=ON.");
+        string d2061 = DbSession.FormatConnectError(EngineKind.MySQL, "127.0.0.1", 3306,
+            "auth err 2061: Authentication requires secure connection.");
+        if (dWinRefused.IndexOf("MAMP", 0) >= 0 || dWinRefused.IndexOf("连接被拒绝", 0) < 0
+            || dWinTimeout.IndexOf("连接超时", 0) < 0
+            || d3159.IndexOf("require_secure_transport", 0) < 0
+            || d2061.IndexOf("安全通道", 0) < 0) {
+            Console.WriteLine("FAIL: MySQL 8 Windows diagnostic formatting regression");
+            return false;
+        }
+
+        // 2. RFC 6066 §3 SNI 规则校验（IPv4/IPv6 字面量严禁发 SNI，DNS 主机名正常发 SNI）
+        if (MySql8TlsTransport.IsDnsSniHost("127.0.0.1")
+            || MySql8TlsTransport.IsDnsSniHost("::1")
+            || MySql8TlsTransport.IsDnsSniHost("[::1]")
+            || !MySql8TlsTransport.IsDnsSniHost("mysql8.prod.internal")) {
+            Console.WriteLine("FAIL: MySql8TlsTransport.IsDnsSniHost RFC 6066 check failed");
+            return false;
+        }
+
+        // 3. MySQL 8 caching_sha2_password / mysql_native_password / ERR 解码 / RSA-OAEP SHA-1 密码加密自检
+        byte[] nonce = new byte[20];
+        for (int i = 0; i < 20; i = i + 1) { nonce[i] = (byte)(0x21 + i); }
+        byte[] sha2Tok = MySql8Client.ScrambleCachingSha2("WinMySql8#Pass!", nonce);
+        byte[] sha1Tok = MySql8Client.ScrambleNativeSha1("WinMySql8#Pass!", nonce);
+        if (sha2Tok == null || sha2Tok.Length != 32 || sha1Tok == null || sha1Tok.Length != 20) {
+            Console.WriteLine("FAIL: MySql8Client password scramble length mismatch");
+            return false;
+        }
+
+        byte[] errBody = new byte[]{ 255, 0x57, 0x0C, 35, 72, 89, 48, 48, 48, 84, 76, 83 }; // err 3159 "#HY000TLS"
+        int errCode = 0;
+        string errText = MySql8Client.DecodeErrPacket(errBody, errBody.Length, "auth err", out errCode);
+        if (errCode != 3159 || errText.IndexOf("3159", 0) < 0 || errText.IndexOf("TLS", 0) < 0) {
+            Console.WriteLine("FAIL: MySql8Client.DecodeErrPacket failed");
+            return false;
+        }
+
+        byte[] spkiDer = SmokeMysql8AndRedisVerify.BuildTestRsa1024SpkiDer();
+        string pem = "-----BEGIN PUBLIC KEY-----\n" + Base64.Encode(spkiDer) + "\n-----END PUBLIC KEY-----\n";
+        int parsedDerLen = 0;
+        byte[]? parsedDer = MySql8Client.PemPublicKeyToDer(pem, pem.Length, out parsedDerLen);
+        if (parsedDer == null || parsedDerLen != spkiDer.Length) {
+            Console.WriteLine("FAIL: MySql8Client.PemPublicKeyToDer SPKI PEM decode failed");
+            return false;
+        }
+        int cipherLen = 0;
+        byte[]? cipher = MySql8Client.EncryptRsaOaepPassword(parsedDer!, parsedDerLen, "WinMySql8#Pass!", nonce, out cipherLen);
+        if (cipher == null || cipherLen != 128) {
+            Console.WriteLine("FAIL: MySql8Client.EncryptRsaOaepPassword OAEP-SHA1 failed");
+            return false;
+        }
+        return true;
+    }
+
+    static byte[] WrapTlsHandshakeMsg(int msgType, byte[] body) {
+        int n = body != null ? body.Length : 0;
+        byte[] m = new byte[4 + n];
+        m[0] = (byte)(msgType & 255);
+        m[1] = (byte)((n >> 16) & 255);
+        m[2] = (byte)((n >> 8) & 255);
+        m[3] = (byte)(n & 255);
+        if (n > 0) { Buffer.BlockCopy(body!, 0, m, 4, n); }
+        return m;
+    }
+
+    // 内存级全量 TLS 1.3 (RFC 8446) 握手与加密应用层收发验证：
+    // 精确复现 MySQL 8 自动生成无 v3 extensions [3] 的自签名证书 + ssl_ca 可选客户端证书请求 + NewSessionTicket。
+    static bool VerifyMySql8Tls13InMemoryHandshake() {
+        MySql8TlsTransport cli = new MySql8TlsTransport("127.0.0.1");
+        if (cli.sniHost.Length != 0) {
+            Console.WriteLine("FAIL: IP literal must omit SNI");
+            return false;
+        }
+        cli.StartHandshake();
+        byte[]? chRec = cli.DrainNetwork();
+        if (chRec == null || chRec!.Length < 48 || (chRec![0] & 255) != TlsRecord.ContentTypeHandshake) {
+            Console.WriteLine("FAIL: MySql8TlsTransport failed to emit ClientHello record");
+            return false;
+        }
+
+        int chLen = ((chRec![3] & 255) << 8) | (chRec![4] & 255);
+        byte[] chMsg = new byte[chLen];
+        Buffer.BlockCopy(chRec!, 5, chMsg, 0, chLen);
+
+        // 从 ClientHello 中提取客户端 32 字节 X25519 公钥并确认未携带非法 IP SNI (ext 0x0000)
+        TlsByteReader cr = new TlsByteReader(chMsg, 4, chMsg.Length - 4);
+        cr.ReadU16(); // legacy_version
+        cr.Skip(32);  // random
+        int sidLen = cr.ReadU8();
+        cr.Skip(sidLen);
+        int csLen = cr.ReadU16();
+        cr.Skip(csLen);
+        int compLen = cr.ReadU8();
+        cr.Skip(compLen);
+        int extTotal = cr.ReadU16();
+        if (extTotal != cr.Remaining()) {
+            Console.WriteLine("FAIL: ClientHello extension block length mismatch");
+            return false;
+        }
+        bool sawSni = false;
+        byte[]? cliX25519Pub = null;
+        while (cr.Remaining() > 0) {
+            int et = cr.ReadU16();
+            int el = cr.ReadU16();
+            if (et == 0) {
+                sawSni = true;
+                cr.Skip(el);
+            } else if (et == 51) {
+                int sharesLen = cr.ReadU16();
+                int grp = cr.ReadU16();
+                int klen = cr.ReadU16();
+                if (sharesLen == 36 && grp == 0x001d && klen == 32) {
+                    cliX25519Pub = cr.ReadBytes(32);
+                } else {
+                    cr.Skip(el - 6);
+                }
+            } else {
+                cr.Skip(el);
+            }
+        }
+        if (sawSni || cliX25519Pub == null) {
+            Console.WriteLine("FAIL: ClientHello SNI or X25519 key_share invalid");
+            return false;
+        }
+
+        // 模拟 MySQL 8 TLS 1.3 服务端握手（X25519 + TLS_AES_128_GCM_SHA256 + 无 v3 扩展自签名 DER 证书 + CertificateRequest）
+        TlsTranscript srvTx = new TlsTranscript();
+        srvTx.Update(chMsg);
+
+        byte[] srvPub = new byte[0];
+        byte[] srvPriv = Curve25519.GenerateKeyPair(out srvPub);
+        byte[] shared = Curve25519.DeriveSharedSecret(srvPriv, cliX25519Pub!);
+
+        TlsByteWriter shBody = new TlsByteWriter();
+        shBody.WriteU16(TlsRecord.VersionTls12);
+        byte[] srvRnd = new byte[32];
+        for (int i = 0; i < 32; i = i + 1) { srvRnd[i] = (byte)(0xA0 + i); }
+        shBody.WriteBytes(srvRnd);
+        shBody.WriteU8(0); // session_id echo empty
+        shBody.WriteU16(0x1301);
+        shBody.WriteU8(0);
+        // extensions: supported_versions (43 -> 0x0304) + key_share (51 -> 0x001d + 32B)
+        TlsByteWriter shExt = new TlsByteWriter();
+        shExt.WriteU16(43); shExt.WriteU16(2); shExt.WriteU16(TlsRecord.VersionTls13);
+        shExt.WriteU16(51); shExt.WriteU16(36); shExt.WriteU16(0x001d); shExt.WriteU16(32); shExt.WriteBytes(srvPub);
+        shBody.WriteU16(shExt.Length());
+        shBody.WriteBytes(shExt.ToArray());
+
+        byte[] shMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(TlsRecord.HandshakeServerHello, shBody.ToArray());
+        srvTx.Update(shMsg);
+
+        byte[] early = Hkdf.Extract(null, new byte[32]);
+        byte[] emptyHash = Sha256.Hash(new byte[0], 0);
+        byte[] derived1 = Hkdf.ExpandLabel(early, "derived", emptyHash, 32);
+        byte[] hsSecret = Hkdf.Extract(derived1, shared);
+        byte[] helloHash = srvTx.CurrentHash();
+        byte[] cHs = Hkdf.ExpandLabel(hsSecret, "c hs traffic", helloHash, 32);
+        byte[] sHs = Hkdf.ExpandLabel(hsSecret, "s hs traffic", helloHash, 32);
+
+        TlsCipherState srvWriteHs = new TlsCipherState(
+            TlsRecord.VersionTls13,
+            Hkdf.ExpandLabel(sHs, "key", null, 16),
+            Hkdf.ExpandLabel(sHs, "iv", null, 12));
+        TlsCipherState srvReadHs = new TlsCipherState(
+            TlsRecord.VersionTls13,
+            Hkdf.ExpandLabel(cHs, "key", null, 16),
+            Hkdf.ExpandLabel(cHs, "iv", null, 12));
+
+        // EncryptedExtensions
+        byte[] eeMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(
+            TlsRecord.HandshakeEncryptedExtensions, new byte[]{ 0, 0 });
+        srvTx.Update(eeMsg);
+
+        // CertificateRequest (模拟 MySQL 8 配置 ssl_ca 时下发的可选客户端证书请求)
+        byte[] crBody = new byte[]{ 0, 0, 4, 0, 13, 0, 0 };
+        byte[] crMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(TlsRecord.HandshakeCertificateRequest, crBody);
+        srvTx.Update(crMsg);
+
+        // Certificate: 故意构造不含 X.509 v3 extensions [3] (tag 163) 的极简自签名 DER 证书，验证不会被硬拒绝
+        byte[] minX509NoV3Ext = new byte[24];
+        minX509NoV3Ext[0] = 0x30;
+        minX509NoV3Ext[1] = 22;
+        for (int i = 2; i < 24; i = i + 1) { minX509NoV3Ext[i] = (byte)(i & 255); }
+        TlsByteWriter certBody = new TlsByteWriter();
+        certBody.WriteU8(0); // certificate_request_context = 0
+        certBody.WriteU24(3 + minX509NoV3Ext.Length + 2);
+        certBody.WriteU24(minX509NoV3Ext.Length);
+        certBody.WriteBytes(minX509NoV3Ext);
+        certBody.WriteU16(0); // cert entry extensions = 0
+        byte[] certMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(TlsRecord.HandshakeCertificate, certBody.ToArray());
+        srvTx.Update(certMsg);
+
+        // CertificateVerify
+        TlsByteWriter cvBody = new TlsByteWriter();
+        cvBody.WriteU16(0x0804); // rsa_pss_rsae_sha256
+        cvBody.WriteU16(32);
+        cvBody.WriteBytes(new byte[32]);
+        byte[] cvMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(TlsRecord.HandshakeCertificateVerify, cvBody.ToArray());
+        srvTx.Update(cvMsg);
+
+        // Server Finished
+        byte[] sFinKey = Hkdf.ExpandLabel(sHs, "finished", null, 32);
+        byte[] thBeforeSFin = srvTx.CurrentHash();
+        byte[] sVerify = Hmac.Sha256(sFinKey, 32, thBeforeSFin, 32);
+        byte[] sFinMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(TlsRecord.HandshakeFinished, sVerify);
+        srvTx.Update(sFinMsg);
+        byte[] appHash = srvTx.CurrentHash();
+
+        // 喂入服务端完整握手序列给客户端
+        byte[]? shRec = TlsRecord.FormatPlaintext(TlsRecord.ContentTypeHandshake, TlsRecord.VersionTls12, shMsg, 0, shMsg.Length);
+        byte[]? encEe = srvWriteHs.Encrypt(TlsRecord.ContentTypeHandshake, eeMsg, 0, eeMsg.Length);
+        byte[]? encCr = srvWriteHs.Encrypt(TlsRecord.ContentTypeHandshake, crMsg, 0, crMsg.Length);
+        byte[]? encCert = srvWriteHs.Encrypt(TlsRecord.ContentTypeHandshake, certMsg, 0, certMsg.Length);
+        byte[]? encCv = srvWriteHs.Encrypt(TlsRecord.ContentTypeHandshake, cvMsg, 0, cvMsg.Length);
+        byte[]? encFin = srvWriteHs.Encrypt(TlsRecord.ContentTypeHandshake, sFinMsg, 0, sFinMsg.Length);
+        if (shRec == null || encEe == null || encCr == null || encCert == null || encCv == null || encFin == null) {
+            Console.WriteLine("FAIL: mock server TLS 1.3 record framing/encryption returned null");
+            return false;
+        }
+        cli.FeedNetwork(shRec!, 0, shRec!.Length);
+        cli.FeedNetwork(encEe!, 0, encEe!.Length);
+        cli.FeedNetwork(encCr!, 0, encCr!.Length);
+        cli.FeedNetwork(encCert!, 0, encCert!.Length);
+        cli.FeedNetwork(encCv!, 0, encCv!.Length);
+        cli.FeedNetwork(encFin!, 0, encFin!.Length);
+
+        int stepRc = cli.Step();
+        if (stepRc != 1 || !cli.IsConnected()) {
+            Console.WriteLine("FAIL: MySql8TlsTransport TLS 1.3 handshake failed: " + cli.LastError());
+            return false;
+        }
+
+        // 解密客户端回送的空 Certificate + Client Finished 并校验 Finished HMAC
+        byte[]? cliFlight = cli.DrainNetwork();
+        if (cliFlight == null || cliFlight!.Length < 32) {
+            Console.WriteLine("FAIL: MySql8TlsTransport did not emit client Finished flight");
+            return false;
+        }
+        int off = 0;
+        List<int> rtype = new List<int>();
+        rtype.Add(0);
+        int hsRecordsDecrypted = 0;
+        while (off + 5 <= cliFlight!.Length) {
+            int ctype = cliFlight![off] & 255;
+            int rlen = ((cliFlight![off + 3] & 255) << 8) | (cliFlight![off + 4] & 255);
+            if (ctype == TlsRecord.ContentTypeChangeCipherSpec) {
+                off = off + 5 + rlen;
+                continue;
+            }
+            byte[] hdr = new byte[5];
+            Buffer.BlockCopy(cliFlight!, off, hdr, 0, 5);
+            int plen = srvReadHs.DecryptIntoDecBuf(hdr, cliFlight!, off + 5, rlen, rtype);
+            if (plen <= 0 || rtype[0] != TlsRecord.ContentTypeHandshake) {
+                Console.WriteLine("FAIL: failed to decrypt client TLS 1.3 handshake flight");
+                return false;
+            }
+            byte[] plainMsg = new byte[plen];
+            Buffer.BlockCopy(srvReadHs.decBuf, 0, plainMsg, 0, plen);
+            if ((plainMsg[0] & 255) == TlsRecord.HandshakeFinished) {
+                byte[] cFinKey = Hkdf.ExpandLabel(cHs, "finished", null, 32);
+                byte[] thCli = srvTx.CurrentHash();
+                byte[] expCliFin = Hmac.Sha256(cFinKey, 32, thCli, 32);
+                for (int i = 0; i < 32; i = i + 1) {
+                    if ((plainMsg[4 + i] & 255) != (expCliFin[i] & 255)) {
+                        Console.WriteLine("FAIL: client TLS 1.3 Finished verify_data mismatch");
+                        return false;
+                    }
+                }
+            }
+            srvTx.Update(plainMsg);
+            hsRecordsDecrypted = hsRecordsDecrypted + 1;
+            off = off + 5 + rlen;
+        }
+        if (hsRecordsDecrypted != 2) {
+            Console.WriteLine("FAIL: expected empty client Certificate + Finished (2 records), got " + Convert.ToString(hsRecordsDecrypted));
+            return false;
+        }
+
+        // 验证 TLS 1.3 应用层双向加密通信 + 握手后 NewSessionTicket 透明吞吐
+        byte[] derived2 = Hkdf.ExpandLabel(hsSecret, "derived", emptyHash, 32);
+        byte[] master = Hkdf.Extract(derived2, new byte[32]);
+        byte[] cApp = Hkdf.ExpandLabel(master, "c ap traffic", appHash, 32);
+        byte[] sApp = Hkdf.ExpandLabel(master, "s ap traffic", appHash, 32);
+        TlsCipherState srvWriteApp = new TlsCipherState(
+            TlsRecord.VersionTls13,
+            Hkdf.ExpandLabel(sApp, "key", null, 16),
+            Hkdf.ExpandLabel(sApp, "iv", null, 12));
+        TlsCipherState srvReadApp = new TlsCipherState(
+            TlsRecord.VersionTls13,
+            Hkdf.ExpandLabel(cApp, "key", null, 16),
+            Hkdf.ExpandLabel(cApp, "iv", null, 12));
+
+        byte[] nstMsg = SmokeMysql8AndRedisVerify.WrapTlsHandshakeMsg(
+            TlsRecord.HandshakeNewSessionTicket, new byte[]{ 0, 0, 1, 0, 0, 0, 0, 0, 1, 9, 0, 2, 1, 2, 0, 0 });
+        byte[]? encNst = srvWriteApp.Encrypt(TlsRecord.ContentTypeHandshake, nstMsg, 0, nstMsg.Length);
+        byte[] mysqlOkPkt = new byte[]{ 7, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0 };
+        byte[]? encMysqlOk = srvWriteApp.Encrypt(TlsRecord.ContentTypeApplicationData, mysqlOkPkt, 0, mysqlOkPkt.Length);
+        if (encNst == null || encMysqlOk == null) {
+            Console.WriteLine("FAIL: mock server TLS 1.3 app encryption returned null");
+            return false;
+        }
+
+        cli.FeedNetwork(encNst!, 0, encNst!.Length);
+        cli.FeedNetwork(encMysqlOk!, 0, encMysqlOk!.Length);
+        if (cli.Step() < 0) {
+            Console.WriteLine("FAIL: post-handshake NewSessionTicket or encrypted MySQL packet failed: " + cli.LastError());
+            return false;
+        }
+        byte[] recvBuf = new byte[16];
+        int gotApp = cli.RecvAppData(recvBuf, 0, recvBuf.Length);
+        if (gotApp != mysqlOkPkt.Length || (recvBuf[0] & 255) != 7 || (recvBuf[3] & 255) != 2) {
+            Console.WriteLine("FAIL: TLS 1.3 decrypted MySQL OK packet mismatch");
+            return false;
+        }
+
+        byte[] cliQuery = new byte[]{ 9, 0, 0, 0, 3, 83, 69, 76, 69, 67, 84, 32, 49 };
+        if (cli.SendAppData(cliQuery, 0, cliQuery.Length) != cliQuery.Length) {
+            Console.WriteLine("FAIL: cli.SendAppData failed");
+            return false;
+        }
+        byte[]? encCliQuery = cli.DrainNetwork();
+        if (encCliQuery == null || encCliQuery!.Length <= 5) {
+            Console.WriteLine("FAIL: cli.DrainNetwork after SendAppData returned empty");
+            return false;
+        }
+        byte[] qHdr = new byte[5];
+        Buffer.BlockCopy(encCliQuery!, 0, qHdr, 0, 5);
+        int qPlainLen = srvReadApp.DecryptIntoDecBuf(qHdr, encCliQuery!, 5, encCliQuery!.Length - 5, rtype);
+        if (qPlainLen != cliQuery.Length || rtype[0] != TlsRecord.ContentTypeApplicationData
+            || (srvReadApp.decBuf[4] & 255) != 3) {
+            Console.WriteLine("FAIL: server failed to decrypt client TLS 1.3 COM_QUERY packet");
+            return false;
+        }
+        cli.Close();
+        return true;
+    }
+
+    static bool VerifyRedisAlgorithmsAndCursorChain() {
+        Dictionary<int, long> kMap = new Dictionary<int, long>();
+        Dictionary<int, long> eMap = new Dictionary<int, long>();
+        long ksTotal = DbSession.ParseRedisInfoKeyspace(
+            "# Keyspace\r\ndb0:keys=1048576,expires=82400,avg_ttl=36000\r\ndb3:keys=250000,expires=1200,avg_ttl=9000\r\n",
+            kMap, eMap);
+        long k0 = 0L;
+        long k3 = 0L;
+        long e0 = 0L;
+        kMap.TryGetValue(0, out k0);
+        kMap.TryGetValue(3, out k3);
+        eMap.TryGetValue(0, out e0);
+        if (ksTotal != 1298576L || k0 != 1048576L || k3 != 250000L || e0 != 82400L
+            || MainWindow.FormatCompactKeyCount(1048576L) != "1,048,576") {
+            Console.WriteLine("FAIL: ParseRedisInfoKeyspace 1M+ multi-DB parsing mismatch");
+            return false;
+        }
+
+        if (DbSession.BuildEffectiveRedisScanGlob(DbSession.RedisMatchModeGlob, "order:") != "order:*"
+            || DbSession.BuildEffectiveRedisScanGlob(DbSession.RedisMatchModeGlob, "user:*:profile") != "user:*:profile"
+            || DbSession.BuildEffectiveRedisScanGlob(DbSession.RedisMatchModeContains, "token") != "*token*"
+            || DbSession.ExtractRedisNamespace("order:2026:991") != "order:*") {
+            Console.WriteLine("FAIL: Redis glob/namespace helper check failed");
+            return false;
+        }
+
+        BrowseTabModel rTab = BrowseTabModel.ForRedisDb("r-1", "本地Redis", 0);
+        rTab.RecordNextPageCursor(0, "4096");
+        rTab.RecordNextPageCursor(1, "98304");
+        if (rTab.CursorForPage(0) != "0" || rTab.CursorForPage(1) != "4096" || rTab.CursorForPage(2) != "98304" || rTab.redisScanExhausted) {
+            Console.WriteLine("FAIL: BrowseTabModel Redis cursor chain tracking failed");
+            return false;
+        }
+        rTab.RecordNextPageCursor(2, "0");
+        if (!rTab.redisScanExhausted) {
+            Console.WriteLine("FAIL: BrowseTabModel.redisScanExhausted expected true on cursor 0");
+            return false;
+        }
+        return true;
+    }
+
+    static byte[] WrapMySqlPacket(byte[] body, int len, int seq) {
+        byte[] pkt = new byte[len + 4];
+        pkt[0] = (byte)(len & 255);
+        pkt[1] = (byte)((len >> 8) & 255);
+        pkt[2] = (byte)((len >> 16) & 255);
+        pkt[3] = (byte)(seq & 255);
+        if (len > 0) {
+            Buffer.BlockCopy(body, 0, pkt, 4, len);
+        }
+        return pkt;
+    }
+
+    static byte[] BuildMockMySql8HandshakePacket(bool advertiseSsl) {
+        string ver = "8.0.36";
+        string plugin = "caching_sha2_password";
+        int caps = 1 | 2 | 4 | 8 | 512 | 8192 | 32768 | 524288;
+        if (advertiseSsl) { caps = caps | 2048; }
+
+        TlsByteWriter b = new TlsByteWriter();
+        b.WriteU8(10);
+        for (int i = 0; i < ver.Length; i = i + 1) { b.WriteU8(ver[i] & 255); }
+        b.WriteU8(0);
+        b.WriteU8(42); b.WriteU8(0); b.WriteU8(0); b.WriteU8(0);
+        b.WriteU8(0x11); b.WriteU8(0x22); b.WriteU8(0x33); b.WriteU8(0x00);
+        b.WriteU8(0x55); b.WriteU8(0x66); b.WriteU8(0x77); b.WriteU8(0x88);
+        b.WriteU8(0);
+        b.WriteU8(caps & 255);
+        b.WriteU8((caps >> 8) & 255);
+        b.WriteU8(45);
+        b.WriteU8(2); b.WriteU8(0);
+        b.WriteU8((caps >> 16) & 255);
+        b.WriteU8((caps >> 24) & 255);
+        b.WriteU8(21);
+        for (int r = 0; r < 10; r = r + 1) { b.WriteU8(0); }
+        for (int j = 0; j < 12; j = j + 1) { b.WriteU8(0x41 + j); }
+        b.WriteU8(0);
+        for (int k = 0; k < plugin.Length; k = k + 1) { b.WriteU8(plugin[k] & 255); }
+        b.WriteU8(0);
+
+        byte[] raw = b.ToArray();
+        return SmokeMysql8AndRedisVerify.WrapMySqlPacket(raw, raw.Length, 0);
+    }
+
+    static byte[] BuildMySqlErrPacket(int code, string sqlState, string message, int seq) {
+        int len = 1 + 2 + 1 + 5 + message.Length;
+        byte[] body = new byte[len];
+        body[0] = (byte)255;
+        body[1] = (byte)(code & 255);
+        body[2] = (byte)((code >> 8) & 255);
+        body[3] = (byte)35;
+        for (int i = 0; i < 5; i = i + 1) {
+            body[4 + i] = (byte)(i < sqlState.Length ? (sqlState[i] & 255) : 48);
+        }
+        for (int i = 0; i < message.Length; i = i + 1) {
+            body[9 + i] = (byte)(message[i] & 255);
+        }
+        return SmokeMysql8AndRedisVerify.WrapMySqlPacket(body, len, seq);
+    }
+
+    static async int ReadRawExactAsync(nint sock, byte[] buf, int need) {
+        int got = 0;
+        byte[] tmp = new byte[1024];
+        while (got < need) {
+            int want = need - got;
+            if (want > tmp.Length) { want = tmp.Length; }
+            int n = await Socket.RecvBytesAsync(sock, tmp, want, 3000);
+            if (n <= 0) { return got; }
+            Buffer.BlockCopy(tmp, 0, buf, got, n);
+            got = got + n;
+        }
+        return got;
+    }
+
+    static async bool VerifyMySql8LiveLoopbackAsync() {
+        // 1. 验证 localhost 在 IPv4 127.0.0.1 未监听时自动无缝回退连接 IPv6 [::1] 并完成 MySQL 8 认证与查询
+        nint v6Srv = Socket.CreateTcp6();
+        if (Socket.IsValidHandle(v6Srv)) {
+            Socket.SetReuseAddr(v6Srv);
+            if (Socket.Bind(v6Srv, "::1", 0) == 0 && Socket.Listen(v6Srv, 4) == 0) {
+                Socket.SetNonBlocking(v6Srv);
+                int v6Port = Socket.LocalPort(v6Srv);
+                Task srvTask = Task.Run(async () => {
+                    nint cli = await Socket.AcceptAsync(v6Srv);
+                    if (!Socket.IsValidHandle(cli)) { return; }
+                    Socket.SetNonBlocking(cli);
+                    byte[] hs = SmokeMysql8AndRedisVerify.BuildMockMySql8HandshakePacket(true);
+                    await Socket.SendAsync(cli, hs, hs.Length);
+                    byte[] hdr = new byte[4];
+                    if (await SmokeMysql8AndRedisVerify.ReadRawExactAsync(cli, hdr, 4) == 4) {
+                        int plen = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                        byte[] body = new byte[plen + 1];
+                        await SmokeMysql8AndRedisVerify.ReadRawExactAsync(cli, body, plen);
+                        byte[] fastOk = SmokeMysql8AndRedisVerify.WrapMySqlPacket(new byte[]{ 1, 3 }, 2, 2);
+                        byte[] finalOk = SmokeMysql8AndRedisVerify.WrapMySqlPacket(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 3);
+                        await Socket.SendAsync(cli, fastOk, fastOk.Length);
+                        await Socket.SendAsync(cli, finalOk, finalOk.Length);
+
+                        if (await SmokeMysql8AndRedisVerify.ReadRawExactAsync(cli, hdr, 4) == 4) {
+                            int qlen = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                            byte[] qbody = new byte[qlen + 1];
+                            await SmokeMysql8AndRedisVerify.ReadRawExactAsync(cli, qbody, qlen);
+
+                            byte[] colCnt = SmokeMysql8AndRedisVerify.WrapMySqlPacket(new byte[]{ 1 }, 1, 1);
+                            byte[] colDefRaw = new byte[]{
+                                3, 100, 101, 102, 0, 0, 0, 3, 118, 101, 114, 0,
+                                12, 45, 0, 32, 0, 0, 0, 253, 0, 0, 0, 0, 0
+                            };
+                            byte[] colDef = SmokeMysql8AndRedisVerify.WrapMySqlPacket(colDefRaw, colDefRaw.Length, 2);
+                            byte[] colEof = SmokeMysql8AndRedisVerify.WrapMySqlPacket(new byte[]{ 254, 0, 0, 2, 0 }, 5, 3);
+                            byte[] rowPkt = SmokeMysql8AndRedisVerify.WrapMySqlPacket(
+                                new byte[]{ 6, 56, 46, 48, 46, 51, 54 }, 7, 4);
+                            byte[] rowEof = SmokeMysql8AndRedisVerify.WrapMySqlPacket(new byte[]{ 254, 0, 0, 2, 0 }, 5, 5);
+                            await Socket.SendAsync(cli, colCnt, colCnt.Length);
+                            await Socket.SendAsync(cli, colDef, colDef.Length);
+                            await Socket.SendAsync(cli, colEof, colEof.Length);
+                            await Socket.SendAsync(cli, rowPkt, rowPkt.Length);
+                            await Socket.SendAsync(cli, rowEof, rowEof.Length);
+                        }
+                    }
+                    Socket.Close(cli);
+                });
+
+                MySql8Client c6 = await MySql8Client.OpenAsync("localhost", v6Port, "", "root", "Win8Secret!", false, DbProvider.MySQL);
+                string verScalar = "";
+                if (c6.IsConnected()) {
+                    try { verScalar = await c6.ExecuteScalarAsync("SELECT VERSION()"); } catch (Exception) { verScalar = ""; }
+                }
+                c6.Close();
+                await srvTask;
+                Socket.Close(v6Srv);
+                if (verScalar != "8.0.36") {
+                    Console.WriteLine("FAIL: MySql8Client localhost IPv4->IPv6 [::1] fallback failed, got: " + verScalar + " err=" + c6.GetError());
+                    return false;
+                }
+            } else {
+                Socket.Close(v6Srv);
+            }
+        }
+
+        // 2. 验证 SSL_MODE_PREFERRED 自动升级：明文遇 err 3159 时自动重连发送 32 字节 SSLRequest + TLS ClientHello
+        nint tlsTriggerSrv = Socket.CreateTcp();
+        Socket.SetReuseAddr(tlsTriggerSrv);
+        if (Socket.Bind(tlsTriggerSrv, "127.0.0.1", 0) != 0 || Socket.Listen(tlsTriggerSrv, 4) != 0) {
+            Socket.Close(tlsTriggerSrv);
+            Console.WriteLine("FAIL: failed to bind mock MySQL SSL_MODE_PREFERRED server");
+            return false;
+        }
+        Socket.SetNonBlocking(tlsTriggerSrv);
+        int prefPort = Socket.LocalPort(tlsTriggerSrv);
+        SmokeProbeCounters tlsCounters = new SmokeProbeCounters();
+
+        Task prefTask = Task.Run(async () => {
+            nint c1 = await Socket.AcceptAsync(tlsTriggerSrv);
+            if (Socket.IsValidHandle(c1)) {
+                Socket.SetNonBlocking(c1);
+                byte[] hs1 = SmokeMysql8AndRedisVerify.BuildMockMySql8HandshakePacket(true);
+                await Socket.SendAsync(c1, hs1, hs1.Length);
+                byte[] h1 = new byte[4];
+                if (await SmokeMysql8AndRedisVerify.ReadRawExactAsync(c1, h1, 4) == 4) {
+                    int plen = (h1[0] & 255) | ((h1[1] & 255) << 8) | ((h1[2] & 255) << 16);
+                    byte[] b1 = new byte[plen + 1];
+                    await SmokeMysql8AndRedisVerify.ReadRawExactAsync(c1, b1, plen);
+                    byte[] err3159 = SmokeMysql8AndRedisVerify.BuildMySqlErrPacket(
+                        3159, "HY000", "Connections using insecure transport are prohibited.", 2);
+                    await Socket.SendAsync(c1, err3159, err3159.Length);
+                }
+                Socket.Close(c1);
+            }
+            nint c2 = await Socket.AcceptAsync(tlsTriggerSrv);
+            if (Socket.IsValidHandle(c2)) {
+                Socket.SetNonBlocking(c2);
+                byte[] hs2 = SmokeMysql8AndRedisVerify.BuildMockMySql8HandshakePacket(true);
+                await Socket.SendAsync(c2, hs2, hs2.Length);
+                byte[] sslReqPkt = new byte[36];
+                if (await SmokeMysql8AndRedisVerify.ReadRawExactAsync(c2, sslReqPkt, 36) == 36) {
+                    int sslLen = (sslReqPkt[0] & 255) | ((sslReqPkt[1] & 255) << 8) | ((sslReqPkt[2] & 255) << 16);
+                    int caps = (sslReqPkt[4] & 255) | ((sslReqPkt[5] & 255) << 8);
+                    byte[] tlsRecHdr = new byte[5];
+                    if (sslLen == 32 && (caps & 2048) != 0
+                        && await SmokeMysql8AndRedisVerify.ReadRawExactAsync(c2, tlsRecHdr, 5) == 5) {
+                        if ((tlsRecHdr[0] & 255) == 22 && (tlsRecHdr[1] & 255) == 3 && (tlsRecHdr[2] & 255) == 1) {
+                            tlsCounters.MarkTlsUpgraded();
+                        }
+                    }
+                }
+                Socket.Close(c2);
+            }
+        });
+
+        MySql8Client prefCli = await MySql8Client.OpenAsync("127.0.0.1", prefPort, "", "root", "pwd", false, DbProvider.MySQL);
+        prefCli.Close();
+        await prefTask;
+        Socket.Close(tlsTriggerSrv);
+        if (!tlsCounters.TlsUpgraded()) {
+            Console.WriteLine("FAIL: MySql8Client did not auto-upgrade to SSLRequest + TLS ClientHello after err 3159");
+            return false;
+        }
+        return true;
+    }
+
+    static string RespBulk(string s) {
+        return "$" + Convert.ToString(s.Length) + "\r\n" + s + "\r\n";
+    }
+
+    static List<string>? ReadRespCommandFromBuffer(StringBuilder buf) {
+        string cur = buf.ToString();
+        if (cur.Length < 4 || (cur[0] & 255) != 42) { return null; }
+        int rn = cur.IndexOf("\r\n", 1);
+        if (rn < 0) { return null; }
+        int argc = Convert.ToInt(cur.Substring(1, rn - 1));
+        int pos = rn + 2;
+        List<string> args = new List<string>();
+        for (int i = 0; i < argc; i = i + 1) {
+            if (pos >= cur.Length || (cur[pos] & 255) != 36) { return null; }
+            int lrn = cur.IndexOf("\r\n", pos + 1);
+            if (lrn < 0) { return null; }
+            int blen = Convert.ToInt(cur.Substring(pos + 1, lrn - pos - 1));
+            int valStart = lrn + 2;
+            if (valStart + blen + 2 > cur.Length) { return null; }
+            args.Add(cur.Substring(valStart, blen));
+            pos = valStart + blen + 2;
+        }
+        string rem = pos < cur.Length ? cur.Substring(pos, cur.Length - pos) : "";
+        buf.Clear();
+        if (rem.Length > 0) { buf.Append(rem); }
+        return args;
+    }
+
+    static async bool VerifyRedisLiveLoopbackMillionKeysAsync() {
+        nint rsrv = Socket.CreateTcp();
+        Socket.SetReuseAddr(rsrv);
+        if (Socket.Bind(rsrv, "127.0.0.1", 0) != 0 || Socket.Listen(rsrv, 4) != 0) {
+            Socket.Close(rsrv);
+            Console.WriteLine("FAIL: failed to bind mock RESP Redis server");
+            return false;
+        }
+        Socket.SetNonBlocking(rsrv);
+        int rPort = Socket.LocalPort(rsrv);
+        SmokeProbeCounters rCounters = new SmokeProbeCounters();
+
+        Task redisSrvTask = Task.Run(async () => {
+            nint cli = await Socket.AcceptAsync(rsrv);
+            if (!Socket.IsValidHandle(cli)) { return; }
+            Socket.SetNonBlocking(cli);
+            int curDb = 0;
+            int sparseSeq = 100;
+            StringBuilder inBuf = new StringBuilder();
+            byte[] rbuf = new byte[4096];
+
+            while (true) {
+                List<string>? cmd = SmokeMysql8AndRedisVerify.ReadRespCommandFromBuffer(inBuf);
+                if (cmd == null) {
+                    int n = await Socket.RecvBytesAsync(cli, rbuf, rbuf.Length, 5000);
+                    if (n <= 0) { break; }
+                    inBuf.Append(rbuf.ToStr(0, n));
+                    continue;
+                }
+                string op = cmd[0].ToUpper();
+                string reply = "+OK\r\n";
+
+                if (op == "KEYS" || op == "HGETALL" || op == "SMEMBERS"
+                    || (op == "GET" && cmd.Count > 1 && cmd[1] == "big:blob")) {
+                    rCounters.MarkForbiddenCmd();
+                    reply = "-ERR FORBIDDEN_UNBOUNDED_CMD_" + op + "\r\n";
+                } else if (op == "PING") {
+                    reply = "+PONG\r\n";
+                } else if (op == "SELECT") {
+                    curDb = cmd.Count > 1 ? Convert.ToInt(cmd[1]) : 0;
+                    reply = "+OK\r\n";
+                } else if (op == "INFO") {
+                    string sec = cmd.Count > 1 ? cmd[1].ToLower() : "";
+                    if (sec == "server") {
+                        reply = SmokeMysql8AndRedisVerify.RespBulk("# Server\r\nredis_version:7.2.4\r\n");
+                    } else if (sec == "cluster") {
+                        reply = SmokeMysql8AndRedisVerify.RespBulk("# Cluster\r\ncluster_enabled:0\r\n");
+                    } else {
+                        reply = SmokeMysql8AndRedisVerify.RespBulk(
+                            "# Keyspace\r\ndb0:keys=1000000,expires=50000,avg_ttl=12000\r\ndb2:keys=2,expires=0,avg_ttl=0\r\n");
+                    }
+                } else if (op == "CONFIG") {
+                    reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("databases") + SmokeMysql8AndRedisVerify.RespBulk("16");
+                } else if (op == "DBSIZE") {
+                    long sz = curDb == 0 ? 1000000L : (curDb == 2 ? 2L : 0L);
+                    reply = ":" + Convert.ToString(sz) + "\r\n";
+                } else if (op == "EXISTS") {
+                    string k = cmd.Count > 1 ? cmd[1] : "";
+                    bool hit = (curDb == 0 && (k == "hot:exact:888888" || k == "user:1001" || k == "big:blob" || k == "profile:hash"));
+                    reply = hit ? ":1\r\n" : ":0\r\n";
+                } else if (op == "SCAN") {
+                    rCounters.OnScanObserved();
+                    string cur = cmd.Count > 1 ? cmd[1] : "0";
+                    string matchPat = "";
+                    for (int a = 2; a + 1 < cmd.Count; a = a + 1) {
+                        if (cmd[a].ToUpper() == "MATCH") { matchPat = cmd[a + 1]; }
+                    }
+                    if (curDb == 2) {
+                        reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("0")
+                            + "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("cfg:feature_a")
+                            + SmokeMysql8AndRedisVerify.RespBulk("cfg:feature_b");
+                    } else if (matchPat == "sparse:999999:*") {
+                        sparseSeq = sparseSeq + 4096;
+                        reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk(Convert.ToString(sparseSeq)) + "*0\r\n";
+                    } else if (cur == "0") {
+                        reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("4096")
+                            + "*3\r\n" + SmokeMysql8AndRedisVerify.RespBulk("user:1001")
+                            + SmokeMysql8AndRedisVerify.RespBulk("big:blob")
+                            + SmokeMysql8AndRedisVerify.RespBulk("profile:hash");
+                    } else {
+                        reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("0")
+                            + "*1\r\n" + SmokeMysql8AndRedisVerify.RespBulk("user:1002");
+                    }
+                } else if (op == "TYPE") {
+                    string k = cmd.Count > 1 ? cmd[1] : "";
+                    string tp = k == "profile:hash" ? "hash" : "string";
+                    reply = "+" + tp + "\r\n";
+                } else if (op == "TTL") {
+                    reply = ":3600\r\n";
+                } else if (op == "STRLEN") {
+                    string k = cmd.Count > 1 ? cmd[1] : "";
+                    reply = k == "big:blob" ? ":131072\r\n" : ":12\r\n";
+                } else if (op == "GETRANGE") {
+                    int endIdx = cmd.Count > 3 ? Convert.ToInt(cmd[3]) : 95;
+                    int retLen = endIdx >= 65535 ? 65536 : 12;
+                    StringBuilder sb = new StringBuilder();
+                    for (int c = 0; c < retLen; c = c + 1) { sb.Append("A"); }
+                    reply = SmokeMysql8AndRedisVerify.RespBulk(sb.ToString());
+                } else if (op == "GET") {
+                    reply = SmokeMysql8AndRedisVerify.RespBulk("{\"uid\":1001}");
+                } else if (op == "HLEN") {
+                    reply = ":50000\r\n";
+                } else if (op == "HSCAN") {
+                    reply = "*2\r\n" + SmokeMysql8AndRedisVerify.RespBulk("0")
+                        + "*4\r\n" + SmokeMysql8AndRedisVerify.RespBulk("f1") + SmokeMysql8AndRedisVerify.RespBulk("v1")
+                        + SmokeMysql8AndRedisVerify.RespBulk("f2") + SmokeMysql8AndRedisVerify.RespBulk("v2");
+                } else if (op == "UNLINK") {
+                    int delN = cmd.Count - 1;
+                    rCounters.AddUnlinked(delN);
+                    reply = ":" + Convert.ToString(delN) + "\r\n";
+                }
+                await Socket.SendStringAsync(cli, reply);
+            }
+            Socket.Close(cli);
+        });
+
+        ConnectionProfile rProf = new ConnectionProfile();
+        rProf.id = "smoke-redis-1m";
+        rProf.name = "百万Key多库Redis";
+        rProf.engine = EngineKind.Redis;
+        rProf.host = "127.0.0.1";
+        rProf.port = rPort;
+        rProf.redisDb = 0;
+
+        SessionManager rMgr = new SessionManager();
+        DbSession? rSessOpt = await rMgr.OpenAndActivateAsync(rProf);
+        rCounters.MarkConnectDone();
+        if (rSessOpt == null || !rSessOpt.IsConnected()) {
+            rMgr.CloseAll();
+            await redisSrvTask;
+            Socket.Close(rsrv);
+            Console.WriteLine("FAIL: mock Redis session failed to connect");
+            return false;
+        }
+        DbSession rSess = rSessOpt!;
+
+        if (rCounters.ScanDuringConnect() || rCounters.ForbiddenCmd()
+            || rSess.catalog.redisDatabaseCount != 16
+            || rSess.catalog.tables.Count != 16
+            || rSess.catalog.redisTotalKeys != 1000002L
+            || rSess.catalog.FindObject("db0")!.rowCountEstimate != 1000000L
+            || rSess.catalog.FindObject("db2")!.rowCountEstimate != 2L) {
+            Console.WriteLine("FAIL: Redis O(1) multi-DB keyspace introspection failed");
+            rMgr.CloseAll();
+            await redisSrvTask;
+            Socket.Close(rsrv);
+            return false;
+        }
+
+        RedisScanPageOutcome p0 = await rSess.BrowseRedisDbAsync(0, DbSession.RedisMatchModeGlob, "", "0", 3);
+        RedisScanPageOutcome p1 = await rSess.BrowseRedisDbAsync(0, DbSession.RedisMatchModeGlob, "", p0.nextCursor, 3);
+        RedisScanPageOutcome pDb2 = await rSess.BrowseRedisDbAsync(2, DbSession.RedisMatchModeGlob, "", "0", 50);
+        if (!p0.ok || p0.nextCursor != "4096" || p0.scanExhausted || p0.table!.RowCount() != 3
+            || !p1.ok || p1.nextCursor != "0" || !p1.scanExhausted || p1.table!.RowCount() != 1
+            || !pDb2.ok || pDb2.dbTotalKeys != 2L || pDb2.table!.RowCount() != 2
+            || pDb2.table!.GetString(0, 0) != "cfg:feature_a") {
+            Console.WriteLine("FAIL: Redis multi-DB cursor SCAN pagination or DB isolation failed");
+            rMgr.CloseAll();
+            await redisSrvTask;
+            Socket.Close(rsrv);
+            return false;
+        }
+
+        RedisScanPageOutcome sparsePage = await rSess.BrowseRedisDbAsync(
+            0, DbSession.RedisMatchModeGlob, "sparse:999999:*", "0", 50);
+        RedisScanPageOutcome exactPage = await rSess.BrowseRedisDbAsync(
+            0, DbSession.RedisMatchModeExact, "hot:exact:888888", "0", 50);
+        if (!sparsePage.ok || sparsePage.roundsExecuted != 25 || sparsePage.scanExhausted || sparsePage.nextCursor == "0"
+            || !exactPage.ok || exactPage.roundsExecuted != 1 || exactPage.table!.RowCount() != 1
+            || exactPage.table!.GetString(0, 0) != "hot:exact:888888") {
+            Console.WriteLine("FAIL: Redis sparse SCAN 25-round guard or O(1) exact lookup failed");
+            rMgr.CloseAll();
+            await redisSrvTask;
+            Socket.Close(rsrv);
+            return false;
+        }
+
+        QueryOutcome bigStrOut = await rSess.InspectRedisKeyInDbAsync(0, "big:blob");
+        QueryOutcome bigHashOut = await rSess.InspectRedisKeyInDbAsync(0, "profile:hash");
+        QueryOutcome unlinkOut = await rSess.DeleteRedisKeysInDbAsync(0, new List<string>{ "user:1001", "user:1002" });
+
+        rMgr.CloseAll();
+        await redisSrvTask;
+        Socket.Close(rsrv);
+
+        if (rCounters.ForbiddenCmd() || !bigStrOut.ok || bigStrOut.sql.IndexOf("GETRANGE", 0) < 0
+            || bigStrOut.result!.GetString(0, 4).Length != 65536
+            || !bigHashOut.ok || bigHashOut.sql.IndexOf("HSCAN", 0) < 0 || bigHashOut.sql.IndexOf("50000", 0) < 0
+            || !unlinkOut.ok || rCounters.Unlinked() != 2) {
+            Console.WriteLine("FAIL: Redis bounded big-key inspection (GETRANGE/HSCAN) or UNLINK failed");
+            return false;
+        }
+        return true;
+    }
+}

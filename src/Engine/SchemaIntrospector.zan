@@ -465,21 +465,6 @@ public class SchemaIntrospector {
     }
 
     static async bool LoadRedisCatalogAsync(DbSession session, SchemaCatalog cat) {
-        cat.currentDatabase = "db" + Convert.ToString(session.profile.redisDb);
-        cat.serverVersion = "Redis";
-        for (int i = 0; i < 16; i = i + 1) {
-            cat.databases.Add("db" + Convert.ToString(i));
-        }
-        try {
-            RedisReply scan = await session.redisClient!.CommandAsync("SCAN", "0", "COUNT", "200");
-            if (scan != null && scan.kind == RedisReply.ARRAY && scan.Count() >= 2) {
-                RedisReply keys = scan.At(1);
-                int n = keys.Count();
-                for (int i = 0; i < n; i = i + 1) {
-                    cat.AddTable(new TableMeta(keys.At(i).AsString(), "REDIS_KEY"));
-                }
-            }
-        } catch (Exception e) { }
-        return true;
+        return await session.IntrospectRedisKeyspaceAsync(cat);
     }
 }

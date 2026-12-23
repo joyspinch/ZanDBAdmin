@@ -43,7 +43,7 @@ public class IndexMeta {
     }
 }
 
-// 表/视图/Redis 键空间元数据。
+// 表/视图/Redis 逻辑库 (db0..dbN) 元数据。
 [ThreadSafe]
 public class TableMeta {
     public string name = "";
@@ -63,6 +63,10 @@ public class TableMeta {
 
     public bool IsView() {
         return this.kind == "VIEW";
+    }
+
+    public bool IsRedisDb() {
+        return this.kind == "REDIS_DB";
     }
 
     public List<string> PrimaryKeyColumns() {
@@ -85,6 +89,8 @@ public class SchemaCatalog {
     public List<TableMeta> views = new List<TableMeta>();
     public Dictionary<string, TableMeta> tableByLower = new Dictionary<string, TableMeta>();
     public string serverVersion = "";
+    public int redisDatabaseCount = 16;
+    public long redisTotalKeys = 0L;
 
     public SchemaCatalog() { }
 
@@ -93,6 +99,8 @@ public class SchemaCatalog {
         this.tables.Clear();
         this.views.Clear();
         this.tableByLower.Clear();
+        this.redisDatabaseCount = 16;
+        this.redisTotalKeys = 0L;
     }
 
     public void AddTable(TableMeta t) {

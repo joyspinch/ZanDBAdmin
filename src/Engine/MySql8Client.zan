@@ -1,0 +1,920 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.Threading;
+using Zan.Data;
+using Zan.Data.MySql;
+using Zan.Net.Buffers;
+using Zan.Net.Sockets;
+using Zan.Security.Cryptography;
+
+namespace ZanDBAdmin;
+
+// 面向 MySQL 5.7 / 8.0 / 8.4 / 9.0 与 MariaDB 的全兼容原生连接客户端（握手、双栈与认证分片）：
+// 1. 双栈非阻塞连接：支持 IPv4 / IPv6 域名多候选轮询，以及 Windows / macOS 下 localhost (127.0.0.1 -> [::1]) 双栈自动回退，
+//    并捕获精确系统套接字错误码（如 Windows Winsock 10061 拒绝 / 10060 超时、POSIX 61 / 111）；
+// 2. 自签名无扩展证书 TLS 兼容：启用 TLS 时通过 MySql8TlsTransport 完成 TLS 1.3 / 1.2 握手，兼容 MySQL 8 默认生成的自签名证书；
+// 3. SSL_MODE_PREFERRED 智能升级：未强制勾选 TLS 时优先尝试低开销明文/RSA-OAEP 认证；若服务端开启 require_secure_transport=ON
+//    (err 3159) 或拒绝明文拉取 caching_sha2_password 公钥 (err 2061) 且支持 CLIENT_SSL，自动无缝升级 TLS 重连；
+// 4. 完整认证矩阵：caching_sha2_password（快速缓存 0x03 / TLS 安全通道 0x04 / 冷启动 RSA-OAEP SHA-1 0x04->0x02 含 0xFF 错误包识别）、
+//    mysql_native_password、sha256_password、mysql_clear_password（仅 TLS）及 0xFE AuthSwitchRequest。
+[ThreadSafe]
+public partial class MySql8Client : IDbConnection {
+    const int MaxPacketChunkBytes = 16777215;
+    const int MaxLogicalMessageBytes = 67108864;
+    const int ConnectTimeoutMs = 5000;
+    const int HandshakeIoTimeoutMs = 12000;
+
+    nint sock = (nint)(0 - 1);
+    MySql8TlsTransport? tls = null;
+    IoPipe? readPipe = null;
+    int providerId = DbProvider.MySQL;
+    bool connected = false;
+    string lastError = "";
+    int lastNumber = 0;
+    int lastLen = 0;
+    int lastSeq = 0;
+    int lastAffected = 0;
+    bool hadError = false;
+
+    byte[] hdrBuf = new byte[5];
+    Dictionary<string, int> stmtBySql = new Dictionary<string, int>();
+    Queue<string> stmtOrder = new Queue<string>();
+
+    object gateLock = new object();
+    bool gateBusy = false;
+    Queue<AsyncGate>? gateWaiters = null;
+
+    public MySql8Client(int providerId) {
+        this.providerId = providerId;
+    }
+
+    async bool AcquireGateAsync() {
+        AsyncGate? g = null;
+        lock (this.gateLock) {
+            if (!this.gateBusy) {
+                this.gateBusy = true;
+                return true;
+            }
+            g = new AsyncGate();
+            if (this.gateWaiters == null) {
+                this.gateWaiters = new Queue<AsyncGate>();
+            }
+            this.gateWaiters!.Enqueue(g);
+        }
+        bool acquired = false;
+        try {
+            await g!.Wait();
+            acquired = true;
+            return true;
+        } finally {
+            g!.Close();
+            if (!acquired) {
+                bool removed = false;
+                lock (this.gateLock) {
+                    if (this.gateWaiters != null) {
+                        int n = this.gateWaiters!.Count();
+                        for (int i = 0; i < n; i = i + 1) {
+                            AsyncGate cur = this.gateWaiters!.Dequeue();
+                            if (cur == g) { removed = true; }
+                            else { this.gateWaiters!.Enqueue(cur); }
+                        }
+                    }
+                }
+                if (!removed) { this.ReleaseGate(); }
+            }
+        }
+    }
+
+    void ReleaseGate() {
+        lock (this.gateLock) {
+            if (this.gateWaiters != null && this.gateWaiters!.Count() > 0) {
+                AsyncGate next = this.gateWaiters!.Dequeue();
+                next.Signal();
+            } else {
+                this.gateBusy = false;
+            }
+        }
+    }
+
+    public static async MySql8Client OpenAsync(
+            string rawHost, int port, string database, string user, string password,
+            bool requireTls, int providerId) {
+        Socket.Initialize();
+        MySql8Client client = new MySql8Client(providerId);
+        bool canRetryTls = false;
+        bool ok = await client.ConnectOnceAsync(rawHost, port, database, user, password, requireTls, out canRetryTls);
+        if (!ok && !requireTls && canRetryTls) {
+            client.CloseTransportOnly();
+            bool unusedRetry = false;
+            ok = await client.ConnectOnceAsync(rawHost, port, database, user, password, true, out unusedRetry);
+        }
+        client.connected = ok;
+        if (!ok) {
+            client.CloseTransportOnly();
+        }
+        return client;
+    }
+
+    public static MySql8Client OpenSync(
+            string rawHost, int port, string database, string user, string password,
+            bool requireTls, int providerId) {
+        return await MySql8Client.OpenAsync(rawHost, port, database, user, password, requireTls, providerId);
+    }
+
+    static string StripIpv6Brackets(string host) {
+        if (host == null) { return ""; }
+        string h = host.Trim();
+        if (h.Length >= 2 && (h[0] & 255) == 91 && (h[h.Length - 1] & 255) == 93) {
+            return h.Substring(1, h.Length - 2);
+        }
+        return h;
+    }
+
+    static bool IsLocalhostAlias(string rawHost) {
+        if (rawHost == null) { return true; }
+        string h = rawHost.Trim().ToLower();
+        return h.Length == 0 || h == "localhost" || h == "localhost.";
+    }
+
+    static bool IsIpv4Literal(string h) {
+        if (h == null || h.Length == 0) { return false; }
+        return Socket.InetAddr(h) != (0 - 1) || h == "255.255.255.255";
+    }
+
+    static bool IsSockAddrRecordIpv6(byte[] rec, int offset) {
+        int b0 = rec[offset] & 255;
+        int b1 = rec[offset + 1] & 255;
+        if (b0 == 2 && b1 == 0) { return false; }
+        if (b1 == 2) { return false; }
+        return true;
+    }
+
+    static string FormatConnectCode(int rc) {
+        if (rc == (0 - 3)) {
+            return "connect timeout (" + Convert.ToString(MySql8Client.ConnectTimeoutMs) + "ms)";
+        }
+        int code = rc;
+        if (code < 0) {
+            int last = Socket.LastSocketError();
+            if (last > 0) { code = last; }
+        }
+        return "connect failed: " + Convert.ToString(code);
+    }
+
+    async int TryConnectLiteralIpAsync(string ipLiteral, bool isV6, int port, int timeoutMs, out nint outSock) {
+        outSock = (nint)(0 - 1);
+        nint s = isV6 ? Socket.CreateTcp6() : Socket.CreateTcp();
+        if (!Socket.IsValidHandle(s)) {
+            int err = Socket.LastSocketError();
+            return err > 0 ? err : (0 - 1);
+        }
+        Socket.SetNonBlocking(s);
+        Socket.SetNoDelay(s);
+        int rc = await Socket.ConnectAsync(s, ipLiteral, port, timeoutMs);
+        if (rc == 0) {
+            outSock = s;
+            return 0;
+        }
+        Socket.Close(s);
+        return rc;
+    }
+
+    async bool OpenTcpDualStackAsync(string rawHost, int port) {
+        if (port <= 0 || port > 65535) {
+            this.lastError = "invalid MySQL port: " + Convert.ToString(port);
+            return false;
+        }
+        if (MySql8Client.IsLocalhostAlias(rawHost)) {
+            nint s4 = (nint)(0 - 1);
+            int rc4 = await this.TryConnectLiteralIpAsync("127.0.0.1", false, port, MySql8Client.ConnectTimeoutMs, out s4);
+            if (rc4 == 0 && Socket.IsValidHandle(s4)) {
+                this.sock = s4;
+                return true;
+            }
+            nint s6 = (nint)(0 - 1);
+            int rc6 = await this.TryConnectLiteralIpAsync("::1", true, port, 1500, out s6);
+            if (rc6 == 0 && Socket.IsValidHandle(s6)) {
+                this.sock = s6;
+                return true;
+            }
+            this.lastError = MySql8Client.FormatConnectCode(rc4);
+            return false;
+        }
+
+        string clean = MySql8Client.StripIpv6Brackets(rawHost);
+        if (clean.Length == 0) {
+            this.lastError = "invalid MySQL host";
+            return false;
+        }
+
+        if (clean.IndexOf(":", 0) >= 0) {
+            nint s6 = (nint)(0 - 1);
+            int rc6 = await this.TryConnectLiteralIpAsync(clean, true, port, MySql8Client.ConnectTimeoutMs, out s6);
+            if (rc6 == 0 && Socket.IsValidHandle(s6)) {
+                this.sock = s6;
+                return true;
+            }
+            this.lastError = MySql8Client.FormatConnectCode(rc6);
+            return false;
+        }
+
+        if (MySql8Client.IsIpv4Literal(clean)) {
+            nint s4 = (nint)(0 - 1);
+            int rc4 = await this.TryConnectLiteralIpAsync(clean, false, port, MySql8Client.ConnectTimeoutMs, out s4);
+            if (rc4 == 0 && Socket.IsValidHandle(s4)) {
+                this.sock = s4;
+                return true;
+            }
+            this.lastError = MySql8Client.FormatConnectCode(rc4);
+            return false;
+        }
+
+        byte[] records = new byte[32 * 8];
+        int count = await Socket.ResolveAllAsync(clean, port, records);
+        if (count <= 0) {
+            this.lastError = "DNS resolve failed for host: " + clean;
+            return false;
+        }
+        if (count > 8) { count = 8; }
+
+        int firstErr = 0 - 1;
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            bool wantV6 = (pass == 1);
+            for (int i = 0; i < count; i = i + 1) {
+                int off = i * 32;
+                bool isV6 = MySql8Client.IsSockAddrRecordIpv6(records, off);
+                if (isV6 != wantV6) { continue; }
+                int addrLen = isV6 ? 28 : 16;
+                byte[] sa = new byte[addrLen];
+                Buffer.BlockCopy(records, off, sa, 0, addrLen);
+
+                nint cand = isV6 ? Socket.CreateTcp6() : Socket.CreateTcp();
+                if (!Socket.IsValidHandle(cand)) { continue; }
+                Socket.SetNonBlocking(cand);
+                Socket.SetNoDelay(cand);
+                int rc = await Socket.ConnectSockAddrAsync(cand, sa, addrLen, MySql8Client.ConnectTimeoutMs);
+                if (rc == 0) {
+                    this.sock = cand;
+                    return true;
+                }
+                Socket.Close(cand);
+                if (firstErr == (0 - 1) || firstErr == 0) {
+                    firstErr = rc;
+                }
+            }
+        }
+
+        this.lastError = MySql8Client.FormatConnectCode(firstErr);
+        return false;
+    }
+
+    void DisposeReadPipe() {
+        IoPipe? rp = this.readPipe;
+        this.readPipe = null;
+        if (rp != null) { rp!.Dispose(); }
+    }
+
+    void CloseTransportOnly() {
+        this.connected = false;
+        this.DisposeReadPipe();
+        MySql8TlsTransport? t = this.tls;
+        this.tls = null;
+        if (t != null) { t!.Close(); }
+        nint s = this.sock;
+        this.sock = (nint)(0 - 1);
+        if (Socket.IsValidHandle(s)) {
+            Socket.Close(s);
+        }
+        this.stmtBySql = new Dictionary<string, int>();
+        this.stmtOrder = new Queue<string>();
+    }
+
+    async int ReadExactAsync(byte[] dst, int off, int need, int timeoutMs) {
+        if (need <= 0) { return 0; }
+        if (this.tls != null) {
+            return await this.tls!.RecvExactAsync(this.sock, dst, off, need, timeoutMs);
+        }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe!;
+        int got = 0;
+        while (got < need) {
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = need - got;
+                if (take > avail) { take = avail; }
+                got = got + pipe.Read(dst, off + got, take);
+                if (got >= need) { break; }
+            }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return got; }
+            int n = timeoutMs > 0
+                ? await Socket.RecvPtrAsync(this.sock, pipe.WritePtr(), cap, timeoutMs)
+                : await Socket.RecvPtrAsync(this.sock, pipe.WritePtr(), cap);
+            if (n <= 0) { return got; }
+            pipe.AdvanceWriter(n);
+        }
+        return got;
+    }
+
+    async byte[]? ReadPacketWithTimeoutAsync(int timeoutMs) {
+        byte[] hdr = this.hdrBuf;
+        byte[]? pay = null;
+        int totalLen = 0;
+        this.lastLen = -1;
+        bool complete = false;
+        try {
+            while (true) {
+                int got = await this.ReadExactAsync(hdr, 0, 4, timeoutMs);
+                if (got < 4) {
+                    if (this.tls != null && this.tls!.LastError().Length > 0) {
+                        this.lastError = this.tls!.LastError();
+                    } else {
+                        this.lastError = "truncated MySQL packet header";
+                    }
+                    return null;
+                }
+                int len = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                this.lastSeq = hdr[3] & 255;
+                if (len < 0 || len > MySql8Client.MaxPacketChunkBytes
+                    || totalLen > MySql8Client.MaxLogicalMessageBytes - len) {
+                    this.lastError = "MySQL message exceeds 64 MiB receive limit";
+                    return null;
+                }
+                int nextLen = totalLen + len;
+                if (len > 0) {
+                    if (totalLen == 0) {
+                        pay = new byte[len + 1];
+                    } else {
+                        byte[] merged = new byte[nextLen + 1];
+                        NativeMemory.Copy((nint)merged, (nint)pay!, totalLen);
+                        pay = merged;
+                    }
+                    int body = await this.ReadExactAsync(pay!, totalLen, len, timeoutMs);
+                    if (body < len) {
+                        this.lastError = "truncated MySQL packet body";
+                        return null;
+                    }
+                }
+                totalLen = nextLen;
+                if (len < MySql8Client.MaxPacketChunkBytes) {
+                    this.lastLen = totalLen;
+                    complete = true;
+                    return pay != null ? pay : new byte[1];
+                }
+            }
+        } finally {
+            if (!complete) {
+                this.CloseTransportOnly();
+            }
+        }
+    }
+
+    async byte[]? ReadPacketAsync() {
+        return await this.ReadPacketWithTimeoutAsync(0);
+    }
+
+    async int SendRawBytesAsync(byte[] buf, int totalBytes) {
+        if (this.tls != null) {
+            return await this.tls!.SendExactAsync(this.sock, buf, 0, totalBytes);
+        }
+        int off = 0;
+        while (off < totalBytes) {
+            int sent = await Socket.SendBytesAsync(this.sock, buf, off, totalBytes - off);
+            if (sent <= 0) { return -1; }
+            off = off + sent;
+        }
+        return totalBytes;
+    }
+
+    async int WritePacketBytesAsync(byte[] payload, int len, int seq) {
+        if (len < MySql8Client.MaxPacketChunkBytes) {
+            byte[] buf = new byte[len + 5];
+            buf[0] = (byte)(len & 255);
+            buf[1] = (byte)((len >> 8) & 255);
+            buf[2] = (byte)((len >> 16) & 255);
+            buf[3] = (byte)(seq & 255);
+            if (len > 0) {
+                NativeMemory.Copy((nint)buf + (nint)4, (nint)payload, len);
+            }
+            return await this.SendRawBytesAsync(buf, len + 4);
+        }
+        int offset = 0;
+        int curSeq = seq;
+        int sentTotal = 0;
+        while (offset < len) {
+            int chunkLen = len - offset;
+            if (chunkLen > MySql8Client.MaxPacketChunkBytes) {
+                chunkLen = MySql8Client.MaxPacketChunkBytes;
+            }
+            byte[] buf = new byte[chunkLen + 5];
+            buf[0] = (byte)(chunkLen & 255);
+            buf[1] = (byte)((chunkLen >> 8) & 255);
+            buf[2] = (byte)((chunkLen >> 16) & 255);
+            buf[3] = (byte)(curSeq & 255);
+            NativeMemory.Copy((nint)buf + (nint)4, (nint)payload + (nint)offset, chunkLen);
+            int r = await this.SendRawBytesAsync(buf, chunkLen + 4);
+            if (r <= 0) { return r; }
+            sentTotal = sentTotal + r;
+            offset = offset + chunkLen;
+            curSeq = (curSeq + 1) & 255;
+        }
+        if ((len % MySql8Client.MaxPacketChunkBytes) == 0) {
+            byte[] term = new byte[4];
+            term[3] = (byte)(curSeq & 255);
+            int tr = await this.SendRawBytesAsync(term, 4);
+            if (tr <= 0) { return tr; }
+            sentTotal = sentTotal + tr;
+        }
+        return sentTotal;
+    }
+
+    static void WriteMaxPacketSize(byte[] dst, int offset) {
+        int limit = MySql8Client.MaxLogicalMessageBytes;
+        dst[offset] = (byte)(limit & 255);
+        dst[offset + 1] = (byte)((limit >> 8) & 255);
+        dst[offset + 2] = (byte)((limit >> 16) & 255);
+        dst[offset + 3] = (byte)((limit >> 24) & 255);
+    }
+
+    public static string DecodeErrPacket(byte[] pkt, int len, string prefix, out int outCode) {
+        outCode = len >= 3 ? ((pkt[1] & 255) | ((pkt[2] & 255) << 8)) : 0;
+        int msgOff = (len > 9 && (pkt[3] & 255) == 35) ? 9 : 3;
+        string msg = len > msgOff ? MySqlWire.BytesToStr(pkt, msgOff, len - msgOff) : "";
+        return prefix + " " + Convert.ToString(outCode) + ": " + msg;
+    }
+
+    public static byte[] ScrambleCachingSha2(string pw, byte[] nonce20) {
+        byte[] a = Sha256.Hash(pw, pw.Length);
+        byte[] b = Sha256.Hash(a, 32);
+        byte[] cat = new byte[53];
+        NativeMemory.Copy((nint)cat, (nint)b, 32);
+        NativeMemory.Copy((nint)cat + (nint)32, (nint)nonce20, 20);
+        byte[] c = Sha256.Hash(cat, 52);
+        byte[] tok = new byte[32];
+        for (int i = 0; i < 32; i = i + 1) {
+            tok[i] = (byte)((a[i] ^ c[i]) & 255);
+        }
+        return tok;
+    }
+
+    public static byte[] ScrambleNativeSha1(string pw, byte[] nonce20) {
+        byte[] a = Sha1.Hash(pw, pw.Length);
+        byte[] b = Sha1.Hash(a, 20);
+        byte[] cat = new byte[41];
+        NativeMemory.Copy((nint)cat, (nint)nonce20, 20);
+        NativeMemory.Copy((nint)cat + (nint)20, (nint)b, 20);
+        byte[] c = Sha1.Hash(cat, 40);
+        byte[] tok = new byte[20];
+        for (int i = 0; i < 20; i = i + 1) {
+            tok[i] = (byte)((a[i] ^ c[i]) & 255);
+        }
+        return tok;
+    }
+
+    static byte[] BuildNullTerminatedPassword(string pw) {
+        int n = pw != null ? pw.Length : 0;
+        byte[] buf = new byte[n + 1];
+        if (n > 0) {
+            NativeMemory.PutString((nint)buf, 0, pw, n);
+        }
+        buf[n] = 0;
+        return buf;
+    }
+
+    static byte[]? BuildAuthPluginToken(string plugin, string pw, byte[] nonce20, bool overTls,
+            bool isSwitch, out int outLen, out bool needTlsUpgrade) {
+        outLen = 0;
+        needTlsUpgrade = false;
+        string safePw = pw != null ? pw : "";
+
+        if (plugin == "caching_sha2_password") {
+            if (safePw.Length == 0) { outLen = 0; return new byte[1]; }
+            outLen = 32;
+            return MySql8Client.ScrambleCachingSha2(safePw, nonce20);
+        }
+        if (plugin == "mysql_native_password") {
+            if (safePw.Length == 0) { outLen = 0; return new byte[1]; }
+            outLen = 20;
+            return MySql8Client.ScrambleNativeSha1(safePw, nonce20);
+        }
+        if (plugin == "sha256_password") {
+            if (overTls) {
+                byte[] plain = MySql8Client.BuildNullTerminatedPassword(safePw);
+                outLen = plain.Length;
+                return plain;
+            }
+            if (safePw.Length == 0) { outLen = 1; return new byte[1]; }
+            byte[] req = new byte[1];
+            req[0] = 1;
+            outLen = 1;
+            return req;
+        }
+        if (plugin == "mysql_clear_password") {
+            if (!overTls) { needTlsUpgrade = true; outLen = -1; return null; }
+            byte[] clear = MySql8Client.BuildNullTerminatedPassword(safePw);
+            outLen = clear.Length;
+            return clear;
+        }
+        if (!isSwitch) {
+            outLen = 0;
+            return new byte[1];
+        }
+        outLen = -1;
+        return null;
+    }
+
+    public static byte[]? PemPublicKeyToDer(string pem, int pemLen, out int outDerLen) {
+        outDerLen = 0;
+        int begin = MySqlWire.FindSub(pem, pemLen, "-----BEGIN", 10, 0);
+        if (begin < 0) { return null; }
+        int hb = begin;
+        while (hb < pemLen && (pem[hb] & 255) != 10) { hb = hb + 1; }
+        hb = hb + 1;
+        int end = MySqlWire.FindSub(pem, pemLen, "-----END", 8, hb);
+        if (end < 0) { end = pemLen; }
+        int blen = end - hb;
+        if (blen <= 0) { return null; }
+        byte[] b64 = new byte[blen + 1];
+        int o = 0;
+        for (int i = 0; i < blen; i = i + 1) {
+            int c = pem[hb + i] & 255;
+            if (c != 10 && c != 13 && c != 32 && c != 9) {
+                b64[o] = (byte)c;
+                o = o + 1;
+            }
+        }
+        List<int> dl = new List<int>();
+        dl.Add(0);
+        byte[] der = Base64.Decode(b64.ToStr(0, o), dl);
+        outDerLen = dl[0];
+        return der;
+    }
+
+    public static byte[]? EncryptRsaOaepPassword(string der, int derLen, string pw, byte[] nonce20, out int outCipherLen) {
+        outCipherLen = 0;
+        if (der == null || derLen <= 0 || derLen > der.Length) { return null; }
+        List<int> c = new List<int>();
+        c.Add(0);
+        if ((der[c[0]] & 255) != 0x30) { return null; }
+        c[0] = c[0] + 1;
+        int outerLen = MySqlWire.ReadDerLen(der, c);
+        if (outerLen < 0 || c[0] + outerLen > derLen) { return null; }
+
+        if (c[0] >= derLen || (der[c[0]] & 255) != 0x30) { return null; }
+        c[0] = c[0] + 1;
+        int algLen = MySqlWire.ReadDerLen(der, c);
+        if (algLen < 0 || c[0] + algLen > derLen) { return null; }
+        c[0] = c[0] + algLen;
+
+        if (c[0] >= derLen || (der[c[0]] & 255) != 0x03) { return null; }
+        c[0] = c[0] + 1;
+        int bitLen = MySqlWire.ReadDerLen(der, c);
+        if (bitLen <= 1 || c[0] + bitLen > derLen) { return null; }
+        c[0] = c[0] + 1;
+
+        if (c[0] >= derLen || (der[c[0]] & 255) != 0x30) { return null; }
+        c[0] = c[0] + 1;
+        int innerLen = MySqlWire.ReadDerLen(der, c);
+        if (innerLen < 0 || c[0] + innerLen > derLen) { return null; }
+
+        if (c[0] >= derLen || (der[c[0]] & 255) != 0x02) { return null; }
+        c[0] = c[0] + 1;
+        int nLen = MySqlWire.ReadDerLen(der, c);
+        if (nLen <= 0 || c[0] + nLen > derLen) { return null; }
+        int origStart = c[0];
+        int nStart = origStart;
+        int useLen = nLen;
+        while (useLen > 1 && (der[nStart] & 255) == 0) {
+            nStart = nStart + 1;
+            useLen = useLen - 1;
+        }
+        c[0] = origStart + nLen;
+
+        if (c[0] >= derLen || (der[c[0]] & 255) != 0x02) { return null; }
+        c[0] = c[0] + 1;
+        int eLen = MySqlWire.ReadDerLen(der, c);
+        if (eLen <= 0 || c[0] + eLen > derLen) { return null; }
+        int eStart = c[0];
+
+        byte[] nBuf = new byte[useLen + 1];
+        for (int i = 0; i < useLen; i = i + 1) { nBuf[i] = (byte)(der[nStart + i] & 255); }
+        byte[] eBuf = new byte[eLen + 1];
+        for (int i = 0; i < eLen; i = i + 1) { eBuf[i] = (byte)(der[eStart + i] & 255); }
+
+        string safePw = pw != null ? pw : "";
+        int obfLen = safePw.Length + 1;
+        byte[] obf = new byte[obfLen + 1];
+        for (int i = 0; i < obfLen; i = i + 1) {
+            int pb = i < safePw.Length ? (safePw[i] & 255) : 0;
+            obf[i] = (byte)(pb ^ (nonce20[i % 20] & 255));
+        }
+
+        byte[] seed = new byte[20];
+        if (RandomNumberGenerator.Fill(seed, 20) != 20) {
+            return null;
+        }
+        byte[] cipher = Rsa.EncryptOaep(obf, obfLen, nBuf, useLen, eBuf, eLen, 1, seed);
+        if (cipher == null) { return null; }
+        outCipherLen = useLen;
+        return cipher;
+    }
+
+    static byte[] BuildHandshakeResponse41(int caps, string db, string user, string plugin,
+            byte[] token, int tokenLen, out int outRespLen) {
+        bool hasDb = db.Length > 0;
+        int userLen = user.Length;
+        outRespLen = 34 + userLen + tokenLen + plugin.Length + 1 + (hasDb ? (db.Length + 1) : 0);
+        byte[] resp = new byte[outRespLen + 1];
+        int q = 0;
+        resp[q] = (byte)(caps & 255);
+        resp[q + 1] = (byte)((caps >> 8) & 255);
+        resp[q + 2] = (byte)((caps >> 16) & 255);
+        resp[q + 3] = (byte)((caps >> 24) & 255);
+        q = q + 4;
+        MySql8Client.WriteMaxPacketSize(resp, q);
+        q = q + 4;
+        resp[q] = (byte)45;
+        q = q + 24;
+        if (userLen > 0) { NativeMemory.PutString((nint)resp, q, user, userLen); }
+        q = q + userLen + 1;
+        resp[q] = (byte)(tokenLen & 255);
+        q = q + 1;
+        if (tokenLen > 0) {
+            NativeMemory.Copy((nint)resp + (nint)q, (nint)token, tokenLen);
+            q = q + tokenLen;
+        }
+        if (hasDb) {
+            NativeMemory.PutString((nint)resp, q, db, db.Length);
+            q = q + db.Length + 1;
+        }
+        if (plugin.Length > 0) { NativeMemory.PutString((nint)resp, q, plugin, plugin.Length); }
+        return resp;
+    }
+
+    async bool SendEncryptedRsaPasswordFromPemPacketAsync(byte[] pkPkt, int pkPktLen, string safePw, byte[] nonce20) {
+        if (pkPktLen < 2) {
+            this.lastError = "empty RSA public key packet from MySQL server";
+            return false;
+        }
+        string pemStr = MySqlWire.BytesToStr(pkPkt, 1, pkPktLen - 1);
+        int derLen = 0;
+        byte[]? der = MySql8Client.PemPublicKeyToDer(pemStr, pemStr.Length, out derLen);
+        if (der == null || derLen <= 0) {
+            this.lastError = "invalid RSA public key PEM from MySQL server";
+            return false;
+        }
+        int cipherLen = 0;
+        byte[]? cipher = MySql8Client.EncryptRsaOaepPassword(der, derLen, safePw, nonce20, out cipherLen);
+        if (cipher == null || cipherLen <= 0) {
+            this.lastError = "MySQL RSA-OAEP password encryption failed";
+            return false;
+        }
+        if (await this.WritePacketBytesAsync(cipher, cipherLen, this.lastSeq + 1) <= 0) {
+            this.lastError = "failed to send RSA-OAEP encrypted password";
+            return false;
+        }
+        return true;
+    }
+
+    async bool ConnectOnceAsync(string rawHost, int port, string db, string user, string pw,
+            bool useTlsNow, out bool canRetryWithTls) {
+        canRetryWithTls = false;
+        this.lastError = "";
+        this.lastNumber = 0;
+
+        string safeDb = db != null ? db : "";
+        string safeUser = user != null ? user : "";
+        string safePw = pw != null ? pw : "";
+
+        if (!(await this.OpenTcpDualStackAsync(rawHost, port))) {
+            return false;
+        }
+
+        byte[]? hs = await this.ReadPacketWithTimeoutAsync(MySql8Client.HandshakeIoTimeoutMs);
+        if (hs == null || this.lastLen < 1) {
+            if (this.lastError.Length == 0 || this.lastError == "truncated MySQL packet header") {
+                this.lastError = "no handshake from server";
+            }
+            return false;
+        }
+        if ((hs[0] & 255) == 255) {
+            int hsCode = 0;
+            this.lastError = MySql8Client.DecodeErrPacket(hs, this.lastLen, "handshake err", out hsCode);
+            this.lastNumber = hsCode;
+            return false;
+        }
+        if ((hs[0] & 255) != 10) {
+            this.lastError = "unsupported MySQL handshake protocol version: " + Convert.ToString(hs[0] & 255);
+            return false;
+        }
+
+        int p = 1;
+        while (p < this.lastLen && (hs[p] & 255) != 0) { p = p + 1; }
+        if (p + 32 > this.lastLen) {
+            this.lastError = "truncated MySQL Initial Handshake packet";
+            return false;
+        }
+        p = p + 5;
+
+        byte[] nonce = new byte[21];
+        for (int i = 0; i < 8; i = i + 1) { nonce[i] = (byte)(hs[p + i] & 255); }
+        p = p + 9;
+
+        int capLow = (hs[p] & 255) | ((hs[p + 1] & 255) << 8);
+        p = p + 5;
+        int capHigh = (hs[p] & 255) | ((hs[p + 1] & 255) << 8);
+        int serverCaps = capLow | (capHigh << 16);
+        bool serverHasSsl = (serverCaps & 2048) != 0;
+        p = p + 2;
+
+        int authDataLen = hs[p] & 255;
+        p = p + 11;
+
+        int part2Skip = authDataLen - 8;
+        if (part2Skip < 13) { part2Skip = 13; }
+        int copy2 = part2Skip > 12 ? 12 : part2Skip;
+        if (p < this.lastLen) {
+            int avail = this.lastLen - p;
+            if (copy2 > avail) { copy2 = avail; }
+            for (int i = 0; i < copy2; i = i + 1) { nonce[8 + i] = (byte)(hs[p + i] & 255); }
+        }
+        p = p + part2Skip;
+
+        string activePlugin = "mysql_native_password";
+        if ((serverCaps & 524288) != 0 && p < this.lastLen) {
+            int pluginEnd = p;
+            while (pluginEnd < this.lastLen && (hs[pluginEnd] & 255) != 0) { pluginEnd = pluginEnd + 1; }
+            if (pluginEnd > p) { activePlugin = MySqlWire.BytesToStr(hs, p, pluginEnd - p); }
+        }
+
+        int clientCaps = 1 | 2 | 4 | 512 | 8192 | 32768 | 131072 | 262144 | 524288;
+        clientCaps = clientCaps & (serverCaps | 1 | 2 | 4 | 512 | 8192 | 32768 | 524288);
+        if (safeDb.Length > 0) { clientCaps = clientCaps | 8; }
+
+        int loginSeq = 1;
+        if (useTlsNow) {
+            if (!serverHasSsl) {
+                this.lastError = "MySQL server does not support TLS/SSL (CLIENT_SSL disabled)";
+                return false;
+            }
+            clientCaps = clientCaps | 2048;
+            byte[] sslReq = new byte[32];
+            sslReq[0] = (byte)(clientCaps & 255);
+            sslReq[1] = (byte)((clientCaps >> 8) & 255);
+            sslReq[2] = (byte)((clientCaps >> 16) & 255);
+            sslReq[3] = (byte)((clientCaps >> 24) & 255);
+            MySql8Client.WriteMaxPacketSize(sslReq, 4);
+            sslReq[8] = (byte)45;
+            if (await this.WritePacketBytesAsync(sslReq, 32, 1) <= 0) {
+                this.lastError = "failed to send MySQL SSLRequest packet";
+                return false;
+            }
+            this.DisposeReadPipe();
+            string sniCandidate = MySql8Client.IsLocalhostAlias(rawHost) ? "" : MySql8Client.StripIpv6Brackets(rawHost);
+            this.tls = new MySql8TlsTransport(sniCandidate);
+            if (!(await this.tls!.HandshakeOnSocketAsync(this.sock, MySql8Client.HandshakeIoTimeoutMs))) {
+                this.lastError = "TLS handshake failed: " + this.tls!.LastError();
+                return false;
+            }
+            loginSeq = 2;
+        }
+
+        int tokenLen = 0;
+        bool needTlsForPlugin = false;
+        byte[]? token = MySql8Client.BuildAuthPluginToken(
+            activePlugin, safePw, nonce, useTlsNow, false, out tokenLen, out needTlsForPlugin);
+        if (needTlsForPlugin && !useTlsNow && serverHasSsl) {
+            canRetryWithTls = true;
+            this.lastError = "auth plugin " + activePlugin + " requires TLS secure transport";
+            return false;
+        }
+        if (token == null || tokenLen < 0) {
+            this.lastError = "unsupported MySQL auth plugin: " + activePlugin;
+            return false;
+        }
+
+        int respLen = 0;
+        byte[] resp = MySql8Client.BuildHandshakeResponse41(
+            clientCaps, safeDb, safeUser, activePlugin, token, tokenLen, out respLen);
+        if (await this.WritePacketBytesAsync(resp, respLen, loginSeq) <= 0) {
+            this.lastError = "failed to send MySQL HandshakeResponse41";
+            return false;
+        }
+
+        while (true) {
+            byte[]? r = await this.ReadPacketWithTimeoutAsync(MySql8Client.HandshakeIoTimeoutMs);
+            if (r == null || this.lastLen < 1) {
+                if (this.lastError.Length == 0) { this.lastError = "connection closed during MySQL auth"; }
+                return false;
+            }
+            int b0 = r[0] & 255;
+            if (b0 == 0) { return true; }
+            if (b0 == 255) {
+                int errCode = 0;
+                this.lastError = MySql8Client.DecodeErrPacket(r, this.lastLen, "auth err", out errCode);
+                this.lastNumber = errCode;
+                if (!useTlsNow && serverHasSsl && (errCode == 3159 || errCode == 2061)) {
+                    canRetryWithTls = true;
+                }
+                return false;
+            }
+            if (b0 == 254) {
+                if (this.lastLen == 1) {
+                    this.lastError = "legacy pre-4.1 mysql_old_password authentication is not supported";
+                    return false;
+                }
+                int pluginEnd = 1;
+                while (pluginEnd < this.lastLen && (r[pluginEnd] & 255) != 0) { pluginEnd = pluginEnd + 1; }
+                string switchPlugin = MySqlWire.BytesToStr(r, 1, pluginEnd - 1);
+                int nonceStart = pluginEnd + 1;
+                int switchNonceLen = this.lastLen - nonceStart;
+                if (switchNonceLen > 0 && (r[nonceStart + switchNonceLen - 1] & 255) == 0) {
+                    switchNonceLen = switchNonceLen - 1;
+                }
+                if (switchNonceLen < 0) { switchNonceLen = 0; }
+                if (switchNonceLen > 20) { switchNonceLen = 20; }
+                byte[] switchNonce = new byte[21];
+                for (int i = 0; i < switchNonceLen; i = i + 1) {
+                    switchNonce[i] = (byte)(r[nonceStart + i] & 255);
+                }
+
+                activePlugin = switchPlugin;
+                nonce = switchNonce;
+                int swLen = 0;
+                bool swNeedTls = false;
+                byte[]? swTok = MySql8Client.BuildAuthPluginToken(
+                    activePlugin, safePw, nonce, useTlsNow, true, out swLen, out swNeedTls);
+                if (swNeedTls && !useTlsNow && serverHasSsl) {
+                    canRetryWithTls = true;
+                    this.lastError = "auth-switch plugin " + activePlugin + " requires TLS";
+                    return false;
+                }
+                if (swTok == null || swLen < 0) {
+                    this.lastError = "unsupported MySQL auth-switch plugin: " + activePlugin;
+                    return false;
+                }
+                if (await this.WritePacketBytesAsync(swTok, swLen, this.lastSeq + 1) <= 0) {
+                    this.lastError = "failed to send MySQL AuthSwitchResponse";
+                    return false;
+                }
+                continue;
+            }
+            if (b0 == 1) {
+                if (this.lastLen < 2) {
+                    this.lastError = "truncated MySQL AuthMoreData packet";
+                    return false;
+                }
+                if (activePlugin == "sha256_password" && this.lastLen > 16) {
+                    if (!(await this.SendEncryptedRsaPasswordFromPemPacketAsync(r, this.lastLen, safePw, nonce))) {
+                        if (!useTlsNow && serverHasSsl) { canRetryWithTls = true; }
+                        return false;
+                    }
+                    continue;
+                }
+                int more = r[1] & 255;
+                if (more == 3) { continue; }
+                if (more == 4) {
+                    if (this.tls != null) {
+                        byte[] plainPw = MySql8Client.BuildNullTerminatedPassword(safePw);
+                        if (await this.WritePacketBytesAsync(plainPw, plainPw.Length, this.lastSeq + 1) <= 0) {
+                            this.lastError = "failed to send password over TLS";
+                            return false;
+                        }
+                        continue;
+                    }
+                    byte[] pubReq = new byte[1];
+                    pubReq[0] = 2;
+                    if (await this.WritePacketBytesAsync(pubReq, 1, this.lastSeq + 1) <= 0) {
+                        this.lastError = "failed to request MySQL RSA public key";
+                        return false;
+                    }
+                    byte[]? pk = await this.ReadPacketWithTimeoutAsync(MySql8Client.HandshakeIoTimeoutMs);
+                    if (pk == null || this.lastLen < 2) {
+                        if (!useTlsNow && serverHasSsl) { canRetryWithTls = true; }
+                        if (this.lastError.Length == 0) { this.lastError = "no RSA public key from MySQL server"; }
+                        return false;
+                    }
+                    if ((pk[0] & 255) == 255) {
+                        int pkErr = 0;
+                        this.lastError = MySql8Client.DecodeErrPacket(pk, this.lastLen, "auth err", out pkErr);
+                        this.lastNumber = pkErr;
+                        if (!useTlsNow && serverHasSsl) { canRetryWithTls = true; }
+                        return false;
+                    }
+                    if (!(await this.SendEncryptedRsaPasswordFromPemPacketAsync(pk, this.lastLen, safePw, nonce))) {
+                        if (!useTlsNow && serverHasSsl) { canRetryWithTls = true; }
+                        return false;
+                    }
+                    continue;
+                }
+                this.lastError = "unexpected MySQL AuthMoreData status: " + Convert.ToString(more);
+                return false;
+            }
+            this.lastError = "unexpected MySQL auth packet header: " + Convert.ToString(b0);
+            return false;
+        }
+    }
+}

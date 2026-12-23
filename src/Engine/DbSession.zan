@@ -8,7 +8,7 @@ using Zan.Data.Redis;
 namespace ZanDBAdmin;
 
 // 活跃数据库会话：统一管理 SQL (IDbConnection) 与 Redis (RedisClient) 的连接、显式事务控制、
-// 多语句批量执行（多结果集收集）、服务端排序分页浏览与多类型键值检视。
+// 多语句批量执行（多结果集收集）与服务端排序分页浏览（Redis 多库与增量 SCAN 见 DbSession.Redis.zan）。
 [ThreadSafe]
 public partial class DbSession {
     public ConnectionProfile profile;
@@ -116,16 +116,6 @@ public partial class DbSession {
     }
     public QueryOutcome BrowseTableSortedSync(string tableName, string whereClause, string orderByCol, bool orderDesc, int limit, int offset) {
         return await this.BrowseTableSortedAsync(tableName, whereClause, orderByCol, orderDesc, limit, offset);
-    }
-    public QueryOutcome InspectRedisKeySync(string key) {
-        return await this.InspectRedisKeyAsync(key);
-    }
-    public async RedisReply? ExecRedisArgsAsync(List<string> args) {
-        if (this.redisClient == null || args == null || args.Count == 0) { return null; }
-        return await this.redisClient!.CommandAsync(args);
-    }
-    public RedisReply? ExecRedisArgsSync(List<string> args) {
-        return await this.ExecRedisArgsAsync(args);
     }
 
     // 多语句顺序批量执行（保留每一条 SELECT 的独立结果集 + 生成整体执行日志表）。
@@ -317,93 +307,6 @@ public partial class DbSession {
         }
     }
 
-    // Redis 智能多类型键值检视器（自动探测 TYPE 与 TTL，杜绝盲发 GET 触发 WRONGTYPE）。
-    public async QueryOutcome InspectRedisKeyAsync(string key) {
-        long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine) || key == null || key.Length == 0) {
-            return QueryOutcome.Fail("", "Redis 未连接或 Key 为空", 0L);
-        }
-        try {
-            RedisReply typeRep = await this.redisClient!.CommandAsync("TYPE", key);
-            string ktype = typeRep != null ? typeRep.AsString().ToLower() : "string";
-            RedisReply ttlRep = await this.redisClient!.CommandAsync("TTL", key);
-            long ttl = ttlRep != null ? ttlRep.integer64 : -1L;
-            string ttlText = ttl < 0L ? "永不过期" : (Convert.ToString(ttl) + "s");
-
-            if (ktype == "hash") {
-                RedisReply hrep = await this.redisClient!.CommandAsync("HGETALL", key);
-                DbResult tbl = DbSession.RedisReplyToTable("HGETALL", hrep);
-                return QueryOutcome.Redis("HGETALL " + key + "  [hash · TTL: " + ttlText + "]",
-                    DbSession.FormatRedisReply(hrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
-            }
-            if (ktype == "list") {
-                RedisReply lrep = await this.redisClient!.CommandAsync("LRANGE", key, "0", "199");
-                DbResult tbl = DbSession.RedisReplyToTable("LRANGE", lrep);
-                return QueryOutcome.Redis("LRANGE " + key + " 0 199  [list · TTL: " + ttlText + "]",
-                    DbSession.FormatRedisReply(lrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
-            }
-            if (ktype == "set") {
-                RedisReply srep = await this.redisClient!.CommandAsync("SMEMBERS", key);
-                DbResult tbl = DbSession.RedisReplyToTable("SMEMBERS", srep);
-                return QueryOutcome.Redis("SMEMBERS " + key + "  [set · TTL: " + ttlText + "]",
-                    DbSession.FormatRedisReply(srep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
-            }
-            if (ktype == "zset") {
-                List<string> zargs = new List<string>();
-                zargs.Add("ZRANGE");
-                zargs.Add(key);
-                zargs.Add("0");
-                zargs.Add("199");
-                zargs.Add("WITHSCORES");
-                RedisReply zrep = await this.redisClient!.CommandAsync(zargs);
-                DbResult tbl = DbSession.RedisReplyToTable("HGETALL", zrep);
-                return QueryOutcome.Redis("ZRANGE " + key + " 0 199 WITHSCORES  [zset · TTL: " + ttlText + "]",
-                    DbSession.FormatRedisReply(zrep, 0), tbl, DateTime.GetCurrentUnixMilliseconds() - t0);
-            }
-            RedisReply grep = await this.redisClient!.CommandAsync("GET", key);
-            DbResult gtbl = new DbResult();
-            gtbl.SetColumnCount(4);
-            gtbl.AddColumnName("Key");
-            gtbl.AddColumnName("Type");
-            gtbl.AddColumnName("TTL");
-            gtbl.AddColumnName("Value");
-            List<string> grow = new List<string>();
-            grow.Add(key);
-            grow.Add(ktype);
-            grow.Add(ttlText);
-            grow.Add(grep != null && !grep.IsNil() ? grep.AsString() : "(nil)");
-            gtbl.AddRow(grow);
-            return QueryOutcome.Redis("GET " + key, DbSession.FormatRedisReply(grep, 0), gtbl,
-                DateTime.GetCurrentUnixMilliseconds() - t0);
-        } catch (Exception ex) {
-            return QueryOutcome.Fail("INSPECT " + key, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
-        }
-    }
-
-    async QueryOutcome RunRedisCommandAsync(string cmd, long t0) {
-        List<string> args = DbSession.TokenizeRedisCommand(cmd);
-        if (args.Count == 0) {
-            return QueryOutcome.Fail(cmd, "空 Redis 命令", 0L);
-        }
-        if (this.profile.readOnly && !DbSession.IsReadOnlyRedisCmd(args[0])) {
-            return QueryOutcome.Fail(cmd, "当前 Redis 连接为只读模式，已拦截写命令: " + args[0],
-                DateTime.GetCurrentUnixMilliseconds() - t0);
-        }
-        try {
-            RedisReply reply = await this.redisClient!.CommandAsync(args);
-            long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
-            if (reply != null && reply.IsError()) {
-                return QueryOutcome.Fail(cmd, reply.AsString(), dt);
-            }
-            string formatted = DbSession.FormatRedisReply(reply, 0);
-            DbResult asTable = DbSession.RedisReplyToTable(args[0], reply);
-            return QueryOutcome.Redis(cmd, formatted, asTable, dt);
-        } catch (Exception ex) {
-            long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
-            return QueryOutcome.Fail(cmd, ex.Message, dtErr);
-        }
-    }
-
     public static bool ExpectsResultSet(string sql) {
         string head = DbSession.FirstKeywordUpper(sql);
         return head == "SELECT" || head == "WITH" || head == "SHOW"
@@ -415,17 +318,6 @@ public partial class DbSession {
         string head = DbSession.FirstKeywordUpper(sql);
         return head == "SELECT" || head == "SHOW" || head == "DESCRIBE"
             || head == "DESC" || head == "EXPLAIN" || head == "PRAGMA" || head == "VALUES";
-    }
-
-    public static bool IsReadOnlyRedisCmd(string cmd) {
-        string u = cmd.ToUpper();
-        return u == "PING" || u == "ECHO" || u == "INFO" || u == "DBSIZE"
-            || u == "GET" || u == "MGET" || u == "EXISTS" || u == "TYPE"
-            || u == "TTL" || u == "PTTL" || u == "STRLEN" || u == "SCAN"
-            || u == "KEYS" || u == "HGET" || u == "HGETALL" || u == "HKEYS"
-            || u == "HVALS" || u == "HLEN" || u == "LRANGE" || u == "LLEN"
-            || u == "SMEMBERS" || u == "SCARD" || u == "ZRANGE" || u == "ZCARD"
-            || u == "ZSCORE" || u == "CLIENT" || u == "CONFIG" || u == "MEMORY";
     }
 
     public static string FirstKeywordUpper(string sql) {
@@ -456,114 +348,5 @@ public partial class DbSession {
         }
         if (i <= start) { return ""; }
         return sql.Substring(start, i - start).ToUpper();
-    }
-
-    public static List<string> TokenizeRedisCommand(string line) {
-        List<string> args = new List<string>();
-        if (line == null) { return args; }
-        int n = line.Length;
-        int i = 0;
-        while (i < n) {
-            while (i < n && (line[i] & 255) <= 32) { i = i + 1; }
-            if (i >= n) { break; }
-            int c = line[i] & 255;
-            if (c == 34 || c == 39) {
-                int quote = c;
-                i = i + 1;
-                StringBuilder sb = new StringBuilder();
-                int chunkStart = i;
-                while (i < n) {
-                    int ch = line[i] & 255;
-                    if (ch == 92 && i + 1 < n) {
-                        if (i > chunkStart) {
-                            sb.Append(line.Substring(chunkStart, i - chunkStart));
-                        }
-                        chunkStart = i + 1;
-                        i = i + 2;
-                        continue;
-                    }
-                    if (ch == quote) {
-                        if (i > chunkStart) {
-                            sb.Append(line.Substring(chunkStart, i - chunkStart));
-                        }
-                        i = i + 1;
-                        chunkStart = i;
-                        break;
-                    }
-                    i = i + 1;
-                }
-                if (i > chunkStart && chunkStart < n) {
-                    sb.Append(line.Substring(chunkStart, i - chunkStart));
-                }
-                args.Add(sb.ToString());
-            } else {
-                int start = i;
-                while (i < n && (line[i] & 255) > 32) { i = i + 1; }
-                args.Add(line.Substring(start, i - start));
-            }
-        }
-        return args;
-    }
-
-    public static string FormatRedisReply(RedisReply r, int depth) {
-        if (r == null || r.IsNil()) { return "(nil)"; }
-        if (r.kind == RedisReply.INT) { return "(integer) " + Convert.ToString(r.integer64); }
-        if (r.kind == RedisReply.STR) { return r.AsString(); }
-        if (r.kind == RedisReply.BULK) { return "\"" + r.AsString() + "\""; }
-        if (r.kind == RedisReply.ERROR) { return "(error) " + r.AsString(); }
-        if (r.kind == RedisReply.ARRAY) {
-            int n = r.Count();
-            if (n == 0) { return "(empty array)"; }
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < n; i = i + 1) {
-                if (i > 0) { sb.Append("\n"); }
-                for (int d = 0; d < depth; d = d + 1) { sb.Append("  "); }
-                sb.Append(Convert.ToString(i + 1));
-                sb.Append(") ");
-                sb.Append(DbSession.FormatRedisReply(r.At(i), depth + 1));
-            }
-            return sb.ToString();
-        }
-        return "";
-    }
-
-    static DbResult RedisReplyToTable(string cmdName, RedisReply r) {
-        DbResult res = new DbResult();
-        if (r == null) { return res; }
-        string u = cmdName.ToUpper();
-        if (r.kind == RedisReply.ARRAY && (u == "HGETALL" || u == "CONFIG")) {
-            res.SetColumnCount(2);
-            res.AddColumnName("Field / Member");
-            res.AddColumnName("Value / Score");
-            int n = r.Count();
-            for (int i = 0; i + 1 < n; i = i + 2) {
-                List<string> row = new List<string>();
-                row.Add(r.At(i).AsString());
-                row.Add(r.At(i + 1).AsString());
-                res.AddRow(row);
-            }
-            return res;
-        }
-        if (r.kind == RedisReply.ARRAY) {
-            res.SetColumnCount(2);
-            res.AddColumnName("#");
-            res.AddColumnName("Value");
-            int n = r.Count();
-            for (int i = 0; i < n; i = i + 1) {
-                List<string> row = new List<string>();
-                row.Add(Convert.ToString(i + 1));
-                row.Add(DbSession.FormatRedisReply(r.At(i), 0));
-                res.AddRow(row);
-            }
-            return res;
-        }
-        res.SetColumnCount(2);
-        res.AddColumnName("Command");
-        res.AddColumnName("Reply");
-        List<string> single = new List<string>();
-        single.Add(cmdName.ToUpper());
-        single.Add(DbSession.FormatRedisReply(r, 0));
-        res.AddRow(single);
-        return res;
     }
 }

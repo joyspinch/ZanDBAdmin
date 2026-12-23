@@ -8,12 +8,13 @@ using Zan.Gui.Widget;
 namespace ZanDBAdmin;
 
 // Redis 可视化新建键值与过期时间 (TTL) 管理器：
-// 支持 String / Hash / List / Set / ZSet 五大核心数据结构的可视化录入，以及对已有 Key 一键修改 EXPIRE / PERSIST。
+// 支持指定目标逻辑库 (db0..dbN) 对 String / Hash / List / Set / ZSet 五大核心数据结构可视化录入，以及修改 EXPIRE / PERSIST。
 [ThreadSafe]
 public class RedisKeyDialog {
     App app;
     WorkbenchTaskQueue workQueue;
     DbSession session;
+    int targetDbIndex;
     Action<string> onSaved;
 
     Modal? modal = null;
@@ -30,11 +31,17 @@ public class RedisKeyDialog {
         this.app = app;
         this.workQueue = workQueue;
         this.session = session;
+        this.targetDbIndex = (session != null && session.profile.redisDb >= 0) ? session.profile.redisDb : 0;
         this.onSaved = onSaved;
     }
 
+    public RedisKeyDialog WithTargetDb(int dbIndex) {
+        this.targetDbIndex = dbIndex >= 0 ? dbIndex : 0;
+        return this;
+    }
+
     public void OpenCreateKey() {
-        this.modal = new Modal("新建 Redis Key · db" + Convert.ToString(this.session != null ? this.session.profile.redisDb : 0));
+        this.modal = new Modal("新建 Redis Key · db" + Convert.ToString(this.targetDbIndex));
         this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
@@ -76,7 +83,7 @@ public class RedisKeyDialog {
         this.valueInput!.AddClass("db-editor");
         body.Add(this.valueInput);
 
-        this.statusLabel = new Label("将按所选 Redis 类型执行原生写入命令并可选设置 EXPIRE。");
+        this.statusLabel = new Label("将写入逻辑库 db" + Convert.ToString(this.targetDbIndex) + " 并可选设置 EXPIRE。");
         this.statusLabel!.AddClass("db-muted");
         body.Add(this.statusLabel);
 
@@ -96,7 +103,7 @@ public class RedisKeyDialog {
     }
 
     public void OpenEditTtl(string existingKey) {
-        this.modal = new Modal("设置过期时间 (TTL) · " + existingKey);
+        this.modal = new Modal("设置过期时间 (TTL) · db" + Convert.ToString(this.targetDbIndex) + " · " + existingKey);
         this.modal!.Actions(new List<Control>());
 
         Panel body = Panel.Column();
@@ -121,7 +128,7 @@ public class RedisKeyDialog {
         this.AddTtlPreset(presets, "永不过期", "-1");
         body.Add(presets);
 
-        this.statusLabel = new Label("设置正整数将执行 EXPIRE，设置 -1 将执行 PERSIST 移除过期时间。");
+        this.statusLabel = new Label("设置正整数将在 db" + Convert.ToString(this.targetDbIndex) + " 执行 EXPIRE，设置 -1 执行 PERSIST。");
         this.statusLabel!.AddClass("db-muted");
         this.statusLabel!.wrap = true;
         body.Add(this.statusLabel);
@@ -202,8 +209,9 @@ public class RedisKeyDialog {
             try { ttlSec = Convert.ToInt(rawTtl); } catch (Exception e) { ttlSec = -1; }
         }
 
+        int dbIdx = this.targetDbIndex;
         this.saveBtn!.Disabled.Set(true);
-        this.statusLabel!.Text = "正在写入 Redis Key...";
+        this.statusLabel!.Text = "正在写入 db" + Convert.ToString(dbIdx) + " ...";
         this.app.RequestRedraw();
 
         DbSession sess = this.session;
@@ -221,7 +229,7 @@ public class RedisKeyDialog {
             } else {
                 cmd.Add("ZADD"); cmd.Add(key); cmd.Add(extra); cmd.Add(val);
             }
-            RedisReply? rep = sess.ExecRedisArgsSync(cmd);
+            RedisReply? rep = sess.ExecRedisInDbSync(dbIdx, cmd);
             if (rep != null && rep.IsError()) {
                 errMsg = rep.AsString();
                 return;
@@ -231,7 +239,7 @@ public class RedisKeyDialog {
                 expCmd.Add("EXPIRE");
                 expCmd.Add(key);
                 expCmd.Add(Convert.ToString(ttlSec));
-                sess.ExecRedisArgsSync(expCmd);
+                sess.ExecRedisInDbSync(dbIdx, expCmd);
             }
             SchemaIntrospector.RefreshCatalogSync(sess);
         }, (Exception ex) => {
@@ -256,6 +264,7 @@ public class RedisKeyDialog {
         int ttlSec = -1;
         try { ttlSec = Convert.ToInt(this.ttlInput!.GetText().Trim()); } catch (Exception e) { ttlSec = -1; }
 
+        int dbIdx = this.targetDbIndex;
         this.saveBtn!.Disabled.Set(true);
         DbSession sess = this.session;
         string errMsg = "";
@@ -266,7 +275,7 @@ public class RedisKeyDialog {
             } else {
                 cmd.Add("PERSIST"); cmd.Add(key);
             }
-            RedisReply? rep = sess.ExecRedisArgsSync(cmd);
+            RedisReply? rep = sess.ExecRedisInDbSync(dbIdx, cmd);
             if (rep != null && rep.IsError()) { errMsg = rep.AsString(); }
         }, (Exception ex) => {
             this.saveBtn!.Disabled.Set(false);

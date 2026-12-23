@@ -438,7 +438,7 @@ public partial class MainWindow {
             int tblCnt = cat != null ? cat.tables.Count : 0;
             int vwCnt = cat != null ? cat.views.Count : 0;
             string objText = EngineKind.IsRedis(target.engine)
-                ? ("Keys: " + Convert.ToString(tblCnt))
+                ? (Convert.ToString(cat != null ? cat.redisDatabaseCount : 16) + " 库 · Keys: " + MainWindow.FormatCompactKeyCount(cat != null ? cat.redisTotalKeys : 0L))
                 : (Convert.ToString(tblCnt) + " 表 · " + Convert.ToString(vwCnt) + " 视图");
             this.serverInfoLabel!.Text = "[" + MainWindow.NormalizeGroupName(target.groupName) + "] " + ver + " · " + objText;
             this.RefreshDatabaseSelector(sess);
@@ -492,11 +492,22 @@ public partial class MainWindow {
                     this.SetStatus("切换库失败: " + (ex != null ? ex.Message : sessSnap.lastError));
                     this.RefreshDatabaseSelector(sessSnap);
                 } else {
-                    this.CloseBrowseTabsForConnection(sessSnap.profile.id);
-                    this.SyncActiveSessionHeader();
-                    this.SetStatus("已切换到库 " + targetDb + " · 对象 " + Convert.ToString(sessSnap.catalog.tables.Count) + " 个");
-                    this.RebuildObjectTree();
-                    this.RefreshCompletions();
+                    if (EngineKind.IsRedis(sessSnap.profile.engine)) {
+                        this.SyncActiveSessionHeader();
+                        this.RebuildObjectTree();
+                        int rdbIdx = DbSession.ParseRedisDbIndex(targetDb);
+                        if (this.currentWorkspaceTab == 0) {
+                            this.OpenOrActivateRedisDbTab(sessSnap.profile.id, rdbIdx);
+                        } else {
+                            this.SetStatus("已切换默认 Redis 逻辑库 -> " + targetDb);
+                        }
+                    } else {
+                        this.CloseBrowseTabsForConnection(sessSnap.profile.id);
+                        this.SyncActiveSessionHeader();
+                        this.SetStatus("已切换到库 " + targetDb + " · 对象 " + Convert.ToString(sessSnap.catalog.tables.Count) + " 个");
+                        this.RebuildObjectTree();
+                        this.RefreshCompletions();
+                    }
                 }
                 this.app!.RequestRedraw();
             });
@@ -550,9 +561,15 @@ public partial class MainWindow {
             this.BindCurrentQueryTabIfUnbound(profile);
             this.SyncActiveSessionHeader();
             this.RebuildQueryTabOptions();
-            this.SetStatus("已连接 " + MainWindow.CleanProfileDisplayName(profile) + " · 表 "
-                + Convert.ToString(opened.catalog.tables.Count) + " / 视图 "
-                + Convert.ToString(opened.catalog.views.Count));
+            if (EngineKind.IsRedis(profile.engine)) {
+                this.SetStatus("已连接 " + MainWindow.CleanProfileDisplayName(profile) + " · 逻辑库 "
+                    + Convert.ToString(opened.catalog.redisDatabaseCount) + " 个 · 总 Keys "
+                    + MainWindow.FormatCompactKeyCount(opened.catalog.redisTotalKeys));
+            } else {
+                this.SetStatus("已连接 " + MainWindow.CleanProfileDisplayName(profile) + " · 表 "
+                    + Convert.ToString(opened.catalog.tables.Count) + " / 视图 "
+                    + Convert.ToString(opened.catalog.views.Count));
+            }
             this.RebuildObjectTree();
             this.RefreshMigrateSessionOptions();
             this.UpdateEditorDefaultHint();

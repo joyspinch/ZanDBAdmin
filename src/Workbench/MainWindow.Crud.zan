@@ -26,6 +26,10 @@ public partial class MainWindow {
     }
 
     public void EnterInspectorInsertMode(int templateRow) {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.OpenCreateRedisKeyForActiveTab();
+            return;
+        }
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || this.activeTableName.Length == 0) {
             Toast.Show(this.app, "请先选择一张数据表");
@@ -138,6 +142,10 @@ public partial class MainWindow {
     }
 
     void SelectBrowseRowForInspector(int rowIdx) {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.PopulateRedisInspectorForRow(rowIdx);
+            return;
+        }
         this.inspectorInsertMode = false;
         if (this.btnInspCancel != null) { this.btnInspCancel!.SetShown(false); }
         if (this.btnInspSave != null) { this.btnInspSave!.SetText("暂存修改"); }
@@ -288,6 +296,10 @@ public partial class MainWindow {
     }
 
     void SaveInspectorRowChanges() {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.SaveRedisInspectorChanges();
+            return;
+        }
         DbSession? sess = this.ActiveSession();
         if (sess == null || !sess.IsConnected() || this.inspColNames.Count == 0) {
             return;
@@ -339,6 +351,10 @@ public partial class MainWindow {
     }
 
     void OpenActiveTableInNewQuery() {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.OpenActiveRedisBrowseInQuery();
+            return;
+        }
         DbSession? sess = this.ActiveSession();
         if (sess == null || this.activeTableName.Length == 0) {
             this.SetStatus("请先在左侧选择一张表");
@@ -392,6 +408,10 @@ public partial class MainWindow {
     }
 
     public void StartQuickAddRow() {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.OpenCreateRedisKeyForActiveTab();
+            return;
+        }
         if (this.inspectorOpen) {
             this.EnterInspectorInsertMode(-1);
         } else {
@@ -552,6 +572,10 @@ public partial class MainWindow {
     }
 
     void OpenEditSelectedRowDialog() {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.OpenEditSelectedRedisTtl();
+            return;
+        }
         int rowIdx = this.ResolvePrimarySelectedBrowseRow();
         if (rowIdx < 0) {
             this.SetStatus("请先在表格中勾选或点击选中要编辑的行");
@@ -574,6 +598,10 @@ public partial class MainWindow {
     }
 
     void PromptDeleteSelectedRows() {
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.PromptDeleteSelectedRedisKeys();
+            return;
+        }
         List<int> selRows = this.ResolveSelectedBrowseRows();
         if (selRows.Count == 0 || this.lastBrowseResult == null) {
             Toast.Show(this.app, "请先在表格中勾选或选中要删除的行");

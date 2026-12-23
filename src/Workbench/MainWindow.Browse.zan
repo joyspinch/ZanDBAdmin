@@ -580,7 +580,7 @@ public partial class MainWindow {
         for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
             BrowseTabModel bt = this.browseTabs[i];
             TabItem ti = new TabItem(bt.TabTitle(), true);
-            ti.Header(new IconView(bt.isView ? "eye" : "table", 14));
+            ti.Header(new IconView(bt.isRedisDb ? "database" : (bt.isView ? "eye" : "table"), 14));
             items.Add(ti);
         }
         int safeActive = this.activeBrowseTabIdx >= 0 && this.activeBrowseTabIdx < items.Count ? this.activeBrowseTabIdx : 0;
@@ -735,10 +735,18 @@ public partial class MainWindow {
         this.selectedBrowseRow = tab.selectedRow;
         this.browseSortDesc = tab.sortDesc;
         this.inlineColFilterOpen = tab.inlineColFilterOpen;
-        this.structTitle!.Text = (tab.isView ? "视图 · " : "数据表 · ") + tab.tableName
-            + (tab.connName.Length > 0 ? (" @" + BrowseTabModel.ShortConnTag(tab.connName)) : "");
         this.SyncBrowseEmptyState();
         this.SyncColFilterToggleUi();
+        if (tab.isRedisDb) {
+            this.ApplyActiveRedisBrowseTabToView(tab, forceReloadFromDb);
+            return;
+        }
+        this.SyncRedisFooterButtonsUi(false);
+        if (this.browseSortColSelect != null) {
+            this.browseSortColSelect!.SetShown(true);
+        }
+        this.structTitle!.Text = (tab.isView ? "视图 · " : "数据表 · ") + tab.tableName
+            + (tab.connName.Length > 0 ? (" @" + BrowseTabModel.ShortConnTag(tab.connName)) : "");
 
         DbSession? sess = this.ActiveSession();
         TableMeta? meta = (sess != null && sess.catalog != null) ? sess.catalog.FindObject(tab.tableName) : tab.tableMeta;
@@ -842,9 +850,14 @@ public partial class MainWindow {
             return;
         }
         if (EngineKind.IsRedis(sess.profile.engine)) {
-            if (sess.catalog.tables.Count > 0) {
-                this.InspectRedisKeyInWorkspace(sess.profile.id, sess.catalog.tables[0].name);
+            int pickDb = sess.profile.redisDb >= 0 ? sess.profile.redisDb : 0;
+            for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+                if (sess.catalog.tables[i].rowCountEstimate > 0L) {
+                    pickDb = DbSession.ParseRedisDbIndex(sess.catalog.tables[i].name);
+                    break;
+                }
             }
+            this.OpenOrActivateRedisDbTab(sess.profile.id, pickDb);
             return;
         }
         if (sess.catalog.tables.Count > 0) {
@@ -878,6 +891,13 @@ public partial class MainWindow {
 
     void OnFilterSelectorChanged() {
         if (this.suppressFilterUi) { return; }
+        if (this.IsCurrentBrowseTabRedis()) {
+            this.SyncRedisFilterHint(this.filterColSelect!.SelectedIndex);
+            this.whereInput!.Focus();
+            this.SaveCurrentBrowseTabUiState();
+            this.app!.RequestRedraw();
+            return;
+        }
         int colIdx = this.filterColSelect!.SelectedIndex;
         bool isRaw = colIdx <= 0 || colIdx >= this.filterColNames.Count;
         this.filterOpSelect!.SetShown(!isRaw);
@@ -1010,6 +1030,21 @@ public partial class MainWindow {
 
     void ResetBrowseFilter() {
         this.RunWithBrowseTabDraftGuard(this.CurrentBrowseTab(), "重置筛选", null, () => {
+            if (this.IsCurrentBrowseTabRedis()) {
+                BrowseTabModel? rbt = this.CurrentBrowseTab();
+                if (rbt != null) { rbt.ResetRedisCursors(); }
+                this.suppressFilterUi = true;
+                this.filterColSelect!.SetIndex(0);
+                this.whereInput!.Disabled.Set(false);
+                this.whereInput!.SetText("");
+                this.SyncRedisFilterHint(0);
+                this.suppressFilterUi = false;
+                this.browsePage = 0;
+                this.SyncPagerPage(1);
+                this.SaveCurrentBrowseTabUiState();
+                this.LoadActiveTableRows();
+                return;
+            }
             this.suppressFilterUi = true;
             this.filterColSelect!.SetIndex(0);
             this.filterOpSelect!.SetIndex(0);
