@@ -1,0 +1,517 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using Zan.Data;
+using Zan.Data.Redis;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+
+namespace ZanDBAdmin;
+
+[ThreadSafe]
+class KeepAliveProbeState {
+    object mu = new object();
+    int comPingCount = 0;
+    int mysqlAccepted = 0;
+    int redisAccepted = 0;
+    int redisPingCount = 0;
+    int redisLastSelectedDb = 0;
+
+    public void AddComPing() { lock (this.mu) { this.comPingCount = this.comPingCount + 1; } }
+    public int ComPingCount() { lock (this.mu) { return this.comPingCount; } }
+    public void AddMysqlAccept() { lock (this.mu) { this.mysqlAccepted = this.mysqlAccepted + 1; } }
+    public int MysqlAccepted() { lock (this.mu) { return this.mysqlAccepted; } }
+    public void AddRedisAccept() { lock (this.mu) { this.redisAccepted = this.redisAccepted + 1; } }
+    public int RedisAccepted() { lock (this.mu) { return this.redisAccepted; } }
+    public void AddRedisPing() { lock (this.mu) { this.redisPingCount = this.redisPingCount + 1; } }
+    public int RedisPingCount() { lock (this.mu) { return this.redisPingCount; } }
+    public void SetRedisDb(int db) { lock (this.mu) { this.redisLastSelectedDb = db; } }
+    public int RedisLastDb() { lock (this.mu) { return this.redisLastSelectedDb; } }
+}
+
+// 连接保活（COM_PING / Redis PING / SELECT 1）与空闲服务端断连（wait_timeout / NAT 超时）透明自愈回归验证套件。
+public class SmokeKeepAliveVerify {
+    public static async bool RunAllAsync() {
+        if (!SmokeKeepAliveVerify.VerifyProfilePersistenceAndErrorClassifier()) {
+            return false;
+        }
+        if (SmokeKeepAliveVerify.CanBindLoopback()) {
+            if (!(await SmokeKeepAliveVerify.VerifyMySqlKeepAliveAndIdleDropReconnectAsync())) {
+                return false;
+            }
+            if (!(await SmokeKeepAliveVerify.VerifyRedisKeepAliveAndMultiDbReconnectAsync())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool CanBindLoopback() {
+        Socket.Initialize();
+        nint probe = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(probe)) { return false; }
+        Socket.SetReuseAddr(probe);
+        bool ok = (Socket.Bind(probe, "127.0.0.1", 0) == 0 && Socket.Listen(probe, 1) == 0);
+        Socket.Close(probe);
+        return ok;
+    }
+
+    static bool VerifyProfilePersistenceAndErrorClassifier() {
+        ConnectionProfile p0 = new ConnectionProfile();
+        if (p0.keepAliveSec != 60) {
+            Console.WriteLine("FAIL: default ConnectionProfile.keepAliveSec expected 60");
+            return false;
+        }
+        string tmpDir = "/tmp/zandbadmin_ka_store_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        ConnectionStore st = new ConnectionStore(tmpDir);
+        ConnectionProfile p30 = new ConnectionProfile();
+        p30.id = "ka-30";
+        p30.name = "CloudSLB";
+        p30.engine = EngineKind.MySQL;
+        p30.keepAliveSec = 30;
+        ConnectionProfile pOff = new ConnectionProfile();
+        pOff.id = "ka-off";
+        pOff.name = "NoHeartbeat";
+        pOff.engine = EngineKind.PostgreSQL;
+        pOff.keepAliveSec = 0;
+        st.SaveConnections(new List<ConnectionProfile>{ p30, pOff });
+        List<ConnectionProfile> loaded = st.LoadConnections();
+        try {
+            if (File.Exists(st.connectionsPath)) { File.Delete(st.connectionsPath); }
+            if (Directory.Exists(tmpDir)) { Directory.Delete(tmpDir); }
+        } catch (Exception) { }
+        if (loaded.Count != 2 || loaded[0].keepAliveSec != 30 || loaded[1].keepAliveSec != 0) {
+            Console.WriteLine("FAIL: ConnectionStore keepAliveSec JSON persistence round-trip failed");
+            return false;
+        }
+        if (ConnectionDialog.KeepAliveSecFromOptionIndex(ConnectionDialog.KeepAliveOptionIndex(30)) != 30
+            || ConnectionDialog.KeepAliveSecFromOptionIndex(ConnectionDialog.KeepAliveOptionIndex(60)) != 60
+            || ConnectionDialog.KeepAliveSecFromOptionIndex(ConnectionDialog.KeepAliveOptionIndex(120)) != 120
+            || ConnectionDialog.KeepAliveSecFromOptionIndex(ConnectionDialog.KeepAliveOptionIndex(300)) != 300
+            || ConnectionDialog.KeepAliveSecFromOptionIndex(ConnectionDialog.KeepAliveOptionIndex(0)) != 0) {
+            Console.WriteLine("FAIL: ConnectionDialog keepAlive option index round-trip mismatch");
+            return false;
+        }
+        if (!DbSession.IsTransientDisconnectError("truncated MySQL packet header")
+            || !DbSession.IsTransientDisconnectError("MySQL connection closed by server")
+            || !DbSession.IsTransientDisconnectError("protocol error: truncated RESP reply")
+            || DbSession.IsTransientDisconnectError("err 1064: You have an error in your SQL syntax")) {
+            Console.WriteLine("FAIL: DbSession.IsTransientDisconnectError classification mismatch");
+            return false;
+        }
+        return true;
+    }
+
+    static byte[] WrapPkt(byte[] body, int len, int seq) {
+        byte[] pkt = new byte[len + 4];
+        pkt[0] = (byte)(len & 255);
+        pkt[1] = (byte)((len >> 8) & 255);
+        pkt[2] = (byte)((len >> 16) & 255);
+        pkt[3] = (byte)(seq & 255);
+        if (len > 0) { Buffer.BlockCopy(body, 0, pkt, 4, len); }
+        return pkt;
+    }
+
+    static byte[] BuildHandshake() {
+        string ver = "8.0.36";
+        string plugin = "caching_sha2_password";
+        int caps = 1 | 2 | 4 | 8 | 512 | 8192 | 32768 | 524288;
+        TlsByteWriter b = new TlsByteWriter();
+        b.WriteU8(10);
+        for (int i = 0; i < ver.Length; i = i + 1) { b.WriteU8(ver[i] & 255); }
+        b.WriteU8(0);
+        b.WriteU8(77); b.WriteU8(0); b.WriteU8(0); b.WriteU8(0);
+        for (int i = 0; i < 8; i = i + 1) { b.WriteU8(0x21 + i); }
+        b.WriteU8(0);
+        b.WriteU8(caps & 255);
+        b.WriteU8((caps >> 8) & 255);
+        b.WriteU8(45);
+        b.WriteU8(2); b.WriteU8(0);
+        b.WriteU8((caps >> 16) & 255);
+        b.WriteU8((caps >> 24) & 255);
+        b.WriteU8(21);
+        for (int r = 0; r < 10; r = r + 1) { b.WriteU8(0); }
+        for (int j = 0; j < 12; j = j + 1) { b.WriteU8(0x41 + j); }
+        b.WriteU8(0);
+        for (int k = 0; k < plugin.Length; k = k + 1) { b.WriteU8(plugin[k] & 255); }
+        b.WriteU8(0);
+        byte[] raw = b.ToArray();
+        return SmokeKeepAliveVerify.WrapPkt(raw, raw.Length, 0);
+    }
+
+    static async int ReadExactAsync(nint sock, byte[] buf, int need) {
+        int got = 0;
+        byte[] tmp = new byte[1024];
+        while (got < need) {
+            int want = need - got;
+            if (want > tmp.Length) { want = tmp.Length; }
+            int n = await Socket.RecvBytesAsync(sock, tmp, want, 4000);
+            if (n <= 0) { return got; }
+            Buffer.BlockCopy(tmp, 0, buf, got, n);
+            got = got + n;
+        }
+        return got;
+    }
+
+    static async bool SendScalarTextResultAsync(nint cli, string colName, string val) {
+        byte[] colCnt = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 1 }, 1, 1);
+        TlsByteWriter cd = new TlsByteWriter();
+        cd.WriteU8(3); cd.WriteU8(100); cd.WriteU8(101); cd.WriteU8(102); // "def"
+        cd.WriteU8(0); cd.WriteU8(0); cd.WriteU8(0);
+        cd.WriteU8(colName.Length);
+        for (int i = 0; i < colName.Length; i = i + 1) { cd.WriteU8(colName[i] & 255); }
+        cd.WriteU8(0);
+        cd.WriteU8(12);
+        cd.WriteU8(45); cd.WriteU8(0);
+        cd.WriteU8(64); cd.WriteU8(0); cd.WriteU8(0); cd.WriteU8(0);
+        cd.WriteU8(253);
+        cd.WriteU8(0); cd.WriteU8(0);
+        cd.WriteU8(0);
+        cd.WriteU8(0); cd.WriteU8(0);
+        byte[] cdRaw = cd.ToArray();
+        byte[] colDef = SmokeKeepAliveVerify.WrapPkt(cdRaw, cdRaw.Length, 2);
+        byte[] colEof = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 254, 0, 0, 2, 0 }, 5, 3);
+
+        byte[] rowRaw = new byte[1 + val.Length];
+        rowRaw[0] = (byte)(val.Length & 255);
+        for (int i = 0; i < val.Length; i = i + 1) { rowRaw[1 + i] = (byte)(val[i] & 255); }
+        byte[] rowPkt = SmokeKeepAliveVerify.WrapPkt(rowRaw, rowRaw.Length, 4);
+        byte[] rowEof = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 254, 0, 0, 2, 0 }, 5, 5);
+
+        await Socket.SendAsync(cli, colCnt, colCnt.Length);
+        await Socket.SendAsync(cli, colDef, colDef.Length);
+        await Socket.SendAsync(cli, colEof, colEof.Length);
+        await Socket.SendAsync(cli, rowPkt, rowPkt.Length);
+        await Socket.SendAsync(cli, rowEof, rowEof.Length);
+        return true;
+    }
+
+    static async bool CompleteMockMysqlHandshakeAsync(nint cli) {
+        byte[] hs = SmokeKeepAliveVerify.BuildHandshake();
+        await Socket.SendAsync(cli, hs, hs.Length);
+        byte[] hdr = new byte[4];
+        if (await SmokeKeepAliveVerify.ReadExactAsync(cli, hdr, 4) != 4) { return false; }
+        int plen = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+        byte[] body = new byte[plen + 1];
+        if (await SmokeKeepAliveVerify.ReadExactAsync(cli, body, plen) != plen) { return false; }
+        byte[] fastOk = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 1, 3 }, 2, 2);
+        byte[] finalOk = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 3);
+        await Socket.SendAsync(cli, fastOk, fastOk.Length);
+        await Socket.SendAsync(cli, finalOk, finalOk.Length);
+        return true;
+    }
+
+    // 真实 TCP 模拟：
+    // 1. 建立连接 #1 -> 触发 KeepAliveTickAsync 发送原生 COM_PING (0x0e) -> 服务端返回 OK；
+    // 2. 服务端主动关闭连接 #1（模拟 wait_timeout / 云网关空闲踢人） -> 客户端首次执行 SQL 时不报错、不丢失会话，
+    //    透明建立连接 #2、自动恢复 USE active_db 并立即返回正确查询结果！
+    static async bool VerifyMySqlKeepAliveAndIdleDropReconnectAsync() {
+        nint srv = Socket.CreateTcp();
+        Socket.SetReuseAddr(srv);
+        if (Socket.Bind(srv, "127.0.0.1", 0) != 0 || Socket.Listen(srv, 8) != 0) {
+            Socket.Close(srv);
+            Console.WriteLine("FAIL: failed to bind mock MySQL keepalive server");
+            return false;
+        }
+        Socket.SetNonBlocking(srv);
+        int port = Socket.LocalPort(srv);
+        KeepAliveProbeState st = new KeepAliveProbeState();
+
+        Task srvTask = Task.Run(async () => {
+            // 连接 #1：处理一次 COM_PING (0x0e) 后主动断开套接字，模拟服务端 wait_timeout 空闲回收
+            nint c1 = await Socket.AcceptAsync(srv);
+            if (Socket.IsValidHandle(c1)) {
+                st.AddMysqlAccept();
+                Socket.SetNonBlocking(c1);
+                if (await SmokeKeepAliveVerify.CompleteMockMysqlHandshakeAsync(c1)) {
+                    byte[] hdr = new byte[4];
+                    if (await SmokeKeepAliveVerify.ReadExactAsync(c1, hdr, 4) == 4) {
+                        int len = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                        byte[] pay = new byte[len + 1];
+                        if (await SmokeKeepAliveVerify.ReadExactAsync(c1, pay, len) == len && (pay[0] & 255) == 14) {
+                            st.AddComPing();
+                            byte[] okPkt = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 1);
+                            await Socket.SendAsync(c1, okPkt, okPkt.Length);
+                        }
+                    }
+                }
+                Socket.Close(c1);
+            }
+
+            // 连接 #2：接住客户端断线后的透明自动重连，验证 USE active_db 还原与首次查询零失败返回
+            nint c2 = await Socket.AcceptAsync(srv);
+            if (Socket.IsValidHandle(c2)) {
+                st.AddMysqlAccept();
+                Socket.SetNonBlocking(c2);
+                if (await SmokeKeepAliveVerify.CompleteMockMysqlHandshakeAsync(c2)) {
+                    string currentDb = "";
+                    byte[] hdr = new byte[4];
+                    while (await SmokeKeepAliveVerify.ReadExactAsync(c2, hdr, 4) == 4) {
+                        int len = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                        byte[] pay = new byte[len + 1];
+                        if (await SmokeKeepAliveVerify.ReadExactAsync(c2, pay, len) != len) { break; }
+                        int cmdByte = pay[0] & 255;
+                        if (cmdByte == 14) {
+                            st.AddComPing();
+                            byte[] okPkt = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 1);
+                            await Socket.SendAsync(c2, okPkt, okPkt.Length);
+                        } else if (cmdByte == 3) {
+                            string sql = pay.ToStr(1, len - 1).Trim();
+                            if (sql.ToUpper().StartsWith("USE ")) {
+                                currentDb = sql.Substring(4, sql.Length - 4).Replace("`", "").Trim();
+                                byte[] okUse = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 1);
+                                await Socket.SendAsync(c2, okUse, okUse.Length);
+                            } else {
+                                await SmokeKeepAliveVerify.SendScalarTextResultAsync(c2, "db", currentDb.Length > 0 ? currentDb : "recovered_ok");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Socket.Close(c2);
+            }
+
+            // 连接 #3（查询页签独立槽位首次建连后被服务端空闲断开） & 连接 #4（查询页签透明自动重连 + USE 还原）
+            for (int tabPass = 0; tabPass < 2; tabPass = tabPass + 1) {
+                nint ct = await Socket.AcceptAsync(srv);
+                if (!Socket.IsValidHandle(ct)) { break; }
+                st.AddMysqlAccept();
+                Socket.SetNonBlocking(ct);
+                if (await SmokeKeepAliveVerify.CompleteMockMysqlHandshakeAsync(ct)) {
+                    string tabDb = "";
+                    byte[] hdr = new byte[4];
+                    while (await SmokeKeepAliveVerify.ReadExactAsync(ct, hdr, 4) == 4) {
+                        int len = (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16);
+                        byte[] pay = new byte[len + 1];
+                        if (await SmokeKeepAliveVerify.ReadExactAsync(ct, pay, len) != len) { break; }
+                        int cmdByte = pay[0] & 255;
+                        if (cmdByte == 3) {
+                            string sql = pay.ToStr(1, len - 1).Trim();
+                            string uSql = sql.ToUpper();
+                            if (uSql.StartsWith("USE ")) {
+                                tabDb = sql.Substring(4, sql.Length - 4).Replace("`", "").Trim();
+                                byte[] okUse = SmokeKeepAliveVerify.WrapPkt(new byte[]{ 0, 0, 0, 2, 0, 0, 0 }, 7, 1);
+                                await Socket.SendAsync(ct, okUse, okUse.Length);
+                            } else if (uSql.IndexOf("CONNECTION_ID", 0) >= 0) {
+                                await SmokeKeepAliveVerify.SendScalarTextResultAsync(ct, "id", "901");
+                                if (tabPass == 0) {
+                                    // 第 1 条查询页签连接在首次 SQL 执行后模拟 wait_timeout 断开
+                                }
+                            } else if (uSql.IndexOf("FIRST_TAB_Q", 0) >= 0) {
+                                await SmokeKeepAliveVerify.SendScalarTextResultAsync(ct, "v", tabDb + ":1");
+                                break;
+                            } else {
+                                await SmokeKeepAliveVerify.SendScalarTextResultAsync(ct, "v", tabDb + ":2");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Socket.Close(ct);
+            }
+        });
+
+        ConnectionProfile prof = new ConnectionProfile();
+        prof.id = "smoke-ka-mysql";
+        prof.name = "保活自愈MySQL";
+        prof.engine = EngineKind.MySQL;
+        prof.host = "127.0.0.1";
+        prof.port = port;
+        prof.user = "root";
+        prof.password = "ka_secret";
+        prof.keepAliveSec = 30;
+
+        DbSession sess = new DbSession(prof);
+        bool connected = await sess.ConnectAsync();
+        if (!connected || !sess.IsConnected()) {
+            sess.Close();
+            Socket.Close(srv);
+            Console.WriteLine("FAIL: mock MySQL keepalive initial connect failed: " + sess.lastError);
+            return false;
+        }
+        sess.catalog.currentDatabase = "orders_prod";
+
+        // 模拟连接空闲满 35 秒，触发定时保活心跳 -> 应发出原生 COM_PING (0x0e)
+        long fakeNow = sess.lastMainTouchMs + 35000L;
+        int pinged = await sess.KeepAliveTickAsync(fakeNow);
+        if (pinged < 1 || st.ComPingCount() < 1 || sess.keepAlivePingCount < 1L) {
+            sess.Close();
+            Socket.Close(srv);
+            Console.WriteLine("FAIL: MySQL KeepAliveTickAsync did not emit COM_PING");
+            return false;
+        }
+
+        // 此时服务端已主动关闭连接 #1（模拟 wait_timeout 踢掉空闲连接），验证主会话首次查询直接透明重连 + USE orders_prod + 返回结果！
+        QueryOutcome qOut = await sess.RunCommandAsync("SELECT DATABASE()");
+        // 验证独立查询页签槽位（QueryTabSlot）：首次查询后服务端踢掉连接 #3，第二次查询自动重连连接 #4 + USE orders_prod 零报错返回！
+        QueryOutcome tabOut1 = await sess.RunTabCommandAsync("qtab-1", "SELECT 'FIRST_TAB_Q'");
+        QueryOutcome tabOut2 = await sess.RunTabCommandAsync("qtab-1", "SELECT 'SECOND_TAB_Q'");
+        bool logicalAlive = sess.IsConnected();
+        long reconnCnt = sess.autoReconnectCount;
+        sess.Close();
+        await srvTask;
+        Socket.Close(srv);
+
+        if (!logicalAlive || !qOut.ok || qOut.result == null || qOut.result!.RowCount() != 1
+            || qOut.result!.GetString(0, 0) != "orders_prod"
+            || !tabOut1.ok || tabOut1.result!.GetString(0, 0) != "orders_prod:1"
+            || !tabOut2.ok || tabOut2.result!.GetString(0, 0) != "orders_prod:2"
+            || reconnCnt < 2L || st.MysqlAccepted() != 4) {
+            Console.WriteLine("FAIL: MySQL idle disconnect transparent auto-reconnect + USE context restore failed: err="
+                + qOut.error + " reconn=" + Convert.ToString(reconnCnt));
+            return false;
+        }
+        return true;
+    }
+
+    static List<string>? ParseResp(StringBuilder buf) {
+        string cur = buf.ToString();
+        if (cur.Length < 4 || (cur[0] & 255) != 42) { return null; }
+        int rn = cur.IndexOf("\r\n", 1);
+        if (rn < 0) { return null; }
+        int argc = Convert.ToInt(cur.Substring(1, rn - 1));
+        int pos = rn + 2;
+        List<string> args = new List<string>();
+        for (int i = 0; i < argc; i = i + 1) {
+            if (pos >= cur.Length || (cur[pos] & 255) != 36) { return null; }
+            int lrn = cur.IndexOf("\r\n", pos + 1);
+            if (lrn < 0) { return null; }
+            int blen = Convert.ToInt(cur.Substring(pos + 1, lrn - pos - 1));
+            int valStart = lrn + 2;
+            if (valStart + blen + 2 > cur.Length) { return null; }
+            args.Add(cur.Substring(valStart, blen));
+            pos = valStart + blen + 2;
+        }
+        string rem = pos < cur.Length ? cur.Substring(pos, cur.Length - pos) : "";
+        buf.Clear();
+        if (rem.Length > 0) { buf.Append(rem); }
+        return args;
+    }
+
+    // 真实 TCP 模拟 Redis 服务端 timeout 踢掉空闲连接后，客户端自动透明重连并还原 SELECT db3。
+    static async bool VerifyRedisKeepAliveAndMultiDbReconnectAsync() {
+        nint rsrv = Socket.CreateTcp();
+        Socket.SetReuseAddr(rsrv);
+        if (Socket.Bind(rsrv, "127.0.0.1", 0) != 0 || Socket.Listen(rsrv, 8) != 0) {
+            Socket.Close(rsrv);
+            Console.WriteLine("FAIL: failed to bind mock Redis keepalive server");
+            return false;
+        }
+        Socket.SetNonBlocking(rsrv);
+        int rPort = Socket.LocalPort(rsrv);
+        KeepAliveProbeState st = new KeepAliveProbeState();
+
+        Task rTask = Task.Run(async () => {
+            // 连接 #1：完成握手 PING + 保活 PING 后由服务端主动断开（模拟 redis.conf timeout 60）
+            nint c1 = await Socket.AcceptAsync(rsrv);
+            if (Socket.IsValidHandle(c1)) {
+                st.AddRedisAccept();
+                Socket.SetNonBlocking(c1);
+                StringBuilder inBuf = new StringBuilder();
+                byte[] rbuf = new byte[1024];
+                int pingsOnC1 = 0;
+                while (true) {
+                    List<string>? cmd = SmokeKeepAliveVerify.ParseResp(inBuf);
+                    if (cmd == null) {
+                        int n = await Socket.RecvBytesAsync(c1, rbuf, rbuf.Length, 4000);
+                        if (n <= 0) { break; }
+                        inBuf.Append(rbuf.ToStr(0, n));
+                        continue;
+                    }
+                    string op = cmd[0].ToUpper();
+                    if (op == "SELECT") {
+                        st.SetRedisDb(Convert.ToInt(cmd[1]));
+                        await Socket.SendStringAsync(c1, "+OK\r\n");
+                    } else if (op == "PING") {
+                        pingsOnC1 = pingsOnC1 + 1;
+                        st.AddRedisPing();
+                        await Socket.SendStringAsync(c1, "+PONG\r\n");
+                        if (pingsOnC1 >= 2) {
+                            break;
+                        }
+                    } else {
+                        await Socket.SendStringAsync(c1, "+OK\r\n");
+                    }
+                }
+                Socket.Close(c1);
+            }
+
+            // 连接 #2：接住透明重连，验证 SELECT 3 被自动还原且业务 GET 一次成功
+            nint c2 = await Socket.AcceptAsync(rsrv);
+            if (Socket.IsValidHandle(c2)) {
+                st.AddRedisAccept();
+                Socket.SetNonBlocking(c2);
+                StringBuilder inBuf2 = new StringBuilder();
+                byte[] rbuf2 = new byte[1024];
+                int curDb = 0;
+                while (true) {
+                    List<string>? cmd = SmokeKeepAliveVerify.ParseResp(inBuf2);
+                    if (cmd == null) {
+                        int n = await Socket.RecvBytesAsync(c2, rbuf2, rbuf2.Length, 4000);
+                        if (n <= 0) { break; }
+                        inBuf2.Append(rbuf2.ToStr(0, n));
+                        continue;
+                    }
+                    string op = cmd[0].ToUpper();
+                    if (op == "SELECT") {
+                        curDb = Convert.ToInt(cmd[1]);
+                        st.SetRedisDb(curDb);
+                        await Socket.SendStringAsync(c2, "+OK\r\n");
+                    } else if (op == "PING") {
+                        st.AddRedisPing();
+                        await Socket.SendStringAsync(c2, "+PONG\r\n");
+                    } else if (op == "GET") {
+                        string val = "db" + Convert.ToString(curDb) + ":alive";
+                        await Socket.SendStringAsync(c2, "$" + Convert.ToString(val.Length) + "\r\n" + val + "\r\n");
+                        break;
+                    } else {
+                        await Socket.SendStringAsync(c2, "+OK\r\n");
+                    }
+                }
+                Socket.Close(c2);
+            }
+        });
+
+        ConnectionProfile rProf = new ConnectionProfile();
+        rProf.id = "smoke-ka-redis";
+        rProf.name = "保活自愈Redis";
+        rProf.engine = EngineKind.Redis;
+        rProf.host = "127.0.0.1";
+        rProf.port = rPort;
+        rProf.redisDb = 3;
+        rProf.keepAliveSec = 30;
+
+        DbSession rSess = new DbSession(rProf);
+        if (!(await rSess.ConnectAsync())) {
+            rSess.Close();
+            Socket.Close(rsrv);
+            Console.WriteLine("FAIL: mock Redis keepalive initial connect failed");
+            return false;
+        }
+
+        // 触发一次空闲心跳 PING
+        int rPinged = await rSess.KeepAliveTickAsync(rSess.lastMainTouchMs + 35000L);
+        if (rPinged < 1) {
+            rSess.Close();
+            Socket.Close(rsrv);
+            Console.WriteLine("FAIL: Redis KeepAliveTickAsync did not emit PING");
+            return false;
+        }
+
+        // 服务端已关闭连接 #1，此时直接在 db3 执行 GET session:token，应无感自动重连、重发 SELECT 3 并返回 "db3:alive"
+        RedisReply? getRep = await rSess.ExecRedisInDbAsync(3, new List<string>{ "GET", "session:token" });
+        long rReconn = rSess.autoReconnectCount;
+        rSess.Close();
+        await rTask;
+        Socket.Close(rsrv);
+
+        if (getRep == null || getRep!.IsError() || getRep!.AsString() != "db3:alive"
+            || rReconn < 1L || st.RedisAccepted() != 2 || st.RedisLastDb() != 3) {
+            Console.WriteLine("FAIL: Redis idle disconnect transparent auto-reconnect + SELECT db3 restore failed");
+            return false;
+        }
+        return true;
+    }
+}

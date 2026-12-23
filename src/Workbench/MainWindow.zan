@@ -327,6 +327,7 @@ public partial class MainWindow {
         this.ConnectProfile(startupProfile);
         this.app!.TryPost(() => {
             this.app!.RegisterLoopParticipant(this.app, new MonitorAutoTimer(this));
+            this.app!.RegisterLoopParticipant(this.app, new SessionKeepAliveTimer(this));
         });
 
         this.form!.Run();

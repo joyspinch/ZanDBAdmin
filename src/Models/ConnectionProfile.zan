@@ -19,6 +19,7 @@ public class ConnectionProfile {
     public int redisDb = 0;
     public bool useTls = false;
     public bool readOnly = false;
+    public int keepAliveSec = 60;
     public string colorTag = "";
 
     public ConnectionProfile() { }
@@ -58,6 +59,7 @@ public class ConnectionProfile {
         c.redisDb = this.redisDb;
         c.useTls = this.useTls;
         c.readOnly = this.readOnly;
+        c.keepAliveSec = this.keepAliveSec;
         c.colorTag = this.colorTag;
         return c;
     }

@@ -5,21 +5,38 @@ using Zan.Gui.Tasks;
 namespace ZanDBAdmin;
 
 // 后台异步工作线程调度队列（基于 Zan.Gui.Tasks.UiWorkQueue）：
-// - 所有数据库网络/磁盘 I/O、元数据扫描、导入导出与跨库迁移在独立后台工作线程串行执行（空闲自动释放线程），保持 UI 线程 60Hz 无阻塞响应；
+// - 所有数据库网络/磁盘 I/O、元数据扫描、导入导出、跨库迁移与空闲保活心跳在独立后台工作线程串行执行（空闲自动释放线程），保持 UI 线程 60Hz 无阻塞响应；
 // - 主工作队列（workQueue）与中断控制队列（cancelQueue）物理分离，确保慢查询执行期间 UI 仍可即时响应「停止」（Cmd/Ctrl+.）并发出中断指令；
-// - 完成回调经 App.TryPost 封送回 UI 主线程执行，异常同步记入 DbAdminDiagnostics 诊断轨迹。
+// - 精确追踪在途任务计数（IsBusy），供后台连接保活定时器仅在工作队列空闲时投递轻量心跳，彻底杜绝心跳包与前台查询并发抢占同一物理连接。
 [ThreadSafe]
 public class WorkbenchTaskQueue {
     UiWorkQueue queue = new UiWorkQueue();
+    object busyLock = new object();
+    int pendingTasks = 0;
 
     public WorkbenchTaskQueue() { }
+
+    public bool IsBusy() {
+        lock (this.busyLock) {
+            return this.pendingTasks > 0;
+        }
+    }
+
+    void AdjustPending(int delta) {
+        lock (this.busyLock) {
+            int next = this.pendingTasks + delta;
+            this.pendingTasks = next > 0 ? next : 0;
+        }
+    }
 
     public void Submit(App? owner, Action work, Action<Exception?>? completed) {
         if (work == null) { return; }
         if (owner != null) {
+            this.AdjustPending(1);
             this.queue.Submit(owner, () => {
                 work();
             }, (Exception? failure) => {
+                this.AdjustPending(-1);
                 if (failure != null) {
                     DbAdminDiagnostics.RecordException("workbench_task", failure, false);
                 }
@@ -35,11 +52,14 @@ public class WorkbenchTaskQueue {
         }
 
         Exception? err = null;
+        this.AdjustPending(1);
         try {
             work();
         } catch (Exception ex) {
             err = ex;
             DbAdminDiagnostics.RecordException("workbench_sync_task", ex, false);
+        } finally {
+            this.AdjustPending(-1);
         }
         if (completed != null) {
             completed(err);

@@ -235,43 +235,19 @@ public partial class DbSession {
         string rawHost = (this.profile.host != null && this.profile.host.Trim().Length > 0)
             ? this.profile.host.Trim()
             : "127.0.0.1";
-        string host = DbSession.NormalizeTcpHost(rawHost);
         int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(kind);
 
         try {
             if (kind == EngineKind.Redis) {
-                if (this.profile.useTls) {
-                    RedisClient.SetTlsVerify(false);
-                }
-                RedisOptions opt = new RedisOptions();
-                opt.host = host;
-                opt.port = port;
-                opt.user = this.profile.user;
-                opt.password = this.profile.password;
-                opt.database = this.profile.redisDb >= 0 ? this.profile.redisDb : 0;
-                opt.ssl = this.profile.useTls;
-                opt.connectTimeoutMs = 4000;
-                RedisClient rc = await RedisClient.ConnectAsync(opt);
+                int initDb = this.profile.redisDb >= 0 ? this.profile.redisDb : 0;
+                RedisClient? rc = await this.OpenStandaloneRedisClientAsync(initDb);
                 if (rc == null) {
-                    this.lastError = DbSession.FormatConnectError(kind, rawHost, port, "connect refused or timeout");
-                    return false;
-                }
-                bool pong = false;
-                try {
-                    pong = await rc.PingAsync();
-                } catch (Exception pex) {
-                    rc.Close();
-                    this.lastError = DbSession.FormatConnectError(kind, rawHost, port, pex.Message);
-                    return false;
-                }
-                if (!pong) {
-                    rc.Close();
-                    this.lastError = "Redis PING 握手失败 (" + rawHost + ":" + Convert.ToString(port) + ")";
                     return false;
                 }
                 this.redisClient = rc;
-                this.activeRedisSelectedDb = opt.database;
+                this.activeRedisSelectedDb = initDb;
                 this.connected = true;
+                this.TouchMain();
                 return true;
             }
 
@@ -285,6 +261,7 @@ public partial class DbSession {
             }
             this.sqlConn = opened;
             this.connected = true;
+            this.TouchMain();
             return true;
         } catch (Exception ex) {
             this.lastError = DbSession.FormatConnectError(kind, rawHost, port, ex.Message);

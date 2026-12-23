@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Interop;
+using System.Platform;
 using System.Threading;
 using Zan.Data;
 using Zan.Data.MySql;
@@ -162,6 +163,33 @@ public partial class MySql8Client : IDbConnection {
         return "connect failed: " + Convert.ToString(code);
     }
 
+    // 启用操作系统内核级 TCP SO_KEEPALIVE（macOS/Linux 同时收紧首次空闲探测至 30s、探测间隔 10s、重试 3 次），
+    // 防止 NAT 路由器、企业防火墙或云负载均衡器在应用空闲期静默丢弃半开 TCP 映射。
+    static void EnableSocketKeepAlive(nint s) {
+        if (!Socket.IsValidHandle(s)) { return; }
+        byte[] one = new byte[4];
+        one[0] = 1;
+        #if WINDOWS
+        Pal.Network.SetSocketOption(s, 65535, 8, one, 4);
+        #elif MACOS || IOS
+        byte[] idle = new byte[4]; idle[0] = 30;
+        byte[] intvl = new byte[4]; intvl[0] = 10;
+        byte[] cnt = new byte[4]; cnt[0] = 3;
+        Pal.Network.SetSocketOption(s, 65535, 8, one, 4);
+        Pal.Network.SetSocketOption(s, 6, 16, idle, 4);
+        Pal.Network.SetSocketOption(s, 6, 257, intvl, 4);
+        Pal.Network.SetSocketOption(s, 6, 258, cnt, 4);
+        #else
+        byte[] idle = new byte[4]; idle[0] = 30;
+        byte[] intvl = new byte[4]; intvl[0] = 10;
+        byte[] cnt = new byte[4]; cnt[0] = 3;
+        Pal.Network.SetSocketOption(s, 1, 9, one, 4);
+        Pal.Network.SetSocketOption(s, 6, 4, idle, 4);
+        Pal.Network.SetSocketOption(s, 6, 5, intvl, 4);
+        Pal.Network.SetSocketOption(s, 6, 6, cnt, 4);
+        #endif
+    }
+
     async int TryConnectLiteralIpAsync(string ipLiteral, bool isV6, int port, int timeoutMs, out nint outSock) {
         outSock = (nint)(0 - 1);
         nint s = isV6 ? Socket.CreateTcp6() : Socket.CreateTcp();
@@ -171,6 +199,7 @@ public partial class MySql8Client : IDbConnection {
         }
         Socket.SetNonBlocking(s);
         Socket.SetNoDelay(s);
+        MySql8Client.EnableSocketKeepAlive(s);
         int rc = await Socket.ConnectAsync(s, ipLiteral, port, timeoutMs);
         if (rc == 0) {
             outSock = s;
@@ -253,6 +282,7 @@ public partial class MySql8Client : IDbConnection {
                 if (!Socket.IsValidHandle(cand)) { continue; }
                 Socket.SetNonBlocking(cand);
                 Socket.SetNoDelay(cand);
+                MySql8Client.EnableSocketKeepAlive(cand);
                 int rc = await Socket.ConnectSockAddrAsync(cand, sa, addrLen, MySql8Client.ConnectTimeoutMs);
                 if (rc == 0) {
                     this.sock = cand;

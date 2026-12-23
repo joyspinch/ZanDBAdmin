@@ -7,11 +7,64 @@ using Zan.Gui.Widget;
 
 namespace ZanDBAdmin;
 
+// 零空闲开销的网络数据库连接保活巡检定时器：
+// - 弱引用持有 MainWindow（零 ARC 循环引用），当仅连接本地 SQLite 文件或未打开任何网络数据库时 NextDeadline() 返回 -1（0% 空闲 CPU 唤醒）；
+// - 存在活跃网络数据库连接时每 10 秒检查一次，仅在后台工作队列空闲（!workQueue.IsBusy()）且连接空闲时长达到 keepAliveSec 阈值时派发轻量保活心跳。
+public class SessionKeepAliveTimer : AppLoopParticipant {
+    weak MainWindow win;
+    int lastTickMs = 0;
+
+    public SessionKeepAliveTimer(MainWindow win) {
+        this.win = win;
+    }
+
+    public int NextDeadline() {
+        MainWindow w = this.win;
+        if (w == null || !w.HasKeepAliveTargets()) { return -1; }
+        if (this.lastTickMs <= 0) { return 0; }
+        return this.lastTickMs + 10000;
+    }
+
+    public void Tick(App app, int now) {
+        MainWindow w = this.win;
+        if (w == null || !w.HasKeepAliveTargets()) {
+            this.lastTickMs = 0;
+            return;
+        }
+        if (this.lastTickMs <= 0) {
+            this.lastTickMs = now;
+            return;
+        }
+        if (now - this.lastTickMs >= 10000) {
+            this.lastTickMs = now;
+            w.TriggerIdleKeepAliveCheck();
+        }
+    }
+}
+
 // MainWindow 连接配置生命周期、分组管理、连接内新建数据库与跨库会话同步分片：
 // - 左侧栏不设顶部冗余状态卡与切库下拉框，避免遮挡对象树或误触断连/切库；
 // - 支持自动按 库名@主机 推导连接显示名（自动修复旧版硬编码“新建连接”名称），且新建业务连接不再误继承“本地示例”分组；
 // - 断开连接前自动检测未提交的表格草稿与未提交 SQL 事务（BEGIN），防止误丢弃用户变更。
 public partial class MainWindow {
+    bool keepAliveInFlight = false;
+
+    public bool HasKeepAliveTargets() {
+        return this.sessionMgr != null && this.sessionMgr.HasKeepAliveEligibleSession();
+    }
+
+    public void TriggerIdleKeepAliveCheck() {
+        if (this.keepAliveInFlight || this.app == null) { return; }
+        if (!this.HasKeepAliveTargets()) { return; }
+        if (this.workQueue.IsBusy()) { return; }
+        this.keepAliveInFlight = true;
+        long nowMs = DateTime.GetCurrentUnixMilliseconds();
+        this.workQueue.Submit(this.app!, () => {
+            this.sessionMgr.KeepAliveAllSync(nowMs);
+        }, (Exception? ex) => {
+            this.keepAliveInFlight = false;
+        });
+    }
     static string NormalizeGroupName(string raw) {
         if (raw == null) { return "默认分组"; }
         string t = raw.Trim();

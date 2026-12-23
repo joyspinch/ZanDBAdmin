@@ -28,6 +28,7 @@ public class QueryTabSlot {
     public bool isRunning = false;
     public bool cancelRequested = false;
     public long backendId = 0L;
+    public long lastActiveAtMs = 0L;
 
     public QueryTabSlot(string tabId) {
         this.tabId = tabId != null ? tabId : "default";
@@ -46,11 +47,16 @@ public partial class DbSession {
         return await this.OpenCoreSqlConnectionAsync();
     }
 
-    // 主浏览连接空闲断线自动透明重连（当连接未处于未提交事务时自动恢复底层会话）。
+    // 主浏览连接空闲断线自动透明重连（当连接未处于未提交事务时自动恢复底层会话与活动库上下文）。
     public async bool EnsureBrowseConnAliveAsync() {
         if (!this.connected) { return false; }
         if (EngineKind.IsRedis(this.profile.engine)) {
-            return this.redisClient != null;
+            await this.AcquireRedisGateAsync();
+            try {
+                return await this.EnsureRedisAliveLockedAsync(this.activeRedisSelectedDb);
+            } finally {
+                this.ReleaseRedisGate();
+            }
         }
         if (this.sqlConn != null && this.sqlConn!.IsConnected()) {
             return true;
@@ -58,24 +64,7 @@ public partial class DbSession {
         if (this.inTransaction) {
             return false;
         }
-        try {
-            IDbConnection? fresh = await this.OpenStandaloneSqlConnectionAsync();
-            if (fresh != null && fresh.IsConnected()) {
-                IDbConnection? old = this.sqlConn;
-                this.sqlConn = fresh;
-                this.inTransaction = false;
-                if (old != null && old != fresh) {
-                    try { old.Close(); } catch (Exception) { }
-                }
-                return true;
-            }
-            if (fresh != null) {
-                try { fresh.Close(); } catch (Exception) { }
-            }
-        } catch (Exception ex) {
-            this.lastError = ex.Message;
-        }
-        return false;
+        return await this.ReconnectMainSqlAsync();
     }
 
     public bool EnsureBrowseConnAliveSync() {
@@ -151,8 +140,10 @@ public partial class DbSession {
         if (opened == null) {
             return slot;
         }
+        await this.RestoreSqlSessionContextAsync(opened);
         slot.sqlConn = opened;
         slot.sharedFallback = false;
+        slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
 
         int kind = this.profile.engine;
         if (kind == EngineKind.MySQL || kind == EngineKind.MariaDB) {
@@ -227,39 +218,65 @@ public partial class DbSession {
         try {
             await slot.sqlConn!.BeginTransactionAsync();
             slot.inTransaction = true;
+            slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
             return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
+            if (!slot.sharedFallback && DbSession.IsTransientDisconnectError(ex.Message)) {
+                DbSession.DisposeSlotConnection(slot);
+                QueryTabSlot reopened = await this.EnsureTabSlotOpenAsync(tabId);
+                if (reopened.sqlConn != null && reopened.sqlConn!.IsConnected()) {
+                    this.autoReconnectCount = this.autoReconnectCount + 1L;
+                    try {
+                        await reopened.sqlConn!.BeginTransactionAsync();
+                        reopened.inTransaction = true;
+                        reopened.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
+                        return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
+                    } catch (Exception retryEx) {
+                        return QueryOutcome.Fail("BEGIN TRANSACTION", retryEx.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+                    }
+                }
+            }
             return QueryOutcome.Fail("BEGIN TRANSACTION", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 
     public async QueryOutcome TabCommitTxAsync(string tabId) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        QueryTabSlot slot = this.FindOrCreateSlotRecord(tabId);
         if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
-            return QueryOutcome.Fail("COMMIT", "当前查询连接未打开", 0L);
+            bool wasTx = slot.inTransaction;
+            slot.inTransaction = false;
+            return QueryOutcome.Fail("COMMIT",
+                wasTx ? "连接在空闲期间已断开，该页签未提交事务已被服务端自动回滚" : "当前查询页没有活动的未提交事务",
+                DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         try {
             await slot.sqlConn!.CommitAsync();
             slot.inTransaction = false;
+            slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
             return QueryOutcome.Exec("COMMIT", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
+            if (DbSession.IsTransientDisconnectError(ex.Message)) {
+                DbSession.DisposeSlotConnection(slot);
+            }
             return QueryOutcome.Fail("COMMIT", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 
     public async QueryOutcome TabRollbackTxAsync(string tabId) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        QueryTabSlot slot = await this.EnsureTabSlotOpenAsync(tabId);
+        QueryTabSlot slot = this.FindOrCreateSlotRecord(tabId);
         if (slot.sqlConn == null || !slot.sqlConn!.IsConnected()) {
-            return QueryOutcome.Fail("ROLLBACK", "当前查询连接未打开", 0L);
+            slot.inTransaction = false;
+            return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         try {
             await slot.sqlConn!.RollbackAsync();
             slot.inTransaction = false;
+            slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
             return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
-            slot.inTransaction = false;
+            DbSession.DisposeSlotConnection(slot);
             return QueryOutcome.Fail("ROLLBACK", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
@@ -312,6 +329,7 @@ public partial class DbSession {
             if (DbSession.ExpectsResultSet(cmd)) {
                 DbResult res = await slot.sqlConn!.QueryAsync(cmd);
                 slot.isRunning = false;
+                slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
                 if (slot.cancelRequested) {
                     return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
@@ -319,14 +337,46 @@ public partial class DbSession {
             }
             int affected = await slot.sqlConn!.ExecuteAsync(cmd);
             slot.isRunning = false;
+            slot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
             if (slot.cancelRequested) {
                 return QueryOutcome.Fail(cmd, "查询已由用户手动终止 (Interrupted)", DateTime.GetCurrentUnixMilliseconds() - t0);
             }
             return QueryOutcome.Exec(cmd, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             slot.isRunning = false;
-            string errMsg = slot.cancelRequested ? ("查询已手动停止 (" + ex.Message + ")") : ex.Message;
-            return QueryOutcome.Fail(cmd, errMsg, DateTime.GetCurrentUnixMilliseconds() - t0);
+            if (slot.cancelRequested) {
+                return QueryOutcome.Fail(cmd, "查询已手动停止 (" + ex.Message + ")", DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            bool dead = (slot.sqlConn == null || !slot.sqlConn!.IsConnected() || DbSession.IsTransientDisconnectError(ex.Message));
+            if (dead && slot.inTransaction) {
+                DbSession.DisposeSlotConnection(slot);
+                return QueryOutcome.Fail(cmd, "连接在空闲期间已断开，该查询页未提交的显式事务已被服务端自动回滚，请重新执行 (" + ex.Message + ")",
+                    DateTime.GetCurrentUnixMilliseconds() - t0);
+            }
+            if (dead && !slot.inTransaction && !slot.sharedFallback && this.connected) {
+                DbSession.DisposeSlotConnection(slot);
+                QueryTabSlot retrySlot = await this.EnsureTabSlotOpenAsync(tabId);
+                if (retrySlot.sqlConn != null && retrySlot.sqlConn!.IsConnected() && !retrySlot.cancelRequested) {
+                    this.autoReconnectCount = this.autoReconnectCount + 1L;
+                    retrySlot.isRunning = true;
+                    try {
+                        if (DbSession.ExpectsResultSet(cmd)) {
+                            DbResult retryRes = await retrySlot.sqlConn!.QueryAsync(cmd);
+                            retrySlot.isRunning = false;
+                            retrySlot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
+                            return QueryOutcome.Rows(cmd, retryRes, DateTime.GetCurrentUnixMilliseconds() - t0);
+                        }
+                        int retryAff = await retrySlot.sqlConn!.ExecuteAsync(cmd);
+                        retrySlot.isRunning = false;
+                        retrySlot.lastActiveAtMs = DateTime.GetCurrentUnixMilliseconds();
+                        return QueryOutcome.Exec(cmd, retryAff, DateTime.GetCurrentUnixMilliseconds() - t0);
+                    } catch (Exception retryEx) {
+                        retrySlot.isRunning = false;
+                        return QueryOutcome.Fail(cmd, retryEx.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+                    }
+                }
+            }
+            return QueryOutcome.Fail(cmd, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 

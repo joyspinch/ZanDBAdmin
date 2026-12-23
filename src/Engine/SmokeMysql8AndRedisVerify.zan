@@ -55,6 +55,9 @@ public class SmokeMysql8AndRedisVerify {
                 return false;
             }
         }
+        if (!(await SmokeKeepAliveVerify.RunAllAsync())) {
+            return false;
+        }
         return true;
     }
 

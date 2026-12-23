@@ -14,13 +14,11 @@ public class CrudEngine {
         if (sess == null || !sess.connected || EngineKind.IsRedis(sess.profile.engine)) {
             return 0L;
         }
-        await sess.EnsureBrowseConnAliveAsync();
-        if (sess.sqlConn == null) { return 0L; }
         string qTable = Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         string filter = whereClause != null ? whereClause.Trim() : "";
         string sql = "SELECT COUNT(*) FROM " + qTable + (filter.Length > 0 ? " WHERE " + filter : "");
         try {
-            DbResult r = await sess.sqlConn!.QueryAsync(sql, new DbParams());
+            DbResult r = await sess.QueryMainWithReconnectAsync(sql, null);
             if (r != null && r.RowCount() > 0) {
                 return r.GetLong(0, 0);
             }
@@ -140,7 +138,7 @@ public class CrudEngine {
             + " SET " + Dialect.QuoteIdentifier(p, colNames[targetColIdx]) + " = ?"
             + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
+            int affected = await sess.ExecuteMainWithReconnectAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -167,9 +165,8 @@ public class CrudEngine {
         if (table == null || baseRes == null || staged == null || !staged.HasChanges()) {
             return QueryOutcome.Exec("-- 无待提交变更", 0, 0L);
         }
-        await sess.EnsureBrowseConnAliveAsync();
-        if (sess.sqlConn == null) {
-            return QueryOutcome.Fail("", "数据库连接已断开且重连失败", 0L);
+        if (!(await sess.EnsureBrowseConnAliveAsync()) || sess.sqlConn == null) {
+            return QueryOutcome.Fail("", "数据库连接已断开且重连失败: " + sess.lastError, 0L);
         }
 
         int p = sess.ProviderId();
@@ -185,8 +182,17 @@ public class CrudEngine {
 
         try {
             if (!sess.inTransaction) {
-                await sess.sqlConn!.BeginTransactionAsync();
-                txActive = true;
+                try {
+                    await sess.sqlConn!.BeginTransactionAsync();
+                    txActive = true;
+                } catch (Exception bx) {
+                    if (DbSession.IsTransientDisconnectError(bx.Message) && await sess.ReconnectMainSqlAsync() && sess.sqlConn != null) {
+                        await sess.sqlConn!.BeginTransactionAsync();
+                        txActive = true;
+                    } else {
+                        throw bx;
+                    }
+                }
             }
 
             for (int ri = 0; ri < updRows.Count; ri = ri + 1) {
@@ -282,10 +288,9 @@ public class CrudEngine {
         if (sess.profile.readOnly) {
             return QueryOutcome.Fail("", "当前连接为只读模式，已拦截清空表操作", 0L);
         }
-        await sess.EnsureBrowseConnAliveAsync();
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), tableName);
         try {
-            int affected = await sess.sqlConn!.ExecuteAsync(sql, new DbParams());
+            int affected = await sess.ExecuteMainWithReconnectAsync(sql, null);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -310,7 +315,6 @@ public class CrudEngine {
         if (table == null || colNames == null || values == null || colNames.Count == 0) {
             return QueryOutcome.Fail("", "插入列为空", 0L);
         }
-        await sess.EnsureBrowseConnAliveAsync();
 
         int p = sess.ProviderId();
         StringBuilder colsSb = new StringBuilder();
@@ -337,7 +341,7 @@ public class CrudEngine {
         string sql = "INSERT INTO " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName())
             + " (" + colsSb.ToString() + ") VALUES (" + qmSb.ToString() + ")";
         try {
-            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
+            int affected = await sess.ExecuteMainWithReconnectAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -365,7 +369,6 @@ public class CrudEngine {
         if (table == null || colNames == null || colNames.Count == 0) {
             return QueryOutcome.Fail("", "更新列为空", 0L);
         }
-        await sess.EnsureBrowseConnAliveAsync();
 
         string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origValues, origNulls);
         if (dupErr.Length > 0) {
@@ -404,7 +407,7 @@ public class CrudEngine {
         string sql = "UPDATE " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName())
             + " SET " + setSb.ToString() + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
+            int affected = await sess.ExecuteMainWithReconnectAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -429,7 +432,6 @@ public class CrudEngine {
         if (sess.profile.readOnly) {
             return QueryOutcome.Fail("", "当前连接为只读模式，已拦截 DELETE", 0L);
         }
-        await sess.EnsureBrowseConnAliveAsync();
 
         string dupErr = await CrudEngine.CheckNoPkDuplicateRowAsync(sess, table, colNames, origValues, origNulls);
         if (dupErr.Length > 0) {
@@ -444,7 +446,7 @@ public class CrudEngine {
         }
         string sql = "DELETE FROM " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName()) + " WHERE " + whereSql;
         try {
-            int affected = await sess.sqlConn!.ExecuteAsync(sql, prms);
+            int affected = await sess.ExecuteMainWithReconnectAsync(sql, prms);
             return QueryOutcome.Exec(sql, affected, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             return QueryOutcome.Fail(sql, ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
@@ -486,7 +488,7 @@ public class CrudEngine {
         if (whereSql.Length == 0) { return ""; }
         string countSql = "SELECT COUNT(*) FROM " + Dialect.QuoteIdentifier(p, table.QualifiedSqlName()) + " WHERE " + whereSql;
         try {
-            DbResult r = await sess.sqlConn!.QueryAsync(countSql, checkParams);
+            DbResult r = await sess.QueryMainWithReconnectAsync(countSql, checkParams);
             if (r != null && r.RowCount() > 0) {
                 long matches = r.GetLong(0, 0);
                 if (matches > 1L) {

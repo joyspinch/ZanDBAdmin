@@ -24,11 +24,7 @@ public partial class DbSession {
     }
 
     public bool IsConnected() {
-        if (!this.connected) { return false; }
-        if (EngineKind.IsRedis(this.profile.engine)) {
-            return this.redisClient != null;
-        }
-        return this.sqlConn != null && this.sqlConn!.IsConnected();
+        return this.connected;
     }
 
     public int ProviderId() {
@@ -57,7 +53,7 @@ public partial class DbSession {
     // 显式事务边界控制（对标 Navicat / TablePlus 的开启事务 / 提交 / 回滚）。
     public async QueryOutcome BeginTxAsync() {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine) || this.sqlConn == null) {
+        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
             return QueryOutcome.Fail("BEGIN", "当前连接不支持 SQL 事务", 0L);
         }
         if (this.profile.readOnly) {
@@ -66,37 +62,67 @@ public partial class DbSession {
         if (this.inTransaction) {
             return QueryOutcome.Exec("BEGIN", 0, 0L);
         }
+        if (!(await this.EnsureBrowseConnAliveAsync()) || this.sqlConn == null) {
+            return QueryOutcome.Fail("BEGIN TRANSACTION", "连接已断开且自动重连失败: " + this.lastError, DateTime.GetCurrentUnixMilliseconds() - t0);
+        }
         try {
             await this.sqlConn!.BeginTransactionAsync();
             this.inTransaction = true;
+            this.TouchMain();
             return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
+            if (DbSession.IsTransientDisconnectError(ex.Message) && await this.ReconnectMainSqlAsync() && this.sqlConn != null) {
+                try {
+                    await this.sqlConn!.BeginTransactionAsync();
+                    this.inTransaction = true;
+                    this.TouchMain();
+                    return QueryOutcome.Exec("BEGIN TRANSACTION", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
+                } catch (Exception retryEx) {
+                    return QueryOutcome.Fail("BEGIN TRANSACTION", retryEx.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
+                }
+            }
             return QueryOutcome.Fail("BEGIN TRANSACTION", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 
     public async QueryOutcome CommitTxAsync() {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine) || this.sqlConn == null) {
+        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
             return QueryOutcome.Fail("COMMIT", "当前连接未打开", 0L);
+        }
+        if (this.sqlConn == null || !this.sqlConn!.IsConnected()) {
+            bool wasTx = this.inTransaction;
+            this.inTransaction = false;
+            return QueryOutcome.Fail("COMMIT",
+                wasTx ? "连接在空闲期间已断开，未提交事务已被服务端自动回滚" : "当前没有活动的未提交事务",
+                DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         try {
             await this.sqlConn!.CommitAsync();
             this.inTransaction = false;
+            this.TouchMain();
             return QueryOutcome.Exec("COMMIT", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
+            if (DbSession.IsTransientDisconnectError(ex.Message)) {
+                this.inTransaction = false;
+            }
             return QueryOutcome.Fail("COMMIT", ex.Message, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
     }
 
     public async QueryOutcome RollbackTxAsync() {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine) || this.sqlConn == null) {
+        if (!this.IsConnected() || EngineKind.IsRedis(this.profile.engine)) {
             return QueryOutcome.Fail("ROLLBACK", "当前连接未打开", 0L);
+        }
+        if (this.sqlConn == null || !this.sqlConn!.IsConnected()) {
+            this.inTransaction = false;
+            return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         }
         try {
             await this.sqlConn!.RollbackAsync();
             this.inTransaction = false;
+            this.TouchMain();
             return QueryOutcome.Exec("ROLLBACK", 0, DateTime.GetCurrentUnixMilliseconds() - t0);
         } catch (Exception ex) {
             this.inTransaction = false;
@@ -224,11 +250,11 @@ public partial class DbSession {
 
         try {
             if (DbSession.ExpectsResultSet(cmd)) {
-                DbResult res = await this.sqlConn!.QueryAsync(cmd);
+                DbResult res = await this.QueryMainWithReconnectAsync(cmd, null);
                 long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
                 return QueryOutcome.Rows(cmd, res, dt);
             }
-            int affected = await this.sqlConn!.ExecuteAsync(cmd);
+            int affected = await this.ExecuteMainWithReconnectAsync(cmd, null);
             long dtExec = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Exec(cmd, affected, dtExec);
         } catch (Exception ex) {
@@ -285,23 +311,11 @@ public partial class DbSession {
                 + " OFFSET " + Convert.ToString(offset);
         }
 
-        await this.EnsureBrowseConnAliveAsync();
         try {
-            DbResult res = await this.sqlConn!.QueryAsync(sql, new DbParams());
+            DbResult res = await this.QueryMainWithReconnectAsync(sql, null);
             long dt = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Rows(sql, res, dt);
         } catch (Exception ex) {
-            if (!this.inTransaction && this.connected) {
-                try {
-                    if (this.sqlConn != null) { try { this.sqlConn!.Close(); } catch (Exception ce) { } }
-                    this.sqlConn = null;
-                    if (await this.EnsureBrowseConnAliveAsync()) {
-                        DbResult retryRes = await this.sqlConn!.QueryAsync(sql, new DbParams());
-                        long dtRetry = DateTime.GetCurrentUnixMilliseconds() - t0;
-                        return QueryOutcome.Rows(sql, retryRes, dtRetry);
-                    }
-                } catch (Exception retryEx) { }
-            }
             long dtErr = DateTime.GetCurrentUnixMilliseconds() - t0;
             return QueryOutcome.Fail(sql, ex.Message, dtErr);
         }

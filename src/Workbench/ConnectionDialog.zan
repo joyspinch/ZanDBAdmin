@@ -20,6 +20,7 @@ public class ConnectionDialog {
 
     Input? uriImportInput = null;
     SelectBox? engineSelect = null;
+    SelectBox? keepAliveSelect = null;
     SelectBox? envGuardSelect = null;
     Input? nameInput = null;
     Input? groupInput = null;
@@ -38,14 +39,13 @@ public class ConnectionDialog {
     Button? saveBtn = null;
 
     FormRow? rowHost = null;
-    FormRow? rowPort = null;
     FormRow? rowDb = null;
     FormRow? rowUser = null;
-    FormRow? rowPass = null;
     FormRow? rowFile = null;
     FormRow? rowOdbc = null;
     FormRow? rowRedisDb = null;
     FormRow? rowTls = null;
+    FormRow? rowKeepAlive = null;
 
     List<int> engineIds;
 
@@ -144,13 +144,21 @@ public class ConnectionDialog {
         this.engineSelect!.Change.Add(() => { this.OnEngineChanged(); });
         fg.Add("数据库引擎", this.engineSelect);
 
-        this.nameInput = new Input("留空自动按 库名@主机 命名（如 duiyuan@127.0.0.1）");
+        Flex nameGroupBox = Flex.Row().AlignCenter();
+        nameGroupBox.AddClass("db-bar");
+        this.nameInput = new Input("留空按 库名@主机 自动命名");
         this.nameInput!.SetText(this.editing!.name);
-        fg.Add("连接名称", this.nameInput);
-
-        this.groupInput = new Input("分组名称");
+        this.nameInput!.Grow();
+        Label grpLbl = new Label("分组");
+        grpLbl.AddClass("db-muted");
+        grpLbl.AddClass("db-no-shrink");
+        this.groupInput = new Input("默认分组");
         this.groupInput!.SetText(this.editing!.groupName);
-        fg.Add("所属分组", this.groupInput);
+        this.groupInput!.InlineStyle("width: 124px; flex-shrink: 0;");
+        nameGroupBox.Add(this.nameInput);
+        nameGroupBox.Add(grpLbl);
+        nameGroupBox.Add(this.groupInput);
+        fg.Add("连接名称", nameGroupBox);
 
         Flex fileRowBox = Flex.Row().AlignCenter();
         fileRowBox.AddClass("db-subbar");
@@ -172,14 +180,22 @@ public class ConnectionDialog {
         this.odbcInput!.SetText(this.editing!.odbcConnStr);
         this.rowOdbc = fg.Add("ODBC 连接串", this.odbcInput);
 
+        Flex hostPortBox = Flex.Row().AlignCenter();
+        hostPortBox.AddClass("db-bar");
         this.hostInput = new Input("127.0.0.1");
         this.hostInput!.SetText(this.editing!.host);
-        this.rowHost = fg.Add("主机地址", this.hostInput);
-
+        this.hostInput!.Grow();
+        Label portLbl = new Label("端口");
+        portLbl.AddClass("db-muted");
+        portLbl.AddClass("db-no-shrink");
         this.portInput = new Input("端口");
+        this.portInput!.InlineStyle("width: 92px; flex-shrink: 0;");
         int initPort = this.editing!.port > 0 ? this.editing!.port : EngineKind.DefaultPort(this.editing!.engine);
         this.portInput!.SetText(initPort > 0 ? Convert.ToString(initPort) : "");
-        this.rowPort = fg.Add("端口", this.portInput);
+        hostPortBox.Add(this.hostInput);
+        hostPortBox.Add(portLbl);
+        hostPortBox.Add(this.portInput);
+        this.rowHost = fg.Add("主机地址", hostPortBox);
 
         this.dbInput = new Input("默认数据库 / Schema（可选）");
         this.dbInput!.SetText(this.editing!.database);
@@ -189,22 +205,43 @@ public class ConnectionDialog {
         this.redisDbInput!.SetText(Convert.ToString(this.editing!.redisDb));
         this.rowRedisDb = fg.Add("Redis DB 号", this.redisDbInput);
 
+        Flex authBox = Flex.Row().AlignCenter();
+        authBox.AddClass("db-bar");
         this.userInput = new Input("用户名");
         this.userInput!.SetText(this.editing!.user);
-        this.rowUser = fg.Add("用户名", this.userInput);
-
+        this.userInput!.Grow();
+        Label passLbl = new Label("密码");
+        passLbl.AddClass("db-muted");
+        passLbl.AddClass("db-no-shrink");
         this.passInput = new Input("密码");
         this.passInput!.password = true;
         this.passInput!.SetText(this.editing!.password);
-        this.rowPass = fg.Add("密码", this.passInput);
+        this.passInput!.Grow();
+        authBox.Add(this.userInput);
+        authBox.Add(passLbl);
+        authBox.Add(this.passInput);
+        this.rowUser = fg.Add("认证凭据", authBox);
 
+        List<string> kaOpts = new List<string>{
+            "30 秒心跳（穿透云网关 / 防火墙 / SLB）",
+            "60 秒心跳（默认推荐，防空闲断线）",
+            "120 秒心跳",
+            "300 秒心跳",
+            "关闭定时心跳（仅断线自动重连）"
+        };
+        this.keepAliveSelect = SelectBox.FromOptions(kaOpts, "连接保活");
+        this.keepAliveSelect!.SetIndex(ConnectionDialog.KeepAliveOptionIndex(this.editing!.keepAliveSec));
+        this.rowKeepAlive = fg.Add("连接保活", this.keepAliveSelect);
+
+        Flex guardChecks = Flex.Row().AlignCenter();
+        guardChecks.AddClass("db-bar");
         this.tlsCheck = new Checkbox("启用 TLS 加密传输");
         this.tlsCheck!.SetChecked(this.editing!.useTls);
-        this.rowTls = fg.Add("安全传输", this.tlsCheck);
-
-        this.readOnlyCheck = new Checkbox("只读保护模式（拦截所有写入语句）");
+        this.readOnlyCheck = new Checkbox("只读保护模式（拦截写语句）");
         this.readOnlyCheck!.SetChecked(this.editing!.readOnly);
-        fg.Add("写入保护", this.readOnlyCheck);
+        guardChecks.Add(this.tlsCheck);
+        guardChecks.Add(this.readOnlyCheck);
+        this.rowTls = fg.Add("安全选项", guardChecks);
 
         List<string> envOpts = new List<string>();
         envOpts.Add("常规连接（仅拦截无 WHERE 全表修改/删除）");
@@ -215,7 +252,10 @@ public class ConnectionDialog {
         this.envGuardSelect!.SetIndex(SqlSafetyGuard.EnvOptionIndex(this.editing!.colorTag));
         fg.Add("环境护栏", this.envGuardSelect);
 
-        body.Add(fg);
+        ScrollColumn formScroll = new ScrollColumn();
+        formScroll.AddClass("db-crud-scroll");
+        formScroll.Add(fg);
+        body.Add(formScroll);
 
         this.testStatus = new Label("提示：支持粘贴连接 URL 自动填入，或点击左下“测试连接”验证连通性。");
         this.testStatus!.AddClass("db-muted");
@@ -336,6 +376,23 @@ public class ConnectionDialog {
         this.app.RequestRedraw();
     }
 
+    public static int KeepAliveOptionIndex(int sec) {
+        if (sec == 0) { return 4; }
+        if (sec <= 30) { return 0; }
+        if (sec <= 60) { return 1; }
+        if (sec <= 180) { return 2; }
+        return 3;
+    }
+
+    public static int KeepAliveSecFromOptionIndex(int idx) {
+        if (idx == 0) { return 30; }
+        if (idx == 1) { return 60; }
+        if (idx == 2) { return 120; }
+        if (idx == 3) { return 300; }
+        if (idx == 4) { return 0; }
+        return 60;
+    }
+
     void SyncFieldVisibility(int kind) {
         bool isFile = EngineKind.IsFileBased(kind);
         bool isOdbc = EngineKind.IsOdbc(kind);
@@ -345,12 +402,15 @@ public class ConnectionDialog {
         this.rowFile!.SetShown(isFile);
         this.rowOdbc!.SetShown(isOdbc);
         this.rowHost!.SetShown(isTcp);
-        this.rowPort!.SetShown(isTcp);
         this.rowDb!.SetShown(isTcp && !isRedis);
         this.rowRedisDb!.SetShown(isRedis);
         this.rowUser!.SetShown(isTcp);
-        this.rowPass!.SetShown(isTcp);
-        this.rowTls!.SetShown(isTcp);
+        if (this.tlsCheck != null) {
+            this.tlsCheck!.SetShown(isTcp);
+        }
+        if (this.rowKeepAlive != null) {
+            this.rowKeepAlive!.SetShown(!isFile);
+        }
     }
 
     ConnectionProfile CollectProfile() {
@@ -379,6 +439,9 @@ public class ConnectionDialog {
         }
         p.useTls = this.tlsCheck!.IsChecked();
         p.readOnly = this.readOnlyCheck!.IsChecked();
+        if (this.keepAliveSelect != null) {
+            p.keepAliveSec = ConnectionDialog.KeepAliveSecFromOptionIndex(this.keepAliveSelect!.SelectedIndex);
+        }
         if (this.envGuardSelect != null) {
             p.colorTag = SqlSafetyGuard.EnvTagFromOptionIndex(this.envGuardSelect!.SelectedIndex);
         }

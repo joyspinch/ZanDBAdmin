@@ -231,9 +231,9 @@ public partial class DbSession {
         return f + "*";
     }
 
-    // O(1) 多逻辑库元数据探测：连接/刷新时零全库扫描，毫秒级响应百万/千万 Key 实例。
+    // O(1) 多逻辑库元数据探测：连接/刷新时零全库扫描，毫秒级响应百万/千万 Key 实例（含空闲断线透明重连）。
     internal async bool IntrospectRedisKeyspaceAsync(SchemaCatalog cat) {
-        if (cat == null || !this.IsConnected() || this.redisClient == null) {
+        if (cat == null || !this.IsConnected() || !EngineKind.IsRedis(this.profile.engine)) {
             return false;
         }
         cat.Clear();
@@ -243,19 +243,22 @@ public partial class DbSession {
 
         await this.AcquireRedisGateAsync();
         try {
+            if (!(await this.EnsureRedisAliveLockedAsync(curDb)) || this.redisClient == null) {
+                return false;
+            }
             bool isCluster = false;
             try {
-                RedisReply infoSrv = await this.redisClient!.CommandAsync("INFO", "server");
-                if (infoSrv != null && !infoSrv.IsError()) {
-                    string srvTxt = infoSrv.AsString();
+                RedisReply? infoSrv = await this.CommandRedisLockedAsync(curDb, new List<string>{ "INFO", "server" });
+                if (infoSrv != null && !infoSrv!.IsError()) {
+                    string srvTxt = infoSrv!.AsString();
                     cat.serverVersion = DbSession.ParseRedisInfoVersion(srvTxt);
                 }
             } catch (Exception) { }
 
             try {
-                RedisReply infoCluster = await this.redisClient!.CommandAsync("INFO", "cluster");
-                if (infoCluster != null && !infoCluster.IsError()) {
-                    if (infoCluster.AsString().IndexOf("cluster_enabled:1", 0) >= 0) {
+                RedisReply? infoCluster = await this.CommandRedisLockedAsync(curDb, new List<string>{ "INFO", "cluster" });
+                if (infoCluster != null && !infoCluster!.IsError()) {
+                    if (infoCluster!.AsString().IndexOf("cluster_enabled:1", 0) >= 0) {
                         isCluster = true;
                     }
                 }
@@ -264,9 +267,9 @@ public partial class DbSession {
             int dbCount = isCluster ? 1 : 16;
             if (!isCluster) {
                 try {
-                    RedisReply cfg = await this.redisClient!.CommandAsync("CONFIG", "GET", "databases");
-                    if (cfg != null && cfg.kind == RedisReply.ARRAY && cfg.Count() >= 2) {
-                        string cntStr = cfg.At(1).AsString().Trim();
+                    RedisReply? cfg = await this.CommandRedisLockedAsync(curDb, new List<string>{ "CONFIG", "GET", "databases" });
+                    if (cfg != null && cfg!.kind == RedisReply.ARRAY && cfg!.Count() >= 2) {
+                        string cntStr = cfg!.At(1).AsString().Trim();
                         int parsed = (int)DbSession.ParseNonNegLongSlice(cntStr, 0, cntStr.Length);
                         if (parsed >= 1 && parsed <= 256) {
                             dbCount = parsed;
@@ -279,7 +282,7 @@ public partial class DbSession {
             Dictionary<int, long> expByDb = new Dictionary<int, long>();
             long totalKeys = 0L;
             try {
-                RedisReply infoKs = await this.redisClient!.CommandAsync("INFO", "keyspace");
+                RedisReply? infoKs = await this.CommandRedisLockedAsync(curDb, new List<string>{ "INFO", "keyspace" });
                 if (infoKs != null && !infoKs.IsError()) {
                     totalKeys = DbSession.ParseRedisInfoKeyspace(infoKs.AsString(), keysByDb, expByDb);
                 }
@@ -401,7 +404,7 @@ public partial class DbSession {
         string cleanStart = (startCursor != null && startCursor.Trim().Length > 0) ? startCursor.Trim() : "0";
         outPage.startCursor = cleanStart;
 
-        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine) || this.redisClient == null) {
+        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine)) {
             outPage.ok = false;
             outPage.error = "当前 Redis 会话未连接";
             return outPage;
@@ -421,18 +424,18 @@ public partial class DbSession {
 
         await this.AcquireRedisGateAsync();
         try {
-            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
+            if (!(await this.EnsureRedisAliveLockedAsync(safeDb)) || this.redisClient == null) {
                 outPage.ok = false;
-                outPage.error = "切换 Redis 逻辑库 db" + Convert.ToString(safeDb) + " 失败";
+                outPage.error = "切换或重连 Redis 逻辑库 db" + Convert.ToString(safeDb) + " 失败: " + this.lastError;
                 outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
                 return outPage;
             }
 
             long dbTotal = 0L;
             try {
-                RedisReply dbsz = await this.redisClient!.CommandAsync("DBSIZE");
-                if (dbsz != null && !dbsz.IsError()) {
-                    dbTotal = dbsz.integer64;
+                RedisReply? dbsz = await this.CommandRedisLockedAsync(safeDb, new List<string>{ "DBSIZE" });
+                if (dbsz != null && !dbsz!.IsError()) {
+                    dbTotal = dbsz!.integer64;
                 }
             } catch (Exception) { }
             outPage.dbTotalKeys = dbTotal;
@@ -449,8 +452,8 @@ public partial class DbSession {
 
             // 模式 2：精确 Key O(1) 定位（在千万级 Key 库中亦 < 0.5ms 命中，零 SCAN 开销）
             if (matchMode == DbSession.RedisMatchModeExact && trimmedFilter.Length > 0) {
-                RedisReply exRep = await this.redisClient!.CommandAsync("EXISTS", trimmedFilter);
-                if (exRep != null && exRep.integer64 > 0L) {
+                RedisReply? exRep = await this.CommandRedisLockedAsync(safeDb, new List<string>{ "EXISTS", trimmedFilter });
+                if (exRep != null && exRep!.integer64 > 0L) {
                     await this.PopulateRedisPageKeyRowLockedAsync(tbl, trimmedFilter, true);
                 }
                 outPage.nextCursor = "0";
@@ -470,8 +473,8 @@ public partial class DbSession {
             // 首页且用户输入无通配符文本时，先 O(1) 探测精确同名 Key 置顶，再增量 SCAN 前缀
             if (cleanStart == "0" && hasFilter && !DbSession.HasRedisGlobWildcard(trimmedFilter)) {
                 try {
-                    RedisReply exactHit = await this.redisClient!.CommandAsync("EXISTS", trimmedFilter);
-                    if (exactHit != null && exactHit.integer64 > 0L && seen.Add(trimmedFilter)) {
+                    RedisReply? exactHit = await this.CommandRedisLockedAsync(safeDb, new List<string>{ "EXISTS", trimmedFilter });
+                    if (exactHit != null && exactHit!.integer64 > 0L && seen.Add(trimmedFilter)) {
                         collectedKeys.Add(trimmedFilter);
                     }
                 } catch (Exception) { }
@@ -494,15 +497,15 @@ public partial class DbSession {
                 scanArgs.Add("COUNT");
                 scanArgs.Add(Convert.ToString(batchHint));
 
-                RedisReply rep = await this.redisClient!.CommandAsync(scanArgs);
-                if (rep == null || rep.IsError() || rep.kind != RedisReply.ARRAY || rep.Count() < 2) {
+                RedisReply? rep = await this.CommandRedisLockedAsync(safeDb, scanArgs);
+                if (rep == null || rep!.IsError() || rep!.kind != RedisReply.ARRAY || rep!.Count() < 2) {
                     outPage.ok = false;
-                    outPage.error = rep != null ? rep.AsString() : "SCAN 响应异常";
+                    outPage.error = rep != null ? rep!.AsString() : "SCAN 响应异常";
                     outPage.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
                     return outPage;
                 }
-                cur = rep.At(0).AsString();
-                RedisReply arr = rep.At(1);
+                cur = rep!.At(0).AsString();
+                RedisReply arr = rep!.At(1);
                 int batchN = arr != null ? arr.Count() : 0;
                 for (int i = 0; i < batchN; i = i + 1) {
                     string k = arr.At(i).AsString();
@@ -550,20 +553,20 @@ public partial class DbSession {
     public async QueryOutcome InspectRedisKeyInDbAsync(int dbIndex, string key) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
         if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine)
-            || this.redisClient == null || key == null || key.Length == 0) {
+            || key == null || key.Length == 0) {
             return QueryOutcome.Fail("", "Redis 未连接或 Key 为空", 0L);
         }
         int safeDb = dbIndex >= 0 ? dbIndex : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
 
         await this.AcquireRedisGateAsync();
         try {
-            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
-                return QueryOutcome.Fail("SELECT " + Convert.ToString(safeDb), "切换 Redis 逻辑库失败",
+            if (!(await this.EnsureRedisAliveLockedAsync(safeDb)) || this.redisClient == null) {
+                return QueryOutcome.Fail("SELECT " + Convert.ToString(safeDb), "连接已断开且重连失败: " + this.lastError,
                     DateTime.GetCurrentUnixMilliseconds() - t0);
             }
 
-            RedisReply typeRep = await this.redisClient!.CommandAsync("TYPE", key);
-            string ktype = typeRep != null ? typeRep.AsString().ToLower() : "none";
+            RedisReply? typeRep = await this.CommandRedisLockedAsync(safeDb, new List<string>{ "TYPE", key });
+            string ktype = typeRep != null ? typeRep!.AsString().ToLower() : "none";
             RedisReply ttlRep = await this.redisClient!.CommandAsync("TTL", key);
             long ttl = ttlRep != null ? ttlRep.integer64 : -1L;
             string ttlText = ttl == (0L - 2L) ? "已过期" : (ttl < 0L ? "永不过期" : (Convert.ToString(ttl) + "s"));
@@ -686,7 +689,7 @@ public partial class DbSession {
     }
 
     public async RedisReply? ExecRedisInDbAsync(int dbIndex, List<string> args) {
-        if (this.redisClient == null || args == null || args.Count == 0) { return null; }
+        if (!this.IsConnected() || !EngineKind.IsRedis(this.profile.engine) || args == null || args.Count == 0) { return null; }
         if (this.profile.readOnly && !DbSession.IsReadOnlyRedisCmd(args[0])) {
             RedisReply errRep = new RedisReply();
             errRep.kind = RedisReply.ERROR;
@@ -697,9 +700,8 @@ public partial class DbSession {
         await this.AcquireRedisGateAsync();
         try {
             int safeDb = dbIndex >= 0 ? dbIndex : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
-            await this.SelectRedisDbLockedAsync(safeDb);
-            RedisReply rep = await this.redisClient!.CommandAsync(args);
-            if (args[0].ToUpper() == "SELECT" && args.Count >= 2 && rep != null && !rep.IsError()) {
+            RedisReply? rep = await this.CommandRedisLockedAsync(safeDb, args);
+            if (args[0].ToUpper() == "SELECT" && args.Count >= 2 && rep != null && !rep!.IsError()) {
                 int switched = DbSession.ParseRedisDbIndex(args[1]);
                 this.activeRedisSelectedDb = switched;
                 this.profile.redisDb = switched;
@@ -725,7 +727,7 @@ public partial class DbSession {
     // 批量非阻塞删除指定逻辑库内的 Key：优先使用 Redis 4.0+ 后台线程回收内存的 UNLINK，老版本自动回退 DEL。
     public async QueryOutcome DeleteRedisKeysInDbAsync(int dbIndex, List<string> keys) {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
-        if (!this.IsConnected() || this.redisClient == null || keys == null || keys.Count == 0) {
+        if (!this.IsConnected() || keys == null || keys.Count == 0) {
             return QueryOutcome.Fail("UNLINK", "未选择要删除的 Redis Key", 0L);
         }
         if (this.profile.readOnly) {
@@ -734,8 +736,8 @@ public partial class DbSession {
         await this.AcquireRedisGateAsync();
         try {
             int safeDb = dbIndex >= 0 ? dbIndex : 0;
-            if (!(await this.SelectRedisDbLockedAsync(safeDb))) {
-                return QueryOutcome.Fail("SELECT", "切换 Redis 逻辑库失败", DateTime.GetCurrentUnixMilliseconds() - t0);
+            if (!(await this.EnsureRedisAliveLockedAsync(safeDb)) || this.redisClient == null) {
+                return QueryOutcome.Fail("SELECT", "连接已断开且重连失败: " + this.lastError, DateTime.GetCurrentUnixMilliseconds() - t0);
             }
             int removedTotal = 0;
             int offset = 0;
@@ -747,16 +749,16 @@ public partial class DbSession {
                 for (int i = 0; i < chunk; i = i + 1) {
                     args.Add(keys[offset + i]);
                 }
-                RedisReply rep = await this.redisClient!.CommandAsync(args);
-                if (rep != null && rep.IsError() && rep.AsString().ToLower().IndexOf("unknown command", 0) >= 0) {
+                RedisReply? rep = await this.CommandRedisLockedAsync(safeDb, args);
+                if (rep != null && rep!.IsError() && rep!.AsString().ToLower().IndexOf("unknown command", 0) >= 0) {
                     args[0] = "DEL";
-                    rep = await this.redisClient!.CommandAsync(args);
+                    rep = await this.CommandRedisLockedAsync(safeDb, args);
                 }
-                if (rep != null && rep.IsError()) {
-                    return QueryOutcome.Fail("UNLINK", rep.AsString(), DateTime.GetCurrentUnixMilliseconds() - t0);
+                if (rep != null && rep!.IsError()) {
+                    return QueryOutcome.Fail("UNLINK", rep!.AsString(), DateTime.GetCurrentUnixMilliseconds() - t0);
                 }
                 if (rep != null) {
-                    removedTotal = removedTotal + (int)rep.integer64;
+                    removedTotal = removedTotal + (int)rep!.integer64;
                 }
                 offset = offset + chunk;
             }

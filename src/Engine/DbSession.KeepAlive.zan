@@ -1,0 +1,473 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Data.Redis;
+
+namespace ZanDBAdmin;
+
+// DbSession 三层连接保活与断线透明自愈分片：
+// 1. 逻辑会话与物理套接字解耦：只要用户未显式点击“断开”，空闲被服务端 wait_timeout / NAT 网关踢掉物理连接后，
+//    左侧对象树与已打开表/查询标签页保持原位不坍塌，后台或下次操作自动重建底层连接；
+// 2. 空闲定时轻量心跳（KeepAliveTickAsync）：按 ConnectionProfile.keepAliveSec（默认 60s，可设 30s/60s/120s/300s 或关闭）
+//    仅在连接空闲达阈值且无在途任务时发送协议级轻量探针（MySQL/MariaDB 原生 COM_PING、Redis PING、Firebird RDB$DATABASE、其余引擎 SELECT 1），
+//    覆盖主会话连接与所有独立查询页签槽位（含 __perf_monitor__ 监控连接）；
+// 3. 半开连接透明重连与上下文还原：当电脑休眠唤醒、网络闪断或服务端主动断连导致首次读写遭遇 EOF/Broken pipe 时，
+//    非事务操作自动透明重连、恢复当前激活库/Schema（USE / SET search_path / Redis SELECT dbN）并无感重试一次；
+//    若连接正处于未提交显式事务（BEGIN），严禁静默伪造重连（服务端已回滚），立即清理过期事务标志并回报明确诊断。
+public partial class DbSession {
+    public long lastMainTouchMs = 0L;
+    public long keepAlivePingCount = 0L;
+    public long autoReconnectCount = 0L;
+
+    public void TouchMain() {
+        this.lastMainTouchMs = DateTime.GetCurrentUnixMilliseconds();
+    }
+
+    // 检查底层物理传输句柄当前是否仍处于打开态（区别于 IsConnected() 表达的用户逻辑会话存活态）。
+    public bool HasLiveTransport() {
+        if (!this.connected) { return false; }
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            return this.redisClient != null;
+        }
+        return this.sqlConn != null && this.sqlConn!.IsConnected();
+    }
+
+    public bool IsKeepAliveEligible() {
+        if (!this.connected) { return false; }
+        if (EngineKind.IsFileBased(this.profile.engine)) { return false; }
+        return this.profile.keepAliveSec > 0;
+    }
+
+    public int EffectiveKeepAliveIntervalMs() {
+        int sec = this.profile != null ? this.profile.keepAliveSec : 60;
+        if (sec <= 0) { return 0; }
+        if (sec < 10) { sec = 10; }
+        if (sec > 3600) { sec = 3600; }
+        return sec * 1000;
+    }
+
+    public string EffectiveActiveDatabase() {
+        if (this.catalog != null && this.catalog.currentDatabase != null && this.catalog.currentDatabase.Trim().Length > 0) {
+            return this.catalog.currentDatabase.Trim();
+        }
+        if (this.profile != null && this.profile.database != null && this.profile.database.Trim().Length > 0) {
+            return this.profile.database.Trim();
+        }
+        return "";
+    }
+
+    // 识别网络抖动、服务端 wait_timeout 空闲回收、NAT 网关老化或半开连接导致的瞬态传输断连错误，
+    // 严格排除 SQL 语法错误、主键冲突、权限拒绝等业务层 SQL 错误（避免对真实 SQL 错误做无意义重连）。
+    public static bool IsTransientDisconnectError(string rawErr) {
+        if (rawErr == null || rawErr.Length == 0) { return false; }
+        string low = rawErr.ToLower();
+        return low.IndexOf("connection is closed", 0) >= 0
+            || low.IndexOf("connection closed", 0) >= 0
+            || low.IndexOf("closed by server", 0) >= 0
+            || low.IndexOf("server has gone away", 0) >= 0
+            || low.IndexOf("lost connection", 0) >= 0
+            || low.IndexOf("failed to send", 0) >= 0
+            || low.IndexOf("truncated mysql packet", 0) >= 0
+            || low.IndexOf("unexpected eof", 0) >= 0
+            || low.IndexOf("truncated resp reply", 0) >= 0
+            || low.IndexOf("broken pipe", 0) >= 0
+            || low.IndexOf("connection reset", 0) >= 0
+            || low.IndexOf("epipe", 0) >= 0
+            || low.IndexOf("econnreset", 0) >= 0
+            || low.IndexOf("not connected", 0) >= 0
+            || low.IndexOf("no connection to the server", 0) >= 0
+            || low.IndexOf("server closed the connection", 0) >= 0
+            || low.IndexOf("terminating connection", 0) >= 0
+            || low.IndexOf("communication link failure", 0) >= 0
+            || low.IndexOf("transport endpoint", 0) >= 0
+            || low.IndexOf("socket is not connected", 0) >= 0
+            || low.IndexOf("10053", 0) >= 0
+            || low.IndexOf("10054", 0) >= 0;
+    }
+
+    public static bool IsRedisDisconnectReply(RedisReply? rep) {
+        if (rep == null) { return true; }
+        if (!rep!.IsError()) { return false; }
+        string msg = rep!.AsString();
+        if (msg == null || msg.Length == 0) { return false; }
+        string low = msg.ToLower();
+        return low.IndexOf("connection closed", 0) >= 0
+            || low.IndexOf("truncated resp reply", 0) >= 0
+            || low.IndexOf("failed to acquire redis", 0) >= 0
+            || low.IndexOf("broken pipe", 0) >= 0
+            || low.IndexOf("connection reset", 0) >= 0;
+    }
+
+    // 物理连接重建或新建查询页签独立槽位后，自动对齐当前会话已选中的活动数据库 / Schema 上下文。
+    internal async void RestoreSqlSessionContextAsync(IDbConnection conn) {
+        if (conn == null || !conn.IsConnected()) { return; }
+        string targetDb = this.EffectiveActiveDatabase();
+        if (targetDb.Length == 0) { return; }
+        int kind = this.profile.engine;
+        int prov = conn.GetProvider();
+        try {
+            if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
+                string profileDb = this.profile.database != null ? this.profile.database.Trim() : "";
+                if (targetDb != profileDb) {
+                    string q = Dialect.QuoteIdentifier(prov, targetDb);
+                    await conn.ExecuteAsync("USE " + q, new DbParams());
+                }
+            } else if (EngineKind.IsPgFamily(kind)) {
+                string q = Dialect.QuoteIdentifier(prov, targetDb);
+                await conn.ExecuteAsync("SET search_path TO " + q, new DbParams());
+            }
+        } catch (Exception) { }
+    }
+
+    internal async bool PingSqlConnectionAsync(IDbConnection? conn) {
+        if (conn == null || !conn!.IsConnected()) { return false; }
+        MySql8Client? mc = conn as MySql8Client;
+        if (mc != null) {
+            return await mc!.PingAsync();
+        }
+        int kind = this.profile.engine;
+        try {
+            if (kind == EngineKind.Firebird) {
+                DbResult fbRes = await conn!.QueryAsync("SELECT 1 FROM RDB$DATABASE");
+                return fbRes != null && conn!.IsConnected();
+            }
+            DbResult res = await conn!.QueryAsync("SELECT 1");
+            return res != null && conn!.IsConnected();
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            return false;
+        }
+    }
+
+    // 强制关闭已失效的主 SQL 物理句柄并重新握手建连、恢复活动库上下文。
+    public async bool ReconnectMainSqlAsync() {
+        if (!this.connected || EngineKind.IsRedis(this.profile.engine) || this.inTransaction) {
+            return false;
+        }
+        IDbConnection? prev = this.sqlConn;
+        this.sqlConn = null;
+        if (prev != null) {
+            try { prev!.Close(); } catch (Exception) { }
+        }
+        try {
+            IDbConnection? fresh = await this.OpenStandaloneSqlConnectionAsync();
+            if (fresh != null && fresh!.IsConnected()) {
+                await this.RestoreSqlSessionContextAsync(fresh!);
+                this.sqlConn = fresh;
+                this.inTransaction = false;
+                this.autoReconnectCount = this.autoReconnectCount + 1L;
+                this.TouchMain();
+                return true;
+            }
+            if (fresh != null) {
+                try { fresh!.Close(); } catch (Exception) { }
+            }
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+        }
+        return false;
+    }
+
+    // 主 SQL 连接带断线透明重连的查询封装（供 RunCommand、BrowseTableSorted、CrudEngine、SchemaIntrospector 共用）。
+    public async DbResult QueryMainWithReconnectAsync(string sql, DbParams? prms) {
+        if (!(await this.EnsureBrowseConnAliveAsync()) || this.sqlConn == null) {
+            throw new Exception("数据库连接已断开且自动重连失败: " + this.lastError);
+        }
+        bool hasParams = (prms != null && prms!.Count() > 0);
+        try {
+            DbResult res = hasParams
+                ? await this.sqlConn!.QueryAsync(sql, prms!)
+                : await this.sqlConn!.QueryAsync(sql);
+            this.TouchMain();
+            return res;
+        } catch (Exception ex) {
+            bool dead = (this.sqlConn == null || !this.sqlConn!.IsConnected() || DbSession.IsTransientDisconnectError(ex.Message));
+            if (dead && this.inTransaction) {
+                this.inTransaction = false;
+                if (this.sqlConn != null) {
+                    try { this.sqlConn!.Close(); } catch (Exception) { }
+                    this.sqlConn = null;
+                }
+                throw new Exception("连接在空闲期间已断开，未提交的显式事务已被服务端自动回滚，请重新执行事务 (" + ex.Message + ")");
+            }
+            if (dead && !this.inTransaction && this.connected) {
+                if (await this.ReconnectMainSqlAsync() && this.sqlConn != null) {
+                    DbResult retryRes = hasParams
+                        ? await this.sqlConn!.QueryAsync(sql, prms!)
+                        : await this.sqlConn!.QueryAsync(sql);
+                    this.TouchMain();
+                    return retryRes;
+                }
+            }
+            throw ex;
+        }
+    }
+
+    // 主 SQL 连接带断线透明重连的执行封装。
+    public async int ExecuteMainWithReconnectAsync(string sql, DbParams? prms) {
+        if (!(await this.EnsureBrowseConnAliveAsync()) || this.sqlConn == null) {
+            throw new Exception("数据库连接已断开且自动重连失败: " + this.lastError);
+        }
+        bool hasParams = (prms != null && prms!.Count() > 0);
+        try {
+            int aff = hasParams
+                ? await this.sqlConn!.ExecuteAsync(sql, prms!)
+                : await this.sqlConn!.ExecuteAsync(sql);
+            this.TouchMain();
+            return aff;
+        } catch (Exception ex) {
+            bool dead = (this.sqlConn == null || !this.sqlConn!.IsConnected() || DbSession.IsTransientDisconnectError(ex.Message));
+            if (dead && this.inTransaction) {
+                this.inTransaction = false;
+                if (this.sqlConn != null) {
+                    try { this.sqlConn!.Close(); } catch (Exception) { }
+                    this.sqlConn = null;
+                }
+                throw new Exception("连接在空闲期间已断开，未提交的显式事务已被服务端自动回滚，请重新执行事务 (" + ex.Message + ")");
+            }
+            if (dead && !this.inTransaction && this.connected) {
+                if (await this.ReconnectMainSqlAsync() && this.sqlConn != null) {
+                    int retryAff = hasParams
+                        ? await this.sqlConn!.ExecuteAsync(sql, prms!)
+                        : await this.sqlConn!.ExecuteAsync(sql);
+                    this.TouchMain();
+                    return retryAff;
+                }
+            }
+            throw ex;
+        }
+    }
+
+    public async string ScalarMainWithReconnectAsync(string sql) {
+        DbResult r = await this.QueryMainWithReconnectAsync(sql, null);
+        return (r != null && r.RowCount() > 0 && r.ColumnCount() > 0) ? r.GetString(0, 0) : "";
+    }
+
+    // ---- Redis 独立物理连接工厂与门内透明重连 ----
+
+    internal async RedisClient? OpenStandaloneRedisClientAsync(int targetDb) {
+        string rawHost = (this.profile.host != null && this.profile.host.Trim().Length > 0)
+            ? this.profile.host.Trim()
+            : "127.0.0.1";
+        string host = DbSession.NormalizeTcpHost(rawHost);
+        int port = this.profile.port > 0 ? this.profile.port : EngineKind.DefaultPort(EngineKind.Redis);
+        int safeDb = targetDb >= 0 ? targetDb : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
+
+        if (this.profile.useTls) {
+            RedisClient.SetTlsVerify(false);
+        }
+        RedisOptions opt = new RedisOptions();
+        opt.host = host;
+        opt.port = port;
+        opt.user = this.profile.user;
+        opt.password = this.profile.password;
+        opt.database = safeDb;
+        opt.ssl = this.profile.useTls;
+        opt.connectTimeoutMs = 4000;
+
+        RedisClient rc = await RedisClient.ConnectAsync(opt);
+        if (rc == null) {
+            this.lastError = DbSession.FormatConnectError(EngineKind.Redis, rawHost, port, "connect refused or timeout");
+            return null;
+        }
+        bool pong = false;
+        try {
+            pong = await rc.PingAsync();
+        } catch (Exception pex) {
+            try { rc.Close(); } catch (Exception) { }
+            this.lastError = DbSession.FormatConnectError(EngineKind.Redis, rawHost, port, pex.Message);
+            return null;
+        }
+        if (!pong) {
+            try { rc.Close(); } catch (Exception) { }
+            this.lastError = "Redis PING 握手失败 (" + rawHost + ":" + Convert.ToString(port) + ")";
+            return null;
+        }
+        return rc;
+    }
+
+    // 调用前须已持有 AcquireRedisGateAsync 门锁：关闭失效 Redis 句柄并重连至 targetDb。
+    internal async bool ReconnectRedisLockedAsync(int targetDb) {
+        if (!this.connected || !EngineKind.IsRedis(this.profile.engine)) {
+            return false;
+        }
+        int safeDb = targetDb >= 0 ? targetDb : (this.activeRedisSelectedDb >= 0 ? this.activeRedisSelectedDb : 0);
+        RedisClient? old = this.redisClient;
+        this.redisClient = null;
+        if (old != null) {
+            try { old!.Close(); } catch (Exception) { }
+        }
+        RedisClient? fresh = await this.OpenStandaloneRedisClientAsync(safeDb);
+        if (fresh == null) {
+            return false;
+        }
+        this.redisClient = fresh;
+        this.activeRedisSelectedDb = safeDb;
+        this.autoReconnectCount = this.autoReconnectCount + 1L;
+        this.TouchMain();
+        return true;
+    }
+
+    // 调用前须已持有 AcquireRedisGateAsync 门锁：确保 Redis 连接存活并切换到 targetDb（若连接在空闲期被服务端 timeout 关闭则透明重连）。
+    internal async bool EnsureRedisAliveLockedAsync(int targetDb) {
+        int safeDb = targetDb >= 0 ? targetDb : (this.profile.redisDb >= 0 ? this.profile.redisDb : 0);
+        if (this.redisClient == null) {
+            return await this.ReconnectRedisLockedAsync(safeDb);
+        }
+        if (safeDb != this.activeRedisSelectedDb) {
+            bool selOk = false;
+            try {
+                selOk = await this.redisClient!.SelectAsync(safeDb);
+            } catch (Exception) {
+                selOk = false;
+            }
+            if (selOk) {
+                this.activeRedisSelectedDb = safeDb;
+                this.TouchMain();
+                return true;
+            }
+            return await this.ReconnectRedisLockedAsync(safeDb);
+        }
+        return true;
+    }
+
+    // 调用前须已持有 AcquireRedisGateAsync 门锁：执行单条 Redis 命令，若遇到服务端空闲断连（EOF / connection closed）自动重连还原 dbN 并无感重试一次。
+    internal async RedisReply? CommandRedisLockedAsync(int targetDb, List<string> args) {
+        if (args == null || args.Count == 0) { return null; }
+        int safeDb = targetDb >= 0 ? targetDb : this.activeRedisSelectedDb;
+        if (!(await this.EnsureRedisAliveLockedAsync(safeDb)) || this.redisClient == null) {
+            RedisReply failRep = new RedisReply();
+            failRep.kind = RedisReply.ERROR;
+            failRep.str = this.lastError.Length > 0 ? this.lastError : "Redis 连接已断开且自动重连失败";
+            failRep.len = failRep.str.Length;
+            return failRep;
+        }
+
+        RedisReply? rep = null;
+        bool threw = false;
+        try {
+            rep = await this.redisClient!.CommandAsync(args);
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            threw = true;
+        }
+
+        if (!threw && !DbSession.IsRedisDisconnectReply(rep)) {
+            this.TouchMain();
+            return rep;
+        }
+
+        if (await this.ReconnectRedisLockedAsync(safeDb) && this.redisClient != null) {
+            RedisReply retryRep = await this.redisClient!.CommandAsync(args);
+            this.TouchMain();
+            return retryRep;
+        }
+        if (rep != null) { return rep; }
+        RedisReply errOut = new RedisReply();
+        errOut.kind = RedisReply.ERROR;
+        errOut.str = this.lastError.Length > 0 ? this.lastError : "Redis 连接已断开";
+        errOut.len = errOut.str.Length;
+        return errOut;
+    }
+
+    // ---- 周期性空闲心跳巡检（主连接 + 所有独立查询页签槽位） ----
+
+    public async int KeepAliveTickAsync(long nowMs) {
+        if (!this.IsKeepAliveEligible()) { return 0; }
+        int intervalMs = this.EffectiveKeepAliveIntervalMs();
+        if (intervalMs <= 0) { return 0; }
+        long now = nowMs > 0L ? nowMs : DateTime.GetCurrentUnixMilliseconds();
+        int pinged = 0;
+
+        if (EngineKind.IsRedis(this.profile.engine)) {
+            if (this.lastMainTouchMs <= 0L || now - this.lastMainTouchMs >= (long)intervalMs) {
+                await this.AcquireRedisGateAsync();
+                try {
+                    int keepDb = this.activeRedisSelectedDb >= 0 ? this.activeRedisSelectedDb : this.profile.redisDb;
+                    bool alive = false;
+                    if (this.redisClient != null) {
+                        try {
+                            alive = await this.redisClient!.PingAsync();
+                        } catch (Exception) {
+                            alive = false;
+                        }
+                    }
+                    if (alive) {
+                        this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                        this.TouchMain();
+                        pinged = pinged + 1;
+                    } else if (await this.ReconnectRedisLockedAsync(keepDb)) {
+                        this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                        pinged = pinged + 1;
+                    }
+                } finally {
+                    this.ReleaseRedisGate();
+                }
+            }
+            return pinged;
+        }
+
+        // 1. 巡检主浏览 / 元数据 SQL 连接
+        if (this.lastMainTouchMs <= 0L || now - this.lastMainTouchMs >= (long)intervalMs) {
+            bool ok = await this.PingSqlConnectionAsync(this.sqlConn);
+            if (ok) {
+                this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                this.TouchMain();
+                pinged = pinged + 1;
+            } else if (!this.inTransaction) {
+                if (await this.ReconnectMainSqlAsync()) {
+                    this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                    pinged = pinged + 1;
+                }
+            } else {
+                // 主连接处于未提交事务但物理连接已被服务端断开：清理失效句柄与过期事务标记
+                this.inTransaction = false;
+                if (this.sqlConn != null) {
+                    try { this.sqlConn!.Close(); } catch (Exception) { }
+                    this.sqlConn = null;
+                }
+            }
+        }
+
+        // 2. 巡检所有已打开的独立查询页签槽位（含 __perf_monitor__ 监控槽位）
+        List<QueryTabSlot> slots = new List<QueryTabSlot>();
+        lock (this.tabSlotsLock) {
+            foreach (QueryTabSlot s in this.tabSlots.Values) {
+                if (s != null && !s.sharedFallback && !s.isRunning && s.sqlConn != null) {
+                    slots.Add(s);
+                }
+            }
+        }
+
+        for (int i = 0; i < slots.Count; i = i + 1) {
+            QueryTabSlot slot = slots[i];
+            if (slot.isRunning || slot.sqlConn == null) { continue; }
+            if (slot.lastActiveAtMs > 0L && now - slot.lastActiveAtMs < (long)intervalMs) {
+                continue;
+            }
+            bool slotOk = await this.PingSqlConnectionAsync(slot.sqlConn);
+            if (slotOk) {
+                slot.lastActiveAtMs = now;
+                this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                pinged = pinged + 1;
+            } else if (!slot.inTransaction) {
+                DbSession.DisposeSlotConnection(slot);
+                await this.EnsureTabSlotOpenAsync(slot.tabId);
+                if (slot.sqlConn != null && slot.sqlConn!.IsConnected()) {
+                    slot.lastActiveAtMs = now;
+                    this.autoReconnectCount = this.autoReconnectCount + 1L;
+                    this.keepAlivePingCount = this.keepAlivePingCount + 1L;
+                    pinged = pinged + 1;
+                }
+            } else {
+                DbSession.DisposeSlotConnection(slot);
+            }
+        }
+        return pinged;
+    }
+
+    public int KeepAliveTickSync(long nowMs) {
+        return await this.KeepAliveTickAsync(nowMs);
+    }
+}

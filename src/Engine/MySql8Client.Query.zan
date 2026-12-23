@@ -712,6 +712,45 @@ public partial class MySql8Client : IDbConnection {
     public void Commit() { this.Execute("COMMIT"); }
     public void Rollback() { this.Execute("ROLLBACK"); }
 
+    // 原生 MySQL Wire 协议 COM_PING (0x0e)：单字节载荷零 SQL 语法解析开销，5 秒读超时快速判定半开断连，
+    // 且不会隐式提交或污染已开启的未提交事务（START TRANSACTION）。
+    public async bool PingAsync() {
+        await this.AcquireGateAsync();
+        try {
+            if (!this.connected) { return false; }
+            byte[] pingPay = new byte[2];
+            pingPay[0] = (byte)14;
+            if (await this.WritePacketBytesAsync(pingPay, 1, 0) <= 0) {
+                this.lastError = "failed to send MySQL COM_PING";
+                this.CloseTransportOnly();
+                return false;
+            }
+            byte[]? pkt = await this.ReadPacketWithTimeoutAsync(5000);
+            if (pkt == null || this.lastLen < 1) {
+                if (this.lastError.Length == 0) { this.lastError = "MySQL COM_PING timeout or EOF"; }
+                this.CloseTransportOnly();
+                return false;
+            }
+            int b0 = pkt![0] & 255;
+            if (b0 == 0 || this.IsEofPacket(pkt!)) {
+                return true;
+            }
+            if (b0 == 255) {
+                int code = 0;
+                this.lastError = MySql8Client.DecodeErrPacket(pkt!, this.lastLen, "ping err", out code);
+                this.lastNumber = code;
+            } else {
+                this.lastError = "unexpected MySQL COM_PING packet header: " + Convert.ToString(b0);
+            }
+            this.CloseTransportOnly();
+            return false;
+        } finally {
+            this.ReleaseGate();
+        }
+    }
+
+    public bool Ping() { return await this.PingAsync(); }
+
     public int GetProvider() { return this.providerId; }
     public string GetError() { return this.lastError; }
     public bool IsConnected() { return this.connected; }

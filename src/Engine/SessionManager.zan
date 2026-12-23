@@ -49,6 +49,31 @@ public class SessionManager {
         return this.ConnectedSessions().Count;
     }
 
+    public bool HasKeepAliveEligibleSession() {
+        foreach (DbSession s in this.sessions.Values) {
+            if (s != null && s.IsKeepAliveEligible()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public async int KeepAliveAllAsync(long nowMs) {
+        List<DbSession> activeList = this.ConnectedSessions();
+        int totalPinged = 0;
+        for (int i = 0; i < activeList.Count; i = i + 1) {
+            DbSession s = activeList[i];
+            if (s != null && s.IsKeepAliveEligible()) {
+                totalPinged = totalPinged + (await s.KeepAliveTickAsync(nowMs));
+            }
+        }
+        return totalPinged;
+    }
+
+    public int KeepAliveAllSync(long nowMs) {
+        return await this.KeepAliveAllAsync(nowMs);
+    }
+
     public async DbSession? OpenAndActivateAsync(ConnectionProfile profile) {
         if (profile == null) { return null; }
         DbSession? existing = this.GetById(profile.id);
@@ -99,16 +124,16 @@ public class SessionManager {
             if (sess.catalog != null) {
                 sess.catalog.SetActiveDatabaseView(cleanDb);
             }
-            if (!sess.inTransaction && sess.sqlConn != null && sess.sqlConn!.IsConnected()) {
+            if (!sess.inTransaction) {
                 if (EngineKind.IsMySqlFamily(kind) || kind == EngineKind.SqlServer || kind == EngineKind.TDengine) {
                     if (sess.profile.database != cleanDb) {
                         string q = Dialect.QuoteIdentifier(sess.ProviderId(), cleanDb);
-                        await sess.sqlConn!.ExecuteAsync("USE " + q, new DbParams());
+                        await sess.ExecuteMainWithReconnectAsync("USE " + q, null);
                         sess.profile.database = cleanDb;
                     }
                 } else if (EngineKind.IsPgFamily(kind)) {
                     string q = Dialect.QuoteIdentifier(sess.ProviderId(), cleanDb);
-                    await sess.sqlConn!.ExecuteAsync("SET search_path TO " + q, new DbParams());
+                    await sess.ExecuteMainWithReconnectAsync("SET search_path TO " + q, null);
                 }
             }
             return true;

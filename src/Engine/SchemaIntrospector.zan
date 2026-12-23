@@ -23,6 +23,29 @@ public class SchemaIntrospector {
         return await SchemaIntrospector.LoadDatabaseObjectsAsync(session, dbName);
     }
 
+    // 执行多条元数据 SQL 前确保主 SQL 连接存活（空闲超 15s 的非文件连接先做轻量 Ping 探测，若遭遇半开断连立即重连）。
+    static async bool EnsureSqlIntrospectReadyAsync(DbSession session) {
+        if (session == null || !session.IsConnected() || EngineKind.IsRedis(session.profile.engine)) {
+            return false;
+        }
+        if (!(await session.EnsureBrowseConnAliveAsync()) || session.sqlConn == null) {
+            return false;
+        }
+        if (!EngineKind.IsFileBased(session.profile.engine) && !session.inTransaction) {
+            long now = DateTime.GetCurrentUnixMilliseconds();
+            if (session.lastMainTouchMs > 0L && now - session.lastMainTouchMs >= 15000L) {
+                if (!(await session.PingSqlConnectionAsync(session.sqlConn))) {
+                    if (!(await session.ReconnectMainSqlAsync()) || session.sqlConn == null) {
+                        return false;
+                    }
+                } else {
+                    session.TouchMain();
+                }
+            }
+        }
+        return session.sqlConn != null && session.sqlConn!.IsConnected();
+    }
+
     public static async SchemaCatalog RefreshCatalogAsync(DbSession session) {
         SchemaCatalog cat = new SchemaCatalog();
         if (session == null || !session.IsConnected()) { return cat; }
@@ -32,6 +55,9 @@ public class SchemaIntrospector {
             await SchemaIntrospector.LoadRedisCatalogAsync(session, cat);
             session.catalog = cat;
             return cat;
+        }
+        if (!(await SchemaIntrospector.EnsureSqlIntrospectReadyAsync(session))) {
+            return session.catalog != null ? session.catalog : cat;
         }
 
         if (kind == EngineKind.SQLite) {
@@ -49,7 +75,7 @@ public class SchemaIntrospector {
         } else {
             await SchemaIntrospector.LoadGenericInfoSchemaAsync(session, cat);
         }
-
+        session.TouchMain();
         session.catalog = cat;
         return cat;
     }
@@ -57,6 +83,9 @@ public class SchemaIntrospector {
     // 按需加载或刷新多库连接下指定数据库（或 PG Schema）的表/视图与列元数据，不影响其他已展开数据库的缓存。
     public static async bool LoadDatabaseObjectsAsync(DbSession session, string dbName) {
         if (session == null || !session.IsConnected() || session.catalog == null || dbName == null || dbName.Trim().Length == 0) {
+            return false;
+        }
+        if (!(await SchemaIntrospector.EnsureSqlIntrospectReadyAsync(session))) {
             return false;
         }
         string cleanDb = dbName.Trim();
@@ -78,7 +107,7 @@ public class SchemaIntrospector {
         if (!ok) {
             return false;
         }
-
+        session.TouchMain();
         SchemaDbEntry target = cat.EnsureDbEntry(cleanDb, isSys);
         target.tables = scratch.tables;
         target.views = scratch.views;
@@ -93,6 +122,7 @@ public class SchemaIntrospector {
     public static async bool LoadTableDetailAsync(DbSession session, TableMeta table) {
         if (session == null || !session.IsConnected() || table == null) { return false; }
         if (EngineKind.IsRedis(session.profile.engine)) { return false; }
+        if (!(await SchemaIntrospector.EnsureSqlIntrospectReadyAsync(session))) { return false; }
         int kind = session.profile.engine;
 
         TableMeta scratch = new TableMeta(table.name, table.kind);

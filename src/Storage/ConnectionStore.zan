@@ -350,6 +350,7 @@ public class ConnectionStore {
         o.PutInt("redisDb", (long)p.redisDb);
         o.PutBool("useTls", p.useTls);
         o.PutBool("readOnly", p.readOnly);
+        o.PutInt("keepAliveSec", (long)p.keepAliveSec);
         o.PutStr("colorTag", p.colorTag);
         return o;
     }
@@ -402,6 +403,11 @@ public class ConnectionStore {
         if (vTls != null) { p.useTls = vTls.Bool(); }
         JsonValue? vRo = o.Get("readOnly");
         if (vRo != null) { p.readOnly = vRo.Bool(); }
+        JsonValue? vKa = o.Get("keepAliveSec");
+        if (vKa != null) {
+            int ka = vKa.Int();
+            p.keepAliveSec = ka < 0 ? 60 : (ka > 3600 ? 3600 : ka);
+        }
         JsonValue? vColor = o.Get("colorTag");
         if (vColor != null) { p.colorTag = vColor.Str(); }
         return p;
