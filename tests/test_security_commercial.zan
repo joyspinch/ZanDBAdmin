@@ -452,6 +452,48 @@ public class DbAdminSecurityCommercialTest {
         string inStr = DataExporter.BuildSqlInClause(strRes, 0, null, null, Zan.Data.Orm.DbProvider.SQLite);
         Check(inStr == "\"tag\" IN ('o''clock', 'ok')", "DataExporter.BuildSqlInClause quotes & escapes string values: " + inStr);
 
+        // 7. SqlParamBinder & GlobalDataSearcher
+        string tplSql = "SELECT amount::numeric, ':skip_lit' AS s -- :skip_line\n/* {{skip_blk}} */\nFROM orders WHERE user_id = :user_id AND status = {{status}} AND note IS NOT :opt_null AND tag = :quote_str;";
+        List<string> pNames = SqlParamBinder.ExtractParams(tplSql);
+        Check(pNames.Count == 4 && pNames[0] == "user_id" && pNames[1] == "status" && pNames[2] == "opt_null" && pNames[3] == "quote_str",
+            "SqlParamBinder.ExtractParams ignores quotes/comments/::casts & preserves order");
+        Dictionary<string, string> pVals = new Dictionary<string, string>();
+        pVals["user_id"] = "42";
+        pVals["status"] = "paid";
+        pVals["opt_null"] = "NULL";
+        pVals["quote_str"] = "o'clock";
+        string boundSql = SqlParamBinder.BindParams(tplSql, pVals);
+        Check(boundSql.IndexOf("amount::numeric") >= 0
+            && boundSql.IndexOf("':skip_lit'") >= 0
+            && boundSql.IndexOf("user_id = 42") >= 0
+            && boundSql.IndexOf("status = 'paid'") >= 0
+            && boundSql.IndexOf("IS NOT NULL") >= 0
+            && boundSql.IndexOf("tag = 'o''clock'") >= 0,
+            "SqlParamBinder.BindParams binds numeric/NULL/quoted strings safely");
+
+        string searchDir = root + "/search_sample";
+        Directory.CreateDirectoryRecursive(searchDir);
+        ConnectionProfile sampleProf = SampleDatabase.CreateDefaultProfile(searchDir);
+        SessionManager sMgr = new SessionManager();
+        DbSession? searchSess = sMgr.OpenAndActivateSync(sampleProf);
+        Check(searchSess != null && searchSess!.IsConnected(), "GlobalDataSearcher sample SQLite session connected");
+        if (searchSess != null && searchSess!.IsConnected()) {
+            GlobalSearchReport gRep = GlobalDataSearcher.SearchDatabaseSync(searchSess!, "lin_wei", false, 20, 50);
+            bool hitUsers = false;
+            for (int hi = 0; hi < gRep.hits.Count; hi = hi + 1) {
+                if (gRep.hits[hi].tableName == "users" && gRep.hits[hi].matchedColumn == "username"
+                    && gRep.hits[hi].matchedRows >= 1 && gRep.hits[hi].filterWhere.Length > 0) {
+                    hitUsers = true;
+                }
+            }
+            Check(gRep.scannedTables >= 4 && hitUsers,
+                "GlobalDataSearcher.SearchDatabaseSync finds lin_wei in users table with filterWhere");
+            GlobalSearchReport exactRep = GlobalDataSearcher.SearchDatabaseSync(searchSess!, "ORD-2026-0001", true, 20, 50);
+            Check(exactRep.hits.Count == 1 && exactRep.hits[0].tableName == "orders" && exactRep.hits[0].matchedColumn == "order_no",
+                "GlobalDataSearcher.SearchDatabaseSync exactMatch finds ORD-2026-0001 in orders.order_no");
+            sMgr.CloseSession(sampleProf.id);
+        }
+
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));

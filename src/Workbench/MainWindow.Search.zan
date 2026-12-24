@@ -1,0 +1,264 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 全库跨表数据搜索与 SQL 参数化模板运行弹窗分片：
+// 1. 全库跨表搜索：输入关键字扫描当前库全部表，命中结果双击即跳转对应数据表并自动带上筛选条件；
+// 2. SQL 参数化模板：运行含 :param / {{param}} 的 SQL 时自动弹窗填值并记忆上次填写值，不覆盖编辑器原模板。
+public partial class MainWindow {
+    string pendingBoundQuerySql = "";
+    Dictionary<string, string> lastSqlParamValues = new Dictionary<string, string>();
+    List<string> activeParamNames = new List<string>();
+    List<Input> activeParamInputs = new List<Input>();
+    string activeParamTemplateSql = "";
+    bool activeParamRunAll = false;
+    bool activeParamBypassGuard = false;
+
+    Input? globalSearchInput = null;
+    Checkbox? globalSearchExactChk = null;
+    Label? globalSearchStatusLbl = null;
+    Panel? globalSearchGridHost = null;
+    List<GlobalSearchHit> lastGlobalSearchHits = new List<GlobalSearchHit>();
+
+    // ---- 1. SQL 参数化模板变量运行前自动弹窗填值 ----
+
+    bool TryPromptSqlParamsBeforeRun(string targetSql, bool runAll, bool bypassSafetyGuard) {
+        List<string> pNames = SqlParamBinder.ExtractParams(targetSql);
+        if (pNames.Count == 0) { return false; }
+
+        this.activeParamNames = pNames;
+        this.activeParamInputs.Clear();
+        this.activeParamTemplateSql = targetSql;
+        this.activeParamRunAll = runAll;
+        this.activeParamBypassGuard = bypassSafetyGuard;
+
+        Modal m = new Modal("填写 SQL 模板参数 (" + Convert.ToString(pNames.Count) + " 项)");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Label hint = new Label("检测到 SQL 模板变量（数值/NULL/TRUE/FALSE 原样代入，文本自动加单引号转义，原编辑器模板不会被覆盖）：");
+        hint.wrap = true;
+        body.Add(hint);
+
+        ScrollColumn sc = new ScrollColumn();
+        sc.InlineStyle("max-height: 260px;");
+        for (int i = 0; i < pNames.Count; i = i + 1) {
+            string pn = pNames[i];
+            Panel row = Panel.Column();
+            row.AddClass("db-insp-field");
+            Label lbl = new Label(":" + pn);
+            lbl.AddClass("db-insp-key");
+            Input inp = new Input("输入参数 " + pn + " 的值（如 1001、paid 或 NULL）");
+            string prev = "";
+            if (this.lastSqlParamValues.TryGetValue(pn, out prev)) {
+                inp.SetText(prev);
+            }
+            this.activeParamInputs.Add(inp);
+            row.Add(lbl);
+            row.Add(inp);
+            sc.Add(row);
+        }
+        body.Add(sc);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+        Button okBtn = new Button("代入参数并执行").Primary();
+        okBtn.Click.Add(() => {
+            Dictionary<string, string> vals = new Dictionary<string, string>();
+            for (int i = 0; i < this.activeParamNames.Count && i < this.activeParamInputs.Count; i = i + 1) {
+                string k = this.activeParamNames[i];
+                string v = this.activeParamInputs[i].GetText();
+                vals[k] = v;
+                this.lastSqlParamValues[k] = v;
+            }
+            string bound = SqlParamBinder.BindParams(this.activeParamTemplateSql, vals);
+            bool capAll = this.activeParamRunAll;
+            bool capBypass = this.activeParamBypassGuard;
+            this.CloseActiveModal();
+            this.pendingBoundQuerySql = bound;
+            this.ExecuteEditorQueryWithGuard(capAll, capBypass);
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        if (this.activeParamInputs.Count > 0) {
+            this.activeParamInputs[0].Focus();
+        }
+        return true;
+    }
+
+    // ---- 2. 全库跨表数据关键字搜索 ----
+
+    public void OpenGlobalDataSearchModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库再执行全库数据搜索");
+            return;
+        }
+        string scopeName = (sess.catalog.multiDbTree && sess.catalog.currentDatabase.Length > 0)
+            ? (sess.catalog.currentDatabase + " @" + MainWindow.CleanProfileDisplayName(sess.profile))
+            : MainWindow.CleanProfileDisplayName(sess.profile);
+
+        Modal m = new Modal("全库跨表数据搜索 · " + scopeName);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Flex bar = Flex.Row().AlignCenter();
+        bar.AddClass("db-bar");
+        Input inp = new Input("输入订单号、用户名、手机号、ID 等关键字在当前库全部表中检索...");
+        inp.Clearable = true;
+        inp.Grow();
+        this.globalSearchInput = inp;
+
+        Checkbox exactChk = new Checkbox("精确匹配");
+        this.globalSearchExactChk = exactChk;
+
+        Button btnRun = new Button("开始搜索").Primary().Small();
+        btnRun.AddClass("db-no-shrink");
+        btnRun.Click.Add(() => { this.RunGlobalDataSearch(); });
+
+        bar.Add(inp);
+        bar.Add(exactChk);
+        bar.Add(btnRun);
+        body.Add(bar);
+
+        this.globalSearchStatusLbl = new Label("支持跨表有界并发检索，双击任意命中表直接跳转并自动筛选");
+        this.globalSearchStatusLbl!.AddClass("db-subtle");
+        body.Add(this.globalSearchStatusLbl);
+
+        this.globalSearchGridHost = Panel.Column();
+        this.globalSearchGridHost!.InlineStyle("min-height: 250px;");
+        this.globalSearchGridHost!.Grow();
+        body.Add(this.globalSearchGridHost);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnClose = new Button("关闭").Ghost();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        inp.Focus();
+    }
+
+    void RunGlobalDataSearch() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || this.globalSearchInput == null) { return; }
+        string kw = this.globalSearchInput!.GetText().Trim();
+        if (kw.Length == 0) {
+            Toast.Show(this.app, "请输入要搜索的关键字");
+            return;
+        }
+        bool exact = this.globalSearchExactChk != null && this.globalSearchExactChk!.Checked.Get();
+        if (this.globalSearchStatusLbl != null) {
+            this.globalSearchStatusLbl!.Text = "正在跨表扫描「" + kw + "」...";
+        }
+        this.app!.RequestRedraw();
+
+        GlobalSearchReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = GlobalDataSearcher.SearchDatabaseSync(sess, kw, exact, 20, 80);
+        }, (Exception? ex) => {
+            if (this.globalSearchGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                if (this.globalSearchStatusLbl != null) {
+                    this.globalSearchStatusLbl!.Text = "搜索异常: " + (ex != null ? ex.Message : "未知错误");
+                }
+                this.app!.RequestRedraw();
+                return;
+            }
+            this.lastGlobalSearchHits = rep!.hits;
+            if (this.globalSearchStatusLbl != null) {
+                this.globalSearchStatusLbl!.Text = "已扫描 " + Convert.ToString(rep!.scannedTables) + " 张表 · 命中 "
+                    + Convert.ToString(rep!.hits.Count) + " 张表（耗时 " + Convert.ToString(rep!.elapsedMs) + " ms · 双击结果直接跳转）";
+            }
+            this.MountGlobalSearchResultsGrid(rep!);
+            this.app!.RequestRedraw();
+        });
+    }
+
+    void MountGlobalSearchResultsGrid(GlobalSearchReport rep) {
+        if (this.globalSearchGridHost == null) { return; }
+        this.ClearHost(this.globalSearchGridHost!);
+        if (rep.hits.Count == 0) {
+            Empty emp = new Empty("未在当前库数据表中找到包含「" + rep.keyword + "」的记录");
+            emp.WithIcon("search");
+            this.globalSearchGridHost!.Add(emp);
+            return;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("命中数据表");
+        res.AddColumnName("命中字段");
+        res.AddColumnName("命中行数(单表上限20)");
+        res.AddColumnName("样例值");
+        for (int i = 0; i < rep.hits.Count; i = i + 1) {
+            GlobalSearchHit h = rep.hits[i];
+            List<string> row = new List<string>();
+            row.Add(h.tableName);
+            row.Add(h.matchedColumn);
+            row.Add(Convert.ToString(h.matchedRows));
+            row.Add(BrowseTabModel.TruncateUtf8(h.sampleValue, 60, "…"));
+            res.AddRow(row);
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        st.CellDoubleClick.Add(() => {
+            int r = st.HitRow();
+            if (r >= 0 && r < this.lastGlobalSearchHits.Count) {
+                this.JumpToGlobalSearchHit(this.lastGlobalSearchHits[r]);
+            }
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 28;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.globalSearchGridHost!.Add(grid);
+    }
+
+    void JumpToGlobalSearchHit(GlobalSearchHit hit) {
+        if (hit == null || hit.tableName.Length == 0) { return; }
+        this.CloseActiveModal();
+        this.OpenOrActivateTableTabInDb(hit.connId, hit.dbName, hit.tableName, false, 0);
+        if (hit.filterWhere.Length > 0 && this.filterColSelect != null && this.whereInput != null) {
+            this.suppressFilterUi = true;
+            this.filterColSelect!.SetIndex(0);
+            if (this.filterOpSelect != null) { this.filterOpSelect!.SetShown(false); }
+            this.whereInput!.SetText(hit.filterWhere);
+            this.suppressFilterUi = false;
+            this.browsePage = 0;
+            this.SyncPagerPage(1);
+            this.SaveCurrentBrowseTabUiState();
+            this.LoadActiveTableRows();
+        }
+    }
+}

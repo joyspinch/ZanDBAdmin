@@ -335,6 +335,7 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(13, "导入连接配置 JSON...", "从脱敏 JSON 智能去重合并数据库连接配置");
         this.AddQuickActionCandidate(14, "表结构对比与一键同步 DDL...", "跨库/跨连接比对两张表字段与索引差异并生成同步 DDL");
         this.AddQuickActionCandidate(15, "生成当前表实体代码 (Zan/TS/Go/C#)...", "一键生成强类型结构体/接口/JSON Schema");
+        this.AddQuickActionCandidate(16, "全库跨表搜索数据...", "在当前数据库所有 SQL 表中按关键字检索命中行并双击直达");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -519,6 +520,7 @@ public partial class MainWindow {
                 this.OpenSchemaDiffModal(s != null ? s.profile.id : "", this.activeDbName, this.activeTableName);
             }
             else if (it.intArg == 15) { this.OpenEntityCodeGenModal("", this.activeDbName, this.activeTableName); }
+            else if (it.intArg == 16) { this.OpenGlobalDataSearchModal(); }
         }
     }
 

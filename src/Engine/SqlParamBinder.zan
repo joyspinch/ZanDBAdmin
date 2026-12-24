@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// SQL 模板参数化绑定器（支持 :param 与 {{param}} 占位符，词法跳过单/双引号字符串、注释与 PostgreSQL :: 类型转换，零 AI）。
+public class SqlParamBinder {
+    static bool IsIdentStart(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+    }
+
+    static bool IsIdentPart(int c) {
+        return SqlParamBinder.IsIdentStart(c) || (c >= 48 && c <= 57);
+    }
+
+    static bool IsNumericLiteral(string raw) {
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s.Length > 32) { return false; }
+        int i = ((s[0] & 255) == 45 || (s[0] & 255) == 43) ? 1 : 0;
+        if (i >= s.Length) { return false; }
+        bool dot = false;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                if (dot) { return false; }
+                dot = true;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    static string FormatBoundValue(string rawVal) {
+        if (rawVal == null) { return "NULL"; }
+        string trimmed = rawVal.Trim();
+        if (trimmed.Length == 0) { return "''"; }
+        string upper = trimmed.ToUpper();
+        if (upper == "NULL" || upper == "TRUE" || upper == "FALSE") {
+            return upper;
+        }
+        if (SqlParamBinder.IsNumericLiteral(trimmed)) {
+            return trimmed;
+        }
+        // 已手动用单引号包裹则原样保留，否则自动转义并加单引号
+        if (trimmed.Length >= 2 && (trimmed[0] & 255) == 39 && (trimmed[trimmed.Length - 1] & 255) == 39) {
+            return trimmed;
+        }
+        if (rawVal.IndexOf("'", 0) < 0) {
+            return "'" + rawVal + "'";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("'");
+        int start = 0;
+        int n = rawVal.Length;
+        while (start < n) {
+            int q = rawVal.IndexOf("'", start);
+            if (q < 0) {
+                sb.Append(rawVal.Substring(start, n - start));
+                break;
+            }
+            if (q > start) {
+                sb.Append(rawVal.Substring(start, q - start));
+            }
+            sb.Append("''");
+            start = q + 1;
+        }
+        sb.Append("'");
+        return sb.ToString();
+    }
+
+    // 提取 SQL 中按出现顺序去重后的参数名列表（跳过字符串字面量、-- / /* */ 注释与 :: 类型转换）。
+    public static List<string> ExtractParams(string sql) {
+        List<string> names = new List<string>();
+        if (sql == null || sql.Length == 0) { return names; }
+        HashSet<string> seen = new HashSet<string>();
+        int n = sql.Length;
+        int i = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            // 单引号字符串
+            if (c == 39) {
+                i = i + 1;
+                while (i < n) {
+                    if ((sql[i] & 255) == 39) {
+                        if (i + 1 < n && (sql[i + 1] & 255) == 39) { i = i + 2; continue; }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+            // 双引号标识符或反引号标识符
+            if (c == 34 || c == 96) {
+                int qch = c;
+                i = i + 1;
+                while (i < n && (sql[i] & 255) != qch) { i = i + 1; }
+                if (i < n) { i = i + 1; }
+                continue;
+            }
+            // -- 行注释
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                i = i + 2;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            // /* 块注释 */
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) { i = i + 1; }
+                i = i + 2;
+                continue;
+            }
+            // {{param}} 语法
+            if (c == 123 && i + 1 < n && (sql[i + 1] & 255) == 123) {
+                int j = i + 2;
+                while (j < n && (sql[j] & 255) == 32) { j = j + 1; }
+                int idStart = j;
+                if (j < n && SqlParamBinder.IsIdentStart(sql[j] & 255)) {
+                    j = j + 1;
+                    while (j < n && SqlParamBinder.IsIdentPart(sql[j] & 255)) { j = j + 1; }
+                    int idEnd = j;
+                    while (j < n && (sql[j] & 255) == 32) { j = j + 1; }
+                    if (j + 1 < n && (sql[j] & 255) == 125 && (sql[j + 1] & 255) == 125) {
+                        string pname = sql.Substring(idStart, idEnd - idStart);
+                        if (!seen.Contains(pname)) {
+                            seen.Add(pname);
+                            names.Add(pname);
+                        }
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+            // :param 语法（跳过 :: PG cast 及前驱为标识符字符/冒号的情况）
+            if (c == 58) {
+                bool prevIsColonOrIdent = i > 0 && ((sql[i - 1] & 255) == 58 || SqlParamBinder.IsIdentPart(sql[i - 1] & 255));
+                bool nextIsColon = i + 1 < n && (sql[i + 1] & 255) == 58;
+                if (!prevIsColonOrIdent && !nextIsColon && i + 1 < n && SqlParamBinder.IsIdentStart(sql[i + 1] & 255)) {
+                    int idStart = i + 1;
+                    int j = idStart + 1;
+                    while (j < n && SqlParamBinder.IsIdentPart(sql[j] & 255)) { j = j + 1; }
+                    string pname = sql.Substring(idStart, j - idStart);
+                    if (!seen.Contains(pname)) {
+                        seen.Add(pname);
+                        names.Add(pname);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        return names;
+    }
+
+    // 将提取到的参数安全替换进 SQL 文本，不触碰字符串字面量与注释内部。
+    public static string BindParams(string sql, Dictionary<string, string> values) {
+        if (sql == null || sql.Length == 0 || values == null || values.Count == 0) {
+            return sql != null ? sql : "";
+        }
+        StringBuilder sb = new StringBuilder();
+        int n = sql.Length;
+        int lastCopy = 0;
+        int i = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            if (c == 39) {
+                i = i + 1;
+                while (i < n) {
+                    if ((sql[i] & 255) == 39) {
+                        if (i + 1 < n && (sql[i + 1] & 255) == 39) { i = i + 2; continue; }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == 34 || c == 96) {
+                int qch = c;
+                i = i + 1;
+                while (i < n && (sql[i] & 255) != qch) { i = i + 1; }
+                if (i < n) { i = i + 1; }
+                continue;
+            }
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                i = i + 2;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) { i = i + 1; }
+                i = i + 2;
+                continue;
+            }
+            if (c == 123 && i + 1 < n && (sql[i + 1] & 255) == 123) {
+                int j = i + 2;
+                while (j < n && (sql[j] & 255) == 32) { j = j + 1; }
+                int idStart = j;
+                if (j < n && SqlParamBinder.IsIdentStart(sql[j] & 255)) {
+                    j = j + 1;
+                    while (j < n && SqlParamBinder.IsIdentPart(sql[j] & 255)) { j = j + 1; }
+                    int idEnd = j;
+                    while (j < n && (sql[j] & 255) == 32) { j = j + 1; }
+                    if (j + 1 < n && (sql[j] & 255) == 125 && (sql[j + 1] & 255) == 125) {
+                        string pname = sql.Substring(idStart, idEnd - idStart);
+                        string val = "";
+                        if (values.TryGetValue(pname, out val)) {
+                            if (i > lastCopy) { sb.Append(sql.Substring(lastCopy, i - lastCopy)); }
+                            sb.Append(SqlParamBinder.FormatBoundValue(val));
+                            lastCopy = j + 2;
+                        }
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+            if (c == 58) {
+                bool prevIsColonOrIdent = i > 0 && ((sql[i - 1] & 255) == 58 || SqlParamBinder.IsIdentPart(sql[i - 1] & 255));
+                bool nextIsColon = i + 1 < n && (sql[i + 1] & 255) == 58;
+                if (!prevIsColonOrIdent && !nextIsColon && i + 1 < n && SqlParamBinder.IsIdentStart(sql[i + 1] & 255)) {
+                    int idStart = i + 1;
+                    int j = idStart + 1;
+                    while (j < n && SqlParamBinder.IsIdentPart(sql[j] & 255)) { j = j + 1; }
+                    string pname = sql.Substring(idStart, j - idStart);
+                    string val = "";
+                    if (values.TryGetValue(pname, out val)) {
+                        if (i > lastCopy) { sb.Append(sql.Substring(lastCopy, i - lastCopy)); }
+                        sb.Append(SqlParamBinder.FormatBoundValue(val));
+                        lastCopy = j;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        if (lastCopy < n) {
+            sb.Append(sql.Substring(lastCopy, n - lastCopy));
+        }
+        return sb.ToString();
+    }
+}

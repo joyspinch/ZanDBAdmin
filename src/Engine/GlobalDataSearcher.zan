@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 全库跨表搜索单条命中记录。
+[ThreadSafe]
+public class GlobalSearchHit {
+    public string connId = "";
+    public string dbName = "";
+    public string tableName = "";
+    public string matchedColumn = "";
+    public int matchedRows = 0;
+    public string sampleValue = "";
+    public string filterWhere = "";
+
+    public GlobalSearchHit(string connId, string dbName, string tableName, string matchedColumn, int matchedRows, string sampleValue, string filterWhere) {
+        this.connId = connId != null ? connId : "";
+        this.dbName = dbName != null ? dbName : "";
+        this.tableName = tableName != null ? tableName : "";
+        this.matchedColumn = matchedColumn != null ? matchedColumn : "";
+        this.matchedRows = matchedRows;
+        this.sampleValue = sampleValue != null ? sampleValue : "";
+        this.filterWhere = filterWhere != null ? filterWhere : "";
+    }
+}
+
+// 全库跨表搜索结果报告。
+[ThreadSafe]
+public class GlobalSearchReport {
+    public string keyword = "";
+    public int scannedTables = 0;
+    public int skippedTables = 0;
+    public long elapsedMs = 0L;
+    public List<GlobalSearchHit> hits = new List<GlobalSearchHit>();
+
+    public GlobalSearchReport() { }
+}
+
+// 跨表全库数据关键字搜索引擎（确定性有界扫描，支持 SQLite/MySQL/PG/SQLServer/ZanDB 等全部 SQL 引擎，零 AI）。
+public class GlobalDataSearcher {
+    static string EscapeSqlSingleQuotes(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        if (s.IndexOf("'", 0) < 0) { return s; }
+        StringBuilder sb = new StringBuilder();
+        int start = 0;
+        int n = s.Length;
+        while (start < n) {
+            int q = s.IndexOf("'", start);
+            if (q < 0) {
+                sb.Append(s.Substring(start, n - start));
+                break;
+            }
+            if (q > start) {
+                sb.Append(s.Substring(start, q - start));
+            }
+            sb.Append("''");
+            start = q + 1;
+        }
+        return sb.ToString();
+    }
+
+    static string BuildColumnPredicate(int providerId, string colName, string keyword, bool exactMatch) {
+        string qCol = Dialect.QuoteIdentifier(providerId, colName);
+        string esc = GlobalDataSearcher.EscapeSqlSingleQuotes(keyword);
+        string castExpr = "CAST(" + qCol + " AS CHAR)";
+        if (providerId == DbProvider.SQLite || providerId == DbProvider.PostgreSQL) {
+            castExpr = "CAST(" + qCol + " AS TEXT)";
+        } else if (providerId == DbProvider.SqlServer) {
+            castExpr = "CAST(" + qCol + " AS NVARCHAR(MAX))";
+        }
+        if (exactMatch) {
+            return castExpr + " = '" + esc + "'";
+        }
+        string likeOp = (providerId == DbProvider.PostgreSQL) ? " ILIKE " : " LIKE ";
+        return castExpr + likeOp + "'%" + esc + "%'";
+    }
+
+    static bool IsBlobLikeType(string rawType) {
+        if (rawType == null || rawType.Length == 0) { return false; }
+        string u = rawType.Trim().ToUpper();
+        return u.IndexOf("BLOB", 0) >= 0 || u.IndexOf("BYTEA", 0) >= 0 || u.IndexOf("BINARY", 0) >= 0 || u.IndexOf("IMAGE", 0) >= 0;
+    }
+
+    public static GlobalSearchReport SearchDatabaseSync(DbSession sess, string keyword, bool exactMatch, int maxMatchesPerTable, int maxTables) {
+        GlobalSearchReport rep = new GlobalSearchReport();
+        rep.keyword = keyword != null ? keyword.Trim() : "";
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null || rep.keyword.Length == 0) {
+            return rep;
+        }
+
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        int prov = sess.ProviderId();
+        string connId = sess.profile.id;
+        string dbName = (sess.catalog.multiDbTree && sess.catalog.currentDatabase.Length > 0) ? sess.catalog.currentDatabase : "";
+        int limitPerTable = maxMatchesPerTable > 0 ? maxMatchesPerTable : 20;
+        int tblCap = maxTables > 0 ? maxTables : 80;
+        string kwLow = rep.keyword.ToLower();
+
+        List<TableMeta> tables = sess.catalog.tables;
+        for (int ti = 0; ti < tables.Count && rep.scannedTables < tblCap; ti = ti + 1) {
+            TableMeta tm = tables[ti];
+            if (tm.IsView() || tm.IsRedisDb()) { continue; }
+            if (tm.sqlSchema == "VECTOR") {
+                rep.skippedTables = rep.skippedTables + 1;
+                continue;
+            }
+            if (!tm.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm);
+            }
+            List<string> searchableCols = new List<string>();
+            for (int ci = 0; ci < tm.columns.Count && searchableCols.Count < 24; ci = ci + 1) {
+                ColumnMeta cm = tm.columns[ci];
+                if (cm.name.Length == 0 || GlobalDataSearcher.IsBlobLikeType(cm.dataType)) { continue; }
+                searchableCols.Add(cm.name);
+            }
+            if (searchableCols.Count == 0) {
+                rep.skippedTables = rep.skippedTables + 1;
+                continue;
+            }
+
+            StringBuilder whereSb = new StringBuilder();
+            for (int ci = 0; ci < searchableCols.Count; ci = ci + 1) {
+                if (ci > 0) { whereSb.Append(" OR "); }
+                whereSb.Append(GlobalDataSearcher.BuildColumnPredicate(prov, searchableCols[ci], rep.keyword, exactMatch));
+            }
+            string combinedWhere = whereSb.ToString();
+            rep.scannedTables = rep.scannedTables + 1;
+
+            QueryOutcome outc = sess.BrowseTableSortedSync(tm.QualifiedSqlName(), combinedWhere, "", false, limitPerTable, 0);
+            if (!outc.ok || outc.result == null || outc.result!.RowCount() == 0) {
+                continue;
+            }
+
+            DbResult res = outc.result!;
+            string firstHitCol = searchableCols[0];
+            string sampleVal = "";
+            bool foundCell = false;
+            for (int r = 0; r < res.RowCount() && !foundCell; r = r + 1) {
+                for (int c = 0; c < res.ColumnCount(); c = c + 1) {
+                    if (res.IsNull(r, c)) { continue; }
+                    string v = res.GetString(r, c);
+                    if (v == null) { continue; }
+                    bool matched = exactMatch ? (v.Trim().ToLower() == kwLow) : (v.ToLower().IndexOf(kwLow, 0) >= 0);
+                    if (matched) {
+                        firstHitCol = res.GetColumnName(c);
+                        sampleVal = v;
+                        foundCell = true;
+                        break;
+                    }
+                }
+            }
+            string colFilter = GlobalDataSearcher.BuildColumnPredicate(prov, firstHitCol, rep.keyword, exactMatch);
+            rep.hits.Add(new GlobalSearchHit(connId, dbName, tm.name, firstHitCol, res.RowCount(), sampleVal, colFilter));
+        }
+
+        rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+        return rep;
+    }
+}

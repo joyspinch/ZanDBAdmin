@@ -549,6 +549,10 @@ public partial class MainWindow {
                     if (connProf != null && EngineKind.IsZanDb(connProf.engine)) {
                         this.AppendZanDbConnMenuItems(cm, connId, connProf);
                     }
+                    cm.AddItem("全库跨表搜索数据...", () => {
+                        this.ActivateConnectionSilent(connId);
+                        this.OpenGlobalDataSearchModal();
+                    });
                     cm.AddItem("导入 CSV / JSON 数据...", () => {
                         this.ActivateConnectionSilent(connId);
                         this.OpenImportDataDialog("");
@@ -591,6 +595,10 @@ public partial class MainWindow {
             cm.AddItem("+ 在此库新建数据表...", () => {
                 this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
                 this.OpenCreateTableDialog();
+            });
+            cm.AddItem("在此库跨表搜索数据...", () => {
+                this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+                this.OpenGlobalDataSearchModal();
             });
             cm.AddItem("导入 CSV / JSON 数据到此库...", () => {
                 this.ActivateAndLoadDatabaseInTree(connId, dbName, false);

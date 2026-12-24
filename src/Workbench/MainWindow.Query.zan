@@ -952,6 +952,8 @@ public partial class MainWindow {
             this.app!.RequestRedraw();
             return;
         }
+        if (this.pendingBoundQuerySql.Length > 0) { targetSql = this.pendingBoundQuerySql; this.pendingBoundQuerySql = ""; }
+        else if (!isRedis && this.TryPromptSqlParamsBeforeRun(targetSql, runAll, bypassSafetyGuard)) { return; }
 
         List<string> batchStmts = !isRedis ? SqlFormatter.SplitStatements(targetSql) : new List<string>();
         bool useBatch = !isRedis && batchStmts.Count > 1;
