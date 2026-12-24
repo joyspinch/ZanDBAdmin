@@ -47,6 +47,7 @@ public partial class MainWindow {
         int safeDb = dbIndex >= 0 ? dbIndex : 0;
         this.SaveCurrentBrowseTabUiState();
         this.ActivateConnectionSilent(connId);
+        this.RecordRecentRedisDb(connId, safeDb);
 
         ConnectionProfile? prof = this.FindProfileById(connId);
         string connName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";

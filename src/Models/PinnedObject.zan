@@ -1,0 +1,94 @@
+using System;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 常用收藏 / 最近打开的数据库对象强类型实体（支持跨连接、多库 SQL 表/视图与 Redis 逻辑库，杜绝字符串下标拼接）。
+[ThreadSafe]
+public class PinnedObject {
+    public string connId = "";
+    public string connName = "";
+    public string dbName = "";
+    public string tableName = "";
+    public bool isView = false;
+    public bool isRedisDb = false;
+    public int redisDbIndex = 0;
+
+    public PinnedObject() { }
+
+    public static PinnedObject ForSqlObject(string connId, string connName, string dbName, string tableName, bool isView) {
+        PinnedObject p = new PinnedObject();
+        p.connId = connId != null ? connId : "";
+        p.connName = connName != null ? connName : "";
+        p.dbName = dbName != null ? dbName : "";
+        p.tableName = tableName != null ? tableName : "";
+        p.isView = isView;
+        p.isRedisDb = false;
+        p.redisDbIndex = 0;
+        return p;
+    }
+
+    public static PinnedObject ForRedisDb(string connId, string connName, int dbIdx) {
+        PinnedObject p = new PinnedObject();
+        p.connId = connId != null ? connId : "";
+        p.connName = connName != null ? connName : "";
+        p.dbName = "";
+        p.tableName = "db" + Convert.ToString(dbIdx >= 0 ? dbIdx : 0);
+        p.isView = false;
+        p.isRedisDb = true;
+        p.redisDbIndex = dbIdx >= 0 ? dbIdx : 0;
+        return p;
+    }
+
+    public string ObjectKey() {
+        if (this.isRedisDb) {
+            return "rdb:" + this.connId + "|" + Convert.ToString(this.redisDbIndex);
+        }
+        return (this.isView ? "view:" : "table:") + this.connId + "|" + this.dbName + "|" + this.tableName;
+    }
+
+    public string DisplayTitle() {
+        if (this.isRedisDb) {
+            return "db" + Convert.ToString(this.redisDbIndex);
+        }
+        return this.dbName.Length > 0 ? (this.dbName + "." + this.tableName) : this.tableName;
+    }
+
+    public string DisplayTreeLabel() {
+        string baseLbl = this.DisplayTitle();
+        if (this.isView) { baseLbl = baseLbl + " [视图]"; }
+        if (this.connName.Length > 0) {
+            return baseLbl + " @" + this.connName;
+        }
+        return baseLbl;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("connId", this.connId);
+        o.PutStr("connName", this.connName);
+        o.PutStr("dbName", this.dbName);
+        o.PutStr("tableName", this.tableName);
+        o.PutBool("isView", this.isView);
+        o.PutBool("isRedisDb", this.isRedisDb);
+        o.PutInt("redisDbIndex", (long)this.redisDbIndex);
+        return o;
+    }
+
+    public static PinnedObject? FromJson(JsonValue? o) {
+        if (o == null || !o.IsObject()) { return null; }
+        string cid = o.Str("connId", "");
+        string tbl = o.Str("tableName", "");
+        bool isRdb = o.Bool("isRedisDb", false);
+        if (cid.Length == 0 || (!isRdb && tbl.Length == 0)) { return null; }
+        PinnedObject p = new PinnedObject();
+        p.connId = cid;
+        p.connName = o.Str("connName", "");
+        p.dbName = o.Str("dbName", "");
+        p.tableName = isRdb ? ("db" + Convert.ToString(o.Int("redisDbIndex", 0))) : tbl;
+        p.isView = o.Bool("isView", false);
+        p.isRedisDb = isRdb;
+        p.redisDbIndex = o.Int("redisDbIndex", 0);
+        return p;
+    }
+}

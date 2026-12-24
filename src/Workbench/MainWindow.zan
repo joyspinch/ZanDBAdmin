@@ -260,6 +260,7 @@ public partial class MainWindow {
         this.browsePageSize = this.uiPrefs.pageSize > 0 ? this.uiPrefs.pageSize : 100;
         this.inspectorOpen = this.uiPrefs.inspectorOpen;
         this.sidebarOpen = this.uiPrefs.sidebarOpen;
+        this.sidebarOnlineOnly = this.uiPrefs.sidebarOnlineOnly;
         this.savedSidebarWidth = (this.uiPrefs.sidebarWidth >= 180 && this.uiPrefs.sidebarWidth <= 520)
             ? this.uiPrefs.sidebarWidth
             : 276;
@@ -319,6 +320,8 @@ public partial class MainWindow {
         this.app!.UseAppCss(WorkbenchCss.Build());
 
         this.ApplySidebarOpenState();
+        this.SyncSidebarOnlineOnlyUi();
+        this.RestoreWorkspaceSessionOnStartup();
         this.RebuildObjectTree();
         this.RebuildHistoryView();
         this.SyncBrowseEmptyState();
@@ -341,6 +344,7 @@ public partial class MainWindow {
         this.form!.Run();
         this.CloseQuickJumpModal();
         this.HideCompletionPopup();
+        this.SaveWorkspaceSession();
         this.PersistUiPrefs();
         this.sessionMgr.CloseAll();
     }
@@ -363,6 +367,7 @@ public partial class MainWindow {
         this.uiPrefs.pageSize = this.browsePageSize;
         this.uiPrefs.sidebarOpen = this.sidebarOpen;
         this.uiPrefs.sidebarWidth = this.savedSidebarWidth;
+        this.uiPrefs.sidebarOnlineOnly = this.sidebarOnlineOnly;
         this.uiPrefs.lastWorkspaceTab = this.currentWorkspaceTab;
         DbSession? act = this.ActiveSession();
         if (act != null && act.profile != null && act.profile.id.Length > 0) {
@@ -437,12 +442,18 @@ public partial class MainWindow {
         this.treeSearch!.Grow();
         this.treeSearch!.Change.Add(() => { this.RebuildObjectTree(); });
 
+        this.btnSideOnlineOnly = new Button("在线").Ghost().Small();
+        this.btnSideOnlineOnly!.AddClass("db-no-shrink");
+        this.btnSideOnlineOnly!.Tip = "一键切换仅显示已连接的在线数据库";
+        this.btnSideOnlineOnly!.Click.Add(() => { this.ToggleSidebarOnlineOnly(); });
+
         Button btnCollapseDbs = new Button("折叠").Ghost().Small();
         btnCollapseDbs.AddClass("db-no-shrink");
         btnCollapseDbs.Tip = "一键收起所有展开的数据库分支";
         btnCollapseDbs.Click.Add(() => { this.CollapseAllExpandedTreeNodes(); });
 
         searchRow.Add(this.treeSearch);
+        searchRow.Add(this.btnSideOnlineOnly);
         searchRow.Add(btnCollapseDbs);
         side.Add(searchRow);
 
@@ -786,6 +797,9 @@ public partial class MainWindow {
         }));
 
         if (allowInlineEdit) {
+            items.Add(TableContextMenuItem.Item("批量修改选中行「" + colName + "」值" + selBadge + " (暂存)...", "edit", (s, ds, r, c) => {
+                this.OpenBatchFillColumnModal(safeCol);
+            }));
             items.Add(TableContextMenuItem.Item("一键克隆选中行" + selBadge, "copy", (s, ds, r, c) => {
                 this.DirectCloneSelectedRows();
             }));
@@ -793,6 +807,10 @@ public partial class MainWindow {
                 this.DuplicateSelectedBrowseRow();
             }));
         }
+        items.Add(TableContextMenuItem.Item("统计此列「" + colName + "」(求和/均值/去重)...", "activity", (s, ds, r, c) => {
+            List<int>? scope = targetSelRows.Count > 1 ? targetSelRows : null;
+            this.ShowColumnStatsModal(res, scope, safeCol, true);
+        }));
         items.Add(TableContextMenuItem.Item("按此格值筛选 (" + colName + ")", "filter", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NULL" : "=", cellVal);
         }));
@@ -855,7 +873,11 @@ public partial class MainWindow {
             return items;
         }
         int safeCol = (col >= 0 && col < res.ColumnCount()) ? col : 0;
+        string colName = res.GetColumnName(safeCol);
         string cellVal = res.IsNull(row, safeCol) ? "NULL" : res.GetString(row, safeCol);
+        items.Add(TableContextMenuItem.Item("统计此列「" + colName + "」(求和/均值/去重)...", "activity", (s, ds, r, c) => {
+            this.ShowColumnStatsModal(res, null, safeCol, false);
+        }));
         items.Add(TableContextMenuItem.Item("复制单元格值", "copy", (s, ds, r, c) => {
             NativeClipboard.SetText(cellVal);
             Toast.Show(this.app, "已复制单元格内容");

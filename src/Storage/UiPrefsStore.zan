@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using Zan.Json;
 
 namespace ZanDBAdmin;
 
-// 界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关、侧栏展开与宽度、上次活跃连接/工作区页签、1~50000 自定义每页行数及 GitHub 自动检查更新设置，采用原子替换落盘）。
+// 界面偏好持久化（记住用户选择的 GUI 皮肤、行详情检视器开关、侧栏展开与宽度、仅看在线连接过滤、上次活跃连接/工作区页签、
+// 1~50000 自定义每页行数、★ 常用收藏对象、最近打开对象及 GitHub 自动检查更新设置，采用原子替换落盘）。
 [ThreadSafe]
 public class UiPrefsStore {
     public string skinName = "obsidian";
@@ -12,12 +14,63 @@ public class UiPrefsStore {
     public int pageSize = 100;
     public bool sidebarOpen = true;
     public int sidebarWidth = 276;
+    public bool sidebarOnlineOnly = false;
     public string lastConnId = "";
     public int lastWorkspaceTab = 0;
     public bool autoCheckUpdates = true;
     public string skippedUpdateVersion = "";
+    public List<PinnedObject> pinnedObjects = new List<PinnedObject>();
+    public List<PinnedObject> recentObjects = new List<PinnedObject>();
 
     public UiPrefsStore() { }
+
+    public bool IsObjectPinned(string objKey) {
+        if (objKey == null || objKey.Length == 0) { return false; }
+        for (int i = 0; i < this.pinnedObjects.Count; i = i + 1) {
+            if (this.pinnedObjects[i].ObjectKey() == objKey) { return true; }
+        }
+        return false;
+    }
+
+    public bool TogglePinnedObject(PinnedObject item) {
+        if (item == null) { return false; }
+        string key = item.ObjectKey();
+        for (int i = this.pinnedObjects.Count - 1; i >= 0; i = i - 1) {
+            if (this.pinnedObjects[i].ObjectKey() == key) {
+                this.pinnedObjects.RemoveAt(i);
+                return false;
+            }
+        }
+        this.pinnedObjects.Insert(0, item);
+        while (this.pinnedObjects.Count > 40) {
+            this.pinnedObjects.RemoveAt(this.pinnedObjects.Count - 1);
+        }
+        return true;
+    }
+
+    public void RecordRecentObject(PinnedObject item) {
+        if (item == null) { return; }
+        string key = item.ObjectKey();
+        for (int i = this.recentObjects.Count - 1; i >= 0; i = i - 1) {
+            if (this.recentObjects[i].ObjectKey() == key) {
+                this.recentObjects.RemoveAt(i);
+            }
+        }
+        this.recentObjects.Insert(0, item);
+        while (this.recentObjects.Count > 12) {
+            this.recentObjects.RemoveAt(this.recentObjects.Count - 1);
+        }
+    }
+
+    public void PurgeObjectsForConnection(string connId) {
+        if (connId == null || connId.Length == 0) { return; }
+        for (int i = this.pinnedObjects.Count - 1; i >= 0; i = i - 1) {
+            if (this.pinnedObjects[i].connId == connId) { this.pinnedObjects.RemoveAt(i); }
+        }
+        for (int i = this.recentObjects.Count - 1; i >= 0; i = i - 1) {
+            if (this.recentObjects[i].connId == connId) { this.recentObjects.RemoveAt(i); }
+        }
+    }
 
     public static UiPrefsStore Load(string baseDir) {
         UiPrefsStore p = new UiPrefsStore();
@@ -39,6 +92,7 @@ public class UiPrefsStore {
                 if (sw >= 180 && sw <= 520) {
                     p.sidebarWidth = sw;
                 }
+                p.sidebarOnlineOnly = doc.Bool("sidebarOnlineOnly", false);
                 string cid = doc.Str("lastConnId", "");
                 if (cid != null) { p.lastConnId = cid; }
                 int wt = doc.Int("lastWorkspaceTab", 0);
@@ -48,6 +102,25 @@ public class UiPrefsStore {
                 p.autoCheckUpdates = doc.Bool("autoCheckUpdates", true);
                 string sk = doc.Str("skippedUpdateVersion", "");
                 if (sk != null) { p.skippedUpdateVersion = sk; }
+
+                JsonValue? pinArr = doc.Get("pinnedObjects");
+                if (pinArr != null) {
+                    int pn = pinArr.Count();
+                    if (pn > 40) { pn = 40; }
+                    for (int i = 0; i < pn; i = i + 1) {
+                        PinnedObject? po = PinnedObject.FromJson(pinArr.At(i));
+                        if (po != null) { p.pinnedObjects.Add(po!); }
+                    }
+                }
+                JsonValue? recArr = doc.Get("recentObjects");
+                if (recArr != null) {
+                    int rn = recArr.Count();
+                    if (rn > 12) { rn = 12; }
+                    for (int i = 0; i < rn; i = i + 1) {
+                        PinnedObject? ro = PinnedObject.FromJson(recArr.At(i));
+                        if (ro != null) { p.recentObjects.Add(ro!); }
+                    }
+                }
             }
         } catch (Exception ex) {
             DbAdminDiagnostics.RecordException("load_ui_prefs", ex, false);
@@ -70,10 +143,24 @@ public class UiPrefsStore {
             doc.PutInt("pageSize", (long)clampedPageSize);
             doc.PutBool("sidebarOpen", this.sidebarOpen);
             doc.PutInt("sidebarWidth", (long)clampedSideW);
+            doc.PutBool("sidebarOnlineOnly", this.sidebarOnlineOnly);
             doc.PutStr("lastConnId", this.lastConnId != null ? this.lastConnId : "");
             doc.PutInt("lastWorkspaceTab", (long)clampedTab);
             doc.PutBool("autoCheckUpdates", this.autoCheckUpdates);
             doc.PutStr("skippedUpdateVersion", this.skippedUpdateVersion != null ? this.skippedUpdateVersion : "");
+
+            JsonValue pinArr = JsonValue.NewArray();
+            for (int i = 0; i < this.pinnedObjects.Count; i = i + 1) {
+                pinArr.Append(this.pinnedObjects[i].ToJson());
+            }
+            doc.Put("pinnedObjects", pinArr);
+
+            JsonValue recArr = JsonValue.NewArray();
+            for (int i = 0; i < this.recentObjects.Count; i = i + 1) {
+                recArr.Append(this.recentObjects[i].ToJson());
+            }
+            doc.Put("recentObjects", recArr);
+
             ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "ui_prefs.json"), JsonSerializer.SerializePretty(doc));
         } catch (Exception ex) {
             DbAdminDiagnostics.RecordException("save_ui_prefs", ex, false);

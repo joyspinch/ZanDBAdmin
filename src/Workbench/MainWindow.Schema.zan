@@ -173,6 +173,28 @@ public partial class MainWindow {
         string q = this.treeSearch != null ? this.treeSearch!.GetText().Trim().ToLower() : "";
         int restoreSelectedRow = -1;
 
+        if (this.uiPrefs != null && this.uiPrefs.pinnedObjects.Count > 0) {
+            List<PinnedObject> matchedFavs = new List<PinnedObject>();
+            for (int fi = 0; fi < this.uiPrefs.pinnedObjects.Count; fi = fi + 1) {
+                PinnedObject fpo = this.uiPrefs.pinnedObjects[fi];
+                if (q.Length == 0 || fpo.DisplayTreeLabel().ToLower().IndexOf(q, 0) >= 0) { matchedFavs.Add(fpo); }
+            }
+            if (matchedFavs.Count > 0) {
+                bool favExp = q.Length > 0 ? true : this.ResolveNodeExpanded("favs:root", true);
+                TreeNode favDir = TreeNode.Dir("★ 常用收藏 (" + Convert.ToString(matchedFavs.Count) + ")", 0, favExp);
+                favDir.icon = "star";
+                favDir.payload = "favs:root";
+                this.treeNodes.Add(favDir);
+                for (int fi = 0; fi < matchedFavs.Count; fi = fi + 1) {
+                    PinnedObject fpo = matchedFavs[fi];
+                    string fIcon = fpo.isRedisDb ? "database" : (fpo.isView ? "eye" : "table");
+                    TreeNode fn = TreeNode.FileIcon(fpo.DisplayTreeLabel(), 1, fIcon);
+                    fn.payload = "fav:" + fpo.ObjectKey();
+                    this.treeNodes.Add(fn);
+                }
+            }
+        }
+
         // “默认分组”连接直接放在顶层（0 级），用户自定义分组与“本地示例”按折叠目录呈现。
         List<string> groupOrder = new List<string>();
         bool hasDefaultGroup = false;
@@ -201,6 +223,7 @@ public partial class MainWindow {
                 }
             }
 
+            if (this.sidebarOnlineOnly && gConnected == 0) { continue; }
             int connDepth = 0;
             if (showGroupFolder) {
                 string grpPayload = "grp:" + gName;
@@ -220,6 +243,7 @@ public partial class MainWindow {
                 DbSession? sess = this.sessionMgr.GetById(p.id);
                 bool isConnected = sess != null && sess.IsConnected();
                 bool isConnecting = this.connectingProfileId == p.id;
+                if (this.sidebarOnlineOnly && !isConnected && !isConnecting) { continue; }
                 bool isSelectedConn = this.selectedProfileId == p.id;
                 string cleanDispName = MainWindow.CleanProfileDisplayName(p);
 
@@ -452,12 +476,27 @@ public partial class MainWindow {
         ContextMenu cm = new ContextMenu();
         this.treeContextMenu = cm;
 
+        if (payload.StartsWith("fav:")) {
+            string fKey = payload.Substring(4, payload.Length - 4);
+            PinnedObject? po = this.FindPinnedObjectByKey(fKey);
+            if (po == null) { return; }
+            PinnedObject poSnap = po!;
+            cm.AddItem("打开常用对象", () => { this.OpenPinnedOrRecentObject(poSnap); });
+            cm.AddItem("取消常用置顶", () => {
+                if (this.uiPrefs != null) { this.uiPrefs.TogglePinnedObject(poSnap); this.PersistUiPrefs(); this.RebuildObjectTree(); }
+            });
+            cm.ShowAt(this.app, x, y);
+            return;
+        }
+
         if (payload.StartsWith("grp:")) {
             string gName = payload.Substring(4, payload.Length - 4);
             cm.AddItem("在此分组新建连接...", () => { this.OpenNewConnectionInGroup(gName); });
             cm.AddItem("连接本组全部数据库", () => { this.ConnectAllInGroup(gName); });
             cm.AddItem("断开本组全部连接", () => { this.DisconnectAllInGroup(gName); });
             cm.AddSeparator();
+            cm.AddItem("导出连接配置 (脱敏 JSON)...", () => { this.ExportConnectionsConfigDialog(); });
+            cm.AddItem("导入连接配置 JSON...", () => { this.OpenImportConnectionsDialog(); });
             cm.AddItem("重命名分组...", () => { this.OpenRenameGroupDialog(gName); });
             cm.ShowAt(this.app, x, y);
             return;
@@ -477,6 +516,8 @@ public partial class MainWindow {
                 }
             });
             cm.AddItem("设置所属分组...", () => { this.OpenMoveProfileGroupDialog(connId); });
+            cm.AddItem("导出连接配置 (脱敏 JSON)...", () => { this.ExportConnectionsConfigDialog(); });
+            cm.AddItem("导入连接配置 JSON...", () => { this.OpenImportConnectionsDialog(); });
             if (isConn) {
                 ConnectionProfile? connProf = this.FindProfileById(connId);
                 bool connIsRedis = connProf != null && EngineKind.IsRedis(connProf.engine);
@@ -575,6 +616,10 @@ public partial class MainWindow {
             cm.AddItem("在标签页中打开数据表", () => {
                 this.OpenOrActivateTableTabInDb(connId, dbName, tblName, isView, 0);
             });
+            bool sqlPinned = this.IsSqlObjectPinned(connId, dbName, tblName, isView);
+            cm.AddItem(sqlPinned ? "取消常用置顶" : "★ 收藏到常用置顶", () => {
+                this.TogglePinSqlObject(connId, dbName, tblName, isView);
+            });
             if (!isView) {
                 cm.AddItem("快速新增一行...", () => {
                     this.OpenOrActivateTableTabInDb(connId, dbName, tblName, false, 0);
@@ -660,6 +705,10 @@ public partial class MainWindow {
 
             cm.AddItem("浏览 " + dbLabel + " 键空间 (增量 SCAN)", () => {
                 this.OpenOrActivateRedisDbTab(connId, dbIdx);
+            });
+            bool rdbPinned = this.IsRedisDbPinned(connId, dbIdx);
+            cm.AddItem(rdbPinned ? "取消常用置顶" : "★ 收藏到常用置顶", () => {
+                this.TogglePinRedisDb(connId, dbIdx);
             });
             cm.AddItem("+ 在 " + dbLabel + " 新建 Redis Key...", () => {
                 this.OpenCreateRedisKeyInDbDialog(connId, dbIdx);
@@ -810,6 +859,12 @@ public partial class MainWindow {
         if (payload == null || payload.Length == 0) { return; }
 
         this.RecordTreeExpandState();
+        if (payload == "favs:root") { return; }
+        if (payload.StartsWith("fav:")) {
+            PinnedObject? po = this.FindPinnedObjectByKey(payload.Substring(4, payload.Length - 4));
+            if (po != null) { this.OpenPinnedOrRecentObject(po!); }
+            return;
+        }
         if (payload.StartsWith("grp:")) {
             string gName = payload.Substring(4, payload.Length - 4);
             this.SetStatus("分组：「" + gName + "」（右键可新建连接、整组连接或重命名）");
@@ -914,6 +969,11 @@ public partial class MainWindow {
         if (idx < 0 || idx >= this.treeNodes.Count) { return; }
         string payload = this.treeNodes[idx].payload;
         if (payload == null || payload.Length == 0) { return; }
+        if (payload.StartsWith("fav:")) {
+            PinnedObject? po = this.FindPinnedObjectByKey(payload.Substring(4, payload.Length - 4));
+            if (po != null) { this.OpenPinnedOrRecentObject(po!); }
+            return;
+        }
 
         if (payload.StartsWith("conn:")) {
             string id = payload.Substring(5, payload.Length - 5);
@@ -985,6 +1045,7 @@ public partial class MainWindow {
         this.SaveCurrentBrowseTabUiState();
         string effDb = this.ResolveEffectiveDbForConn(connId, dbName);
         this.SwitchContextToConnAndDb(connId, effDb);
+        this.RecordRecentSqlObject(connId, effDb, tableName, isView);
 
         ConnectionProfile? prof = this.FindProfileById(connId);
         string connName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";

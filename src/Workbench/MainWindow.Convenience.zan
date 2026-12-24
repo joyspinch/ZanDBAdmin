@@ -1,0 +1,645 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 列聚合统计强类型结果（避免散落字符串拼接，便于在数据浏览与查询结果中复用及单元测试）。
+[ThreadSafe]
+public class ColumnStatsReport {
+    public string colName = "";
+    public int totalRows = 0;
+    public int nonNullCount = 0;
+    public int nullCount = 0;
+    public int distinctCount = 0;
+    public int numericCount = 0;
+    public double sumVal = 0.0;
+    public double avgVal = 0.0;
+    public double minVal = 0.0;
+    public double maxVal = 0.0;
+    public int maxTextLen = 0;
+
+    public ColumnStatsReport() { }
+
+    public string FormatCompactStatus() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("列统计「" + this.colName + "」: 共 " + Convert.ToString(this.totalRows) + " 行");
+        sb.Append(" · 非空 " + Convert.ToString(this.nonNullCount));
+        if (this.nullCount > 0) {
+            sb.Append(" · NULL " + Convert.ToString(this.nullCount));
+        }
+        sb.Append(" · 去重 " + Convert.ToString(this.distinctCount));
+        if (this.numericCount > 0) {
+            sb.Append(" · 求和 " + ColumnStatsReport.FormatNum(this.sumVal));
+            sb.Append(" · 均值 " + ColumnStatsReport.FormatNum(this.avgVal));
+            sb.Append(" · 范围 [" + ColumnStatsReport.FormatNum(this.minVal) + ", " + ColumnStatsReport.FormatNum(this.maxVal) + "]");
+        } else {
+            sb.Append(" · 最长文本 " + Convert.ToString(this.maxTextLen) + " 字符");
+        }
+        return sb.ToString();
+    }
+
+    public string FormatDetailText() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("字段名称：" + this.colName + "\n");
+        sb.Append("参与统计行数：" + Convert.ToString(this.totalRows) + "\n");
+        sb.Append("非空值数：" + Convert.ToString(this.nonNullCount) + "  |  NULL 数量：" + Convert.ToString(this.nullCount) + "\n");
+        sb.Append("去重值数 (DISTINCT)：" + Convert.ToString(this.distinctCount) + "\n");
+        if (this.numericCount > 0) {
+            sb.Append("可解析数值数：" + Convert.ToString(this.numericCount) + "\n");
+            sb.Append("求和 (SUM)：" + ColumnStatsReport.FormatNum(this.sumVal) + "\n");
+            sb.Append("均值 (AVG)：" + ColumnStatsReport.FormatNum(this.avgVal) + "\n");
+            sb.Append("最小值 (MIN)：" + ColumnStatsReport.FormatNum(this.minVal) + "\n");
+            sb.Append("最大值 (MAX)：" + ColumnStatsReport.FormatNum(this.maxVal) + "\n");
+        }
+        sb.Append("最大文本长度：" + Convert.ToString(this.maxTextLen) + " 字节");
+        return sb.ToString();
+    }
+
+    static string FormatNum(double v) {
+        long asLong = (long)v;
+        if (v == (double)asLong && v > -9000000000000000.0 && v < 9000000000000000.0) {
+            return Convert.ToString(asLong);
+        }
+        double rounded = Math.Round(v * 10000.0) / 10000.0;
+        return Convert.ToString(rounded);
+    }
+
+    static bool LooksNumericString(string s) {
+        if (s == null) { return false; }
+        string t = s.Trim();
+        if (t.Length == 0 || t.Length > 40) { return false; }
+        bool hasDigit = false;
+        bool hasDot = false;
+        bool hasExp = false;
+        for (int i = 0; i < t.Length; i = i + 1) {
+            int c = t[i] & 255;
+            if (c >= 48 && c <= 57) {
+                hasDigit = true;
+            } else if (c == 43 || c == 45) {
+                if (i != 0) {
+                    int prev = t[i - 1] & 255;
+                    if (prev != 101 && prev != 69) { return false; }
+                }
+            } else if (c == 46) {
+                if (hasDot || hasExp) { return false; }
+                hasDot = true;
+            } else if (c == 101 || c == 69) {
+                if (hasExp || !hasDigit) { return false; }
+                hasExp = true;
+            } else {
+                return false;
+            }
+        }
+        return hasDigit;
+    }
+
+    public static ColumnStatsReport Compute(DbResult res, List<int>? rowIndices, int colIdx, DbResultRowSource? browseSrc) {
+        ColumnStatsReport rep = new ColumnStatsReport();
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return rep; }
+        rep.colName = res.GetColumnName(colIdx);
+
+        int count = (rowIndices != null && rowIndices.Count > 0) ? rowIndices.Count : res.RowCount();
+        rep.totalRows = count;
+        HashSet<string> uniq = new HashSet<string>();
+
+        for (int i = 0; i < count; i = i + 1) {
+            int r = (rowIndices != null && rowIndices.Count > 0) ? rowIndices[i] : i;
+            if (r < 0 || r >= res.RowCount()) { continue; }
+            bool isN = browseSrc != null ? browseSrc.IsCellNull(r, colIdx) : res.IsNull(r, colIdx);
+            if (isN) {
+                rep.nullCount = rep.nullCount + 1;
+                continue;
+            }
+            string raw = browseSrc != null ? browseSrc.RawValue(r, colIdx) : res.GetString(r, colIdx);
+            if (raw == null) { raw = ""; }
+            rep.nonNullCount = rep.nonNullCount + 1;
+            uniq.Add(raw);
+            if (raw.Length > rep.maxTextLen) { rep.maxTextLen = raw.Length; }
+
+            if (ColumnStatsReport.LooksNumericString(raw)) {
+                try {
+                    double dv = Convert.ToDouble(raw.Trim());
+                    if (rep.numericCount == 0) {
+                        rep.minVal = dv;
+                        rep.maxVal = dv;
+                    } else {
+                        if (dv < rep.minVal) { rep.minVal = dv; }
+                        if (dv > rep.maxVal) { rep.maxVal = dv; }
+                    }
+                    rep.sumVal = rep.sumVal + dv;
+                    rep.numericCount = rep.numericCount + 1;
+                } catch (Exception) { }
+            }
+        }
+        rep.distinctCount = uniq.Count();
+        if (rep.numericCount > 0) {
+            rep.avgVal = rep.sumVal / (double)rep.numericCount;
+        }
+        return rep;
+    }
+}
+
+// MainWindow 管理便捷性增强分片：
+// - ★ 常用对象置顶收藏与最近打开（跨连接自动连库直达 + 侧栏顶部收藏分组 + Cmd/Ctrl+K 置顶提权）；
+// - 侧栏“仅看在线连接”快速过滤切换；
+// - 工作区多查询页签草稿与打开表页签重启自动持久化恢复；
+// - 数据浏览批量修改选中行同列值（原子暂存事务）、列聚合实时统计（Sum/Avg/Min/Max/Distinct）；
+// - 查询编辑器一键收藏当前 SQL 到 ★ 收藏夹、连接配置脱敏导出与去重导入。
+public partial class MainWindow {
+    bool sidebarOnlineOnly = false;
+    Button? btnSideOnlineOnly = null;
+    PinnedObject? pendingAutoOpenObject = null;
+    Checkbox? batchFillNullCheck = null;
+    int batchFillColIdx = -1;
+    List<int> batchFillTargetRows = new List<int>();
+    TextArea? importConnTextArea = null;
+
+    // ---- 侧栏“仅看在线连接”过滤切换 ----
+
+    void ToggleSidebarOnlineOnly() {
+        this.sidebarOnlineOnly = !this.sidebarOnlineOnly;
+        this.SyncSidebarOnlineOnlyUi();
+        this.RebuildObjectTree();
+        this.PersistUiPrefs();
+        this.SetStatus(this.sidebarOnlineOnly ? "侧栏已切换为仅显示在线连接" : "侧栏已显示全部连接");
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void SyncSidebarOnlineOnlyUi() {
+        if (this.btnSideOnlineOnly == null) { return; }
+        this.btnSideOnlineOnly!.SetText(this.sidebarOnlineOnly ? "在线 ✓" : "在线");
+        this.btnSideOnlineOnly!.SwitchClass("secondary", this.sidebarOnlineOnly);
+        this.btnSideOnlineOnly!.SwitchClass("ghost", !this.sidebarOnlineOnly);
+    }
+
+    // ---- ★ 常用对象收藏置顶与最近打开（支持跨连接离线自动连库后直达） ----
+
+    bool IsSqlObjectPinned(string connId, string dbName, string tableName, bool isView) {
+        if (this.uiPrefs == null) { return false; }
+        PinnedObject probe = PinnedObject.ForSqlObject(connId, "", dbName, tableName, isView);
+        return this.uiPrefs.IsObjectPinned(probe.ObjectKey());
+    }
+
+    bool IsRedisDbPinned(string connId, int dbIdx) {
+        if (this.uiPrefs == null) { return false; }
+        PinnedObject probe = PinnedObject.ForRedisDb(connId, "", dbIdx);
+        return this.uiPrefs.IsObjectPinned(probe.ObjectKey());
+    }
+
+    void TogglePinSqlObject(string connId, string dbName, string tableName, bool isView) {
+        if (this.uiPrefs == null || connId.Length == 0 || tableName.Length == 0) { return; }
+        ConnectionProfile? prof = this.FindProfileById(connId);
+        string cName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
+        PinnedObject item = PinnedObject.ForSqlObject(connId, cName, dbName, tableName, isView);
+        bool added = this.uiPrefs.TogglePinnedObject(item);
+        if (added) {
+            this.treeExpandedState["favs:root"] = true;
+        }
+        this.PersistUiPrefs();
+        this.RebuildObjectTree();
+        Toast.Show(this.app, added
+            ? ("★ 已将「" + item.DisplayTitle() + "」置顶到侧栏常用收藏")
+            : ("已取消收藏「" + item.DisplayTitle() + "」"));
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void TogglePinRedisDb(string connId, int dbIdx) {
+        if (this.uiPrefs == null || connId.Length == 0) { return; }
+        ConnectionProfile? prof = this.FindProfileById(connId);
+        string cName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
+        PinnedObject item = PinnedObject.ForRedisDb(connId, cName, dbIdx);
+        bool added = this.uiPrefs.TogglePinnedObject(item);
+        if (added) {
+            this.treeExpandedState["favs:root"] = true;
+        }
+        this.PersistUiPrefs();
+        this.RebuildObjectTree();
+        Toast.Show(this.app, added
+            ? ("★ 已将 Redis " + item.DisplayTitle() + " 置顶到常用收藏")
+            : ("已取消收藏 Redis " + item.DisplayTitle()));
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void RecordRecentSqlObject(string connId, string dbName, string tableName, bool isView) {
+        if (this.uiPrefs == null || connId.Length == 0 || tableName.Length == 0) { return; }
+        ConnectionProfile? prof = this.FindProfileById(connId);
+        string cName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
+        this.uiPrefs.RecordRecentObject(PinnedObject.ForSqlObject(connId, cName, dbName, tableName, isView));
+    }
+
+    void RecordRecentRedisDb(string connId, int dbIdx) {
+        if (this.uiPrefs == null || connId.Length == 0) { return; }
+        ConnectionProfile? prof = this.FindProfileById(connId);
+        string cName = prof != null ? MainWindow.CleanProfileDisplayName(prof) : "";
+        this.uiPrefs.RecordRecentObject(PinnedObject.ForRedisDb(connId, cName, dbIdx));
+    }
+
+    PinnedObject? FindPinnedObjectByKey(string objKey) {
+        if (this.uiPrefs == null || objKey == null || objKey.Length == 0) { return null; }
+        for (int i = 0; i < this.uiPrefs.pinnedObjects.Count; i = i + 1) {
+            if (this.uiPrefs.pinnedObjects[i].ObjectKey() == objKey) {
+                return this.uiPrefs.pinnedObjects[i];
+            }
+        }
+        return null;
+    }
+
+    void OpenPinnedOrRecentObject(PinnedObject item) {
+        if (item == null || item.connId.Length == 0) { return; }
+        if (this.sessionMgr.IsConnected(item.connId)) {
+            if (item.isRedisDb) {
+                this.OpenOrActivateRedisDbTab(item.connId, item.redisDbIndex);
+            } else {
+                this.OpenOrActivateTableTabInDb(item.connId, item.dbName, item.tableName, item.isView, 0);
+            }
+            return;
+        }
+        ConnectionProfile? p = this.FindProfileById(item.connId);
+        if (p == null) {
+            Toast.Show(this.app, "该对象所属连接配置已不存在");
+            return;
+        }
+        this.pendingAutoOpenObject = item;
+        this.ConnectProfile(p);
+    }
+
+    void TryDispatchPendingAutoOpen(string connectedConnId) {
+        if (this.pendingAutoOpenObject == null) { return; }
+        if (this.pendingAutoOpenObject!.connId != connectedConnId) { return; }
+        PinnedObject target = this.pendingAutoOpenObject!;
+        this.pendingAutoOpenObject = null;
+        if (target.isRedisDb) {
+            this.OpenOrActivateRedisDbTab(target.connId, target.redisDbIndex);
+        } else {
+            this.OpenOrActivateTableTabInDb(target.connId, target.dbName, target.tableName, target.isView, 0);
+        }
+    }
+
+    // ---- 工作区多查询页签草稿与打开表页签重启自动持久化恢复 ----
+
+    void SaveWorkspaceSession() {
+        this.SaveCurrentQueryTabState();
+        WorkspaceSessionSnapshot snap = new WorkspaceSessionSnapshot();
+        snap.activeQueryTabIdx = this.activeQueryTabIdx;
+        snap.activeBrowseTabIdx = this.activeBrowseTabIdx;
+
+        for (int i = 0; i < this.queryTabs.Count; i = i + 1) {
+            QueryTabModel qt = this.queryTabs[i];
+            SavedQueryTabState st = new SavedQueryTabState();
+            st.title = qt.title;
+            st.sql = qt.sql;
+            st.connId = qt.connId;
+            st.connName = qt.connName;
+            st.savedFilePath = qt.savedFilePath;
+            st.cursorPos = qt.cursorPos;
+            st.isDirty = qt.isDirty;
+            st.isAutoTemplate = qt.isAutoTemplate;
+            snap.queryTabs.Add(st);
+        }
+
+        for (int i = 0; i < this.browseTabs.Count; i = i + 1) {
+            BrowseTabModel bt = this.browseTabs[i];
+            if (bt.isRedisDb) {
+                snap.openBrowseTabs.Add(PinnedObject.ForRedisDb(bt.connId, bt.connName, bt.redisDbIndex));
+            } else {
+                snap.openBrowseTabs.Add(PinnedObject.ForSqlObject(bt.connId, bt.connName, bt.dbName, bt.tableName, bt.isView));
+            }
+        }
+        WorkspaceSessionStore.Save(this.store.baseDir, snap);
+    }
+
+    void RestoreWorkspaceSessionOnStartup() {
+        WorkspaceSessionSnapshot snap = WorkspaceSessionStore.Load(this.store.baseDir);
+        if (snap.queryTabs.Count == 0) { return; }
+        this.queryTabs.Clear();
+        int maxSeq = 1;
+        for (int i = 0; i < snap.queryTabs.Count; i = i + 1) {
+            SavedQueryTabState st = snap.queryTabs[i];
+            string ttl = (st.title != null && st.title.Length > 0) ? st.title : ("查询 " + Convert.ToString(i + 1));
+            QueryTabModel m = new QueryTabModel(ttl, st.sql != null ? st.sql : "");
+            m.connId = st.connId != null ? st.connId : "";
+            m.connName = st.connName != null ? st.connName : "";
+            m.savedFilePath = st.savedFilePath != null ? st.savedFilePath : "";
+            m.cursorPos = st.cursorPos;
+            m.isDirty = st.isDirty;
+            m.isAutoTemplate = st.isAutoTemplate;
+            this.queryTabs.Add(m);
+            if (i + 2 > maxSeq) { maxSeq = i + 2; }
+        }
+        this.nextQueryTabSeq = maxSeq;
+        this.activeQueryTabIdx = (snap.activeQueryTabIdx >= 0 && snap.activeQueryTabIdx < this.queryTabs.Count)
+            ? snap.activeQueryTabIdx
+            : 0;
+        this.RebuildQueryTabOptions();
+        this.ApplyActiveQueryTabToView();
+    }
+
+    // ---- 查询编辑器一键收藏当前 SQL 到 ★ 收藏夹 ----
+
+    public void BookmarkActiveQuerySql() {
+        if (this.sqlEditor == null) { return; }
+        string sel = this.sqlEditor!.SelectedText().Trim();
+        string full = this.sqlEditor!.GetText().Trim();
+        string targetSql = sel.Length > 0 ? sel : full;
+        if (targetSql.Length == 0) {
+            Toast.Show(this.app, "当前编辑器为空，没有可收藏的 SQL");
+            return;
+        }
+        string norm = ConnectionStore.NormalizeHistoryKey(targetSql);
+        for (int i = 0; i < this.historyEntries.Count; i = i + 1) {
+            if (ConnectionStore.NormalizeHistoryKey(this.historyEntries[i].sql) == norm) {
+                if (this.historyEntries[i].pinned) {
+                    Toast.Show(this.app, "该 SQL 已在 ★ 收藏夹中");
+                    return;
+                }
+                this.historyEntries[i].pinned = true;
+                this.store.SaveHistoryEntries(this.historyEntries);
+                this.RebuildHistoryView();
+                Toast.Show(this.app, "★ 已加入 SQL 收藏夹");
+                return;
+            }
+        }
+        DbSession? sess = this.ActiveSession();
+        string connTitle = (sess != null && sess.profile != null) ? MainWindow.CleanProfileDisplayName(sess.profile) : "未绑定连接";
+        string engBadge = (sess != null && sess.profile != null) ? EngineKind.ShortBadge(sess.profile.engine) : "SQL";
+        HistoryEntry entry = new HistoryEntry(targetSql, connTitle, engBadge, 0L, 0, true);
+        entry.pinned = true;
+        this.historyEntries.Insert(0, entry);
+        this.store.SaveHistoryEntries(this.historyEntries);
+        this.RebuildHistoryView();
+        Toast.Show(this.app, "★ 已收藏当前 SQL 到收藏夹（可在历史记录页随时复跑）");
+        this.SetStatus("★ 已收藏当前 SQL");
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    // ---- 数据浏览：批量修改选中行同列值（走原子暂存事务，支持预览 SQL 与回滚） ----
+
+    void OpenBatchFillColumnModal(int colIdx) {
+        DbResult? res = this.lastBrowseResult;
+        DbSession? sess = this.ActiveSession();
+        if (res == null || sess == null || !sess.IsConnected() || sess.profile.readOnly || this.activeObjectIsView) {
+            Toast.Show(this.app, "当前视图或连接为只读，无法批量修改");
+            return;
+        }
+        if (colIdx < 0 || colIdx >= res.ColumnCount()) { return; }
+        List<int> rows = this.ResolveSelectedBrowseRows();
+        if (rows.Count == 0) {
+            Toast.Show(this.app, "请先勾选或选中至少一行");
+            return;
+        }
+
+        string colName = res.GetColumnName(colIdx);
+        this.batchFillColIdx = colIdx;
+        this.batchFillTargetRows = rows;
+
+        Modal m = new Modal("批量修改列值（暂存事务）· " + colName);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Label desc = new Label("将为已选中的 " + Convert.ToString(rows.Count) + " 行统一设置字段「" + colName + "」的值（先进入蓝色暂存草稿，确认后按 Cmd/Ctrl+S 单事务原子提交）：");
+        desc.wrap = true;
+        body.Add(desc);
+
+        string initVal = "";
+        int firstR = rows[0];
+        if (firstR >= 0 && firstR < res.RowCount()) {
+            bool firstNull = this.browseRowSource != null ? this.browseRowSource!.IsCellNull(firstR, colIdx) : res.IsNull(firstR, colIdx);
+            initVal = firstNull ? "" : (this.browseRowSource != null ? this.browseRowSource!.RawValue(firstR, colIdx) : res.GetString(firstR, colIdx));
+        }
+
+        Input inp = new Input("输入要批量写入的新值");
+        inp.SetText(initVal);
+        this.activeModalInput = inp;
+        body.Add(inp);
+
+        Checkbox chkNull = new Checkbox("将所有选中行此列设为 SQL NULL");
+        this.batchFillNullCheck = chkNull;
+        chkNull.Change.Add(() => {
+            if (this.activeModalInput != null && this.batchFillNullCheck != null) {
+                this.activeModalInput!.Disabled.Set(this.batchFillNullCheck!.Checked.Get());
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+        body.Add(chkNull);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => { this.CloseActiveModal(); });
+        Button okBtn = new Button("暂存到 " + Convert.ToString(rows.Count) + " 行").Primary();
+        okBtn.Click.Add(() => {
+            bool setNull = this.batchFillNullCheck != null && this.batchFillNullCheck!.Checked.Get();
+            string nextVal = setNull ? "" : (this.activeModalInput != null ? this.activeModalInput!.GetText() : "");
+            int targetCol = this.batchFillColIdx;
+            List<int> targetRows = this.batchFillTargetRows;
+            this.CloseActiveModal();
+            this.ApplyBatchFillStaged(targetRows, targetCol, nextVal, setNull);
+        });
+        footer.Add(cancelBtn);
+        footer.Add(okBtn);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        inp.Focus();
+    }
+
+    void ApplyBatchFillStaged(List<int> rows, int colIdx, string nextVal, bool nextIsNull) {
+        if (rows == null || rows.Count == 0 || this.lastBrowseResult == null) { return; }
+        int applied = 0;
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            int r = rows[i];
+            if (r < 0 || r >= this.lastBrowseResult!.RowCount()) { continue; }
+            if (this.browseRowSource != null) {
+                this.browseRowSource!.ApplyLocalOverride(r, colIdx, nextVal, nextIsNull);
+            }
+            this.StageInlineBrowseCellEdit(r, colIdx, nextVal, nextIsNull);
+            applied = applied + 1;
+        }
+        if (applied > 0) {
+            string colName = this.lastBrowseResult!.GetColumnName(colIdx);
+            Toast.Show(this.app, "已批量暂存 " + Convert.ToString(applied) + " 行的「" + colName + "」（按 Cmd/Ctrl+S 原子提交）");
+            this.SetStatus("已批量暂存 " + Convert.ToString(applied) + " 行修改，可点击「预览 SQL」或「提交变更」");
+        }
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    // ---- 数据浏览 / 结果集实时列聚合统计（无需手写 SELECT SUM/AVG/COUNT） ----
+
+    void ShowColumnStatsModal(DbResult res, List<int>? rowIndices, int colIdx, bool isBrowseGrid) {
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return; }
+        DbResultRowSource? src = isBrowseGrid ? this.browseRowSource : null;
+        ColumnStatsReport rep = ColumnStatsReport.Compute(res, rowIndices, colIdx, src);
+        string scopeText = (rowIndices != null && rowIndices.Count > 1)
+            ? ("已选 " + Convert.ToString(rowIndices.Count) + " 行")
+            : ("当前页全部 " + Convert.ToString(res.RowCount()) + " 行");
+        this.SetStatus(rep.FormatCompactStatus());
+
+        Modal m = new Modal("列快速统计 · " + rep.colName + "（" + scopeText + "）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        string detail = rep.FormatDetailText();
+        Label info = new Label(detail);
+        info.AddClass("db-history-sql");
+        info.wrap = true;
+        body.Add(info);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button copyBtn = new Button("复制统计摘要").Secondary();
+        copyBtn.Click.Add(() => {
+            NativeClipboard.SetText(detail);
+            Toast.Show(this.app, "已复制列统计摘要");
+        });
+        Button closeBtn = new Button("关闭").Primary();
+        closeBtn.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(copyBtn);
+        footer.Add(closeBtn);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    // ---- 连接配置脱敏导出（零密码）与去重导入 ----
+
+    public void ExportConnectionsConfigDialog() {
+        if (this.profiles.Count == 0) {
+            Toast.Show(this.app, "当前没有可导出的连接配置");
+            return;
+        }
+        string jsonText = ConnectionStore.ExportProfilesJson(this.profiles);
+        if (this.CanUseNativeFileDialog()) {
+            FileDialogOptions opts = new FileDialogOptions();
+            opts.Title = "导出连接配置（脱敏 JSON，不含密码）";
+            opts.DefaultName = "zandbadmin_connections_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".json";
+            opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+            FileDialogFilter fJson = new FileDialogFilter("JSON 配置文件 (*.json)");
+            fJson.Add("json");
+            opts.Filters.Add(fJson);
+            string snapJson = jsonText;
+            int cnt = this.profiles.Count;
+            FileDialog.SaveFile(opts, (FileDialogResult r) => {
+                if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+                string targetPath = r.Path;
+                this.workQueue.Submit(this.app!, () => {
+                    ConnectionStore.AtomicWriteAllText(targetPath, snapJson);
+                }, (Exception? ex) => {
+                    if (ex != null) {
+                        Toast.Show(this.app, "导出连接配置失败: " + ex.Message);
+                    } else {
+                        Toast.Show(this.app, "已导出 " + Convert.ToString(cnt) + " 个脱敏连接配置（不含密码）");
+                        this.SetStatus("已导出连接配置 -> " + targetPath);
+                    }
+                    if (this.app != null) { this.app!.RequestRedraw(); }
+                });
+            });
+            return;
+        }
+        NativeClipboard.SetText(jsonText);
+        Toast.Show(this.app, "已复制 " + Convert.ToString(this.profiles.Count) + " 个脱敏连接配置 JSON 到剪贴板（不含密码）");
+    }
+
+    public void OpenImportConnectionsDialog() {
+        Modal m = new Modal("导入连接配置 (JSON，自动去重不覆盖现有密码)");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Label hint = new Label("可点击「选择本地 JSON 文件」直接导入，或将导出的脱敏连接 JSON 粘贴到下方文本框：");
+        hint.wrap = true;
+        body.Add(hint);
+
+        TextArea ta = new TextArea("粘贴 ZanDBAdmin 导出的连接配置 JSON...");
+        ta.InlineStyle("min-height: 150px;");
+        this.importConnTextArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+
+        Button btnPickFile = new Button("选择本地 JSON 文件...").Secondary();
+        btnPickFile.Click.Add(() => {
+            if (!this.CanUseNativeFileDialog()) {
+                Toast.Show(this.app, "请直接将 JSON 粘贴到上方文本框后点击导入");
+                return;
+            }
+            FileDialogOptions opts = new FileDialogOptions();
+            opts.Title = "选择 ZanDBAdmin 连接配置 JSON";
+            opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+            FileDialogFilter fJson = new FileDialogFilter("JSON 文件 (*.json)");
+            fJson.Add("json");
+            opts.Filters.Add(fJson);
+            FileDialog.OpenFile(opts, (FileDialogResult r) => {
+                if (r == null || r.Canceled || !r.Ok || r.Path == null || !File.Exists(r.Path)) { return; }
+                string p = r.Path;
+                string content = "";
+                this.workQueue.Submit(this.app!, () => {
+                    content = File.ReadAllText(p);
+                }, (Exception? ex) => {
+                    if (ex == null && this.importConnTextArea != null) {
+                        this.importConnTextArea!.SetText(content);
+                    }
+                    if (this.app != null) { this.app!.RequestRedraw(); }
+                });
+            });
+        });
+
+        Flex rightActs = Flex.Row().AlignCenter();
+        rightActs.AddClass("db-subbar");
+        Button cancelBtn = new Button("取消").Ghost();
+        cancelBtn.Click.Add(() => {
+            this.importConnTextArea = null;
+            this.CloseActiveModal();
+        });
+        Button okBtn = new Button("确认导入").Primary();
+        okBtn.Click.Add(() => {
+            string raw = this.importConnTextArea != null ? this.importConnTextArea!.GetText() : "";
+            this.importConnTextArea = null;
+            this.CloseActiveModal();
+            int skipped = 0;
+            int added = ConnectionStore.ImportProfilesJson(raw, this.profiles, out skipped);
+            if (added < 0) {
+                Toast.Show(this.app, "JSON 格式无效，请检查是否为 ZanDBAdmin 连接配置格式");
+                return;
+            }
+            if (added > 0) {
+                this.store.SaveConnections(this.profiles);
+                this.RebuildObjectTree();
+                Toast.Show(this.app, "已导入 " + Convert.ToString(added) + " 个新连接"
+                    + (skipped > 0 ? ("（跳过重复 " + Convert.ToString(skipped) + " 个）") : ""));
+                this.SetStatus("导入连接配置完成：新增 " + Convert.ToString(added) + " 个");
+            } else {
+                Toast.Show(this.app, skipped > 0
+                    ? ("所选连接均已存在（跳过重复 " + Convert.ToString(skipped) + " 个）")
+                    : "未解析到可导入的连接配置");
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+        rightActs.Add(cancelBtn);
+        rightActs.Add(okBtn);
+
+        footer.Add(btnPickFile);
+        footer.Add(rightActs);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+}

@@ -537,6 +537,10 @@ public partial class MainWindow {
             }
         }
         this.store.SaveConnections(this.profiles);
+        if (this.uiPrefs != null) {
+            this.uiPrefs.PurgeObjectsForConnection(id);
+            this.PersistUiPrefs();
+        }
         if (this.selectedProfileId == id) {
             DbSession? act = this.ActiveSession();
             this.selectedProfileId = act != null ? act.profile.id : (this.profiles.Count > 0 ? this.profiles[0].id : "");
@@ -671,6 +675,7 @@ public partial class MainWindow {
                 this.autoRanInitialSample = true;
                 this.ExecuteEditorQuery(false);
             }
+            this.TryDispatchPendingAutoOpen(profile.id);
             this.PersistUiPrefs();
             this.app!.RequestRedraw();
         });

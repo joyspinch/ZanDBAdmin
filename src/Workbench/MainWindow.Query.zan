@@ -169,6 +169,11 @@ public partial class MainWindow {
         this.btnSaveSqlScript!.Tip = "Cmd/Ctrl+S 保存当前 SQL 脚本（Cmd/Ctrl+Shift+S 另存为）";
         this.btnSaveSqlScript!.Click.Add(() => { this.SaveCurrentQueryScript(false); });
 
+        Button btnFavSql = new Button("★ 收藏").Ghost().Small();
+        btnFavSql.AddClass("db-no-shrink");
+        btnFavSql.Tip = "一键将当前 SQL 收藏到 SQL 收藏夹";
+        btnFavSql.Click.Add(() => { this.BookmarkActiveQuerySql(); });
+        rightActs.Add(btnFavSql);
         rightActs.Add(this.btnToggleFind);
         rightActs.Add(this.btnOpenSqlScript);
         rightActs.Add(this.btnSaveSqlScript);

@@ -1,0 +1,147 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 工作区查询页签持久化快照条目（重启自动恢复未关闭的 SQL 查询草稿与绑定连接）。
+[ThreadSafe]
+public class SavedQueryTabState {
+    public string title = "";
+    public string sql = "";
+    public string connId = "";
+    public string connName = "";
+    public string savedFilePath = "";
+    public int cursorPos = 0;
+    public bool isDirty = false;
+    public bool isAutoTemplate = false;
+
+    public SavedQueryTabState() { }
+}
+
+// 工作区持久化快照容器（原子落盘到 ~/.zandbadmin/workspace_session.json）。
+[ThreadSafe]
+public class WorkspaceSessionSnapshot {
+    public List<SavedQueryTabState> queryTabs = new List<SavedQueryTabState>();
+    public int activeQueryTabIdx = 0;
+    public List<PinnedObject> openBrowseTabs = new List<PinnedObject>();
+    public int activeBrowseTabIdx = -1;
+
+    public WorkspaceSessionSnapshot() { }
+}
+
+// 工作区会话持久化存储：自动保存与恢复用户打开的 SQL 查询页签（含未保存草稿）与数据表浏览页签，
+// 单条草稿限制 128 KiB，避免超大粘贴脚本拖慢启动；全程走 ConnectionStore.AtomicWriteAllText 原子落盘。
+[ThreadSafe]
+public class WorkspaceSessionStore {
+    public static int MaxSavedQueryTabs = 12;
+    public static int MaxSavedBrowseTabs = 10;
+    public static int MaxSqlDraftBytes = 131072;
+
+    public static WorkspaceSessionSnapshot Load(string baseDir) {
+        WorkspaceSessionSnapshot snap = new WorkspaceSessionSnapshot();
+        if (baseDir == null || baseDir.Length == 0) { return snap; }
+        string path = Path.Combine(baseDir, "workspace_session.json");
+        if (!File.Exists(path)) { return snap; }
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw.Trim().Length == 0) { return snap; }
+            JsonValue? root = JsonValue.Parse(raw);
+            if (root == null || !root.IsObject()) { return snap; }
+
+            snap.activeQueryTabIdx = root.Int("activeQueryTabIdx", 0);
+            snap.activeBrowseTabIdx = root.Int("activeBrowseTabIdx", -1);
+
+            JsonValue? qArr = root.Get("queryTabs");
+            if (qArr != null) {
+                int qn = qArr.Count();
+                if (qn > WorkspaceSessionStore.MaxSavedQueryTabs) { qn = WorkspaceSessionStore.MaxSavedQueryTabs; }
+                for (int i = 0; i < qn; i = i + 1) {
+                    JsonValue? o = qArr.At(i);
+                    if (o == null || !o.IsObject()) { continue; }
+                    SavedQueryTabState st = new SavedQueryTabState();
+                    st.title = o.Str("title", "查询 " + Convert.ToString(i + 1));
+                    st.sql = o.Str("sql", "");
+                    if (st.sql.Length > WorkspaceSessionStore.MaxSqlDraftBytes) {
+                        st.sql = st.sql.Substring(0, WorkspaceSessionStore.MaxSqlDraftBytes);
+                    }
+                    st.connId = o.Str("connId", "");
+                    st.connName = o.Str("connName", "");
+                    st.savedFilePath = o.Str("savedFilePath", "");
+                    st.cursorPos = o.Int("cursorPos", st.sql.Length);
+                    if (st.cursorPos < 0 || st.cursorPos > st.sql.Length) { st.cursorPos = st.sql.Length; }
+                    st.isDirty = o.Bool("isDirty", false);
+                    st.isAutoTemplate = o.Bool("isAutoTemplate", false);
+                    snap.queryTabs.Add(st);
+                }
+            }
+
+            JsonValue? bArr = root.Get("openBrowseTabs");
+            if (bArr != null) {
+                int bn = bArr.Count();
+                if (bn > WorkspaceSessionStore.MaxSavedBrowseTabs) { bn = WorkspaceSessionStore.MaxSavedBrowseTabs; }
+                for (int i = 0; i < bn; i = i + 1) {
+                    PinnedObject? po = PinnedObject.FromJson(bArr.At(i));
+                    if (po != null) {
+                        snap.openBrowseTabs.Add(po!);
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("load_workspace_session", ex, false);
+        }
+        return snap;
+    }
+
+    public static void Save(string baseDir, WorkspaceSessionSnapshot snap) {
+        if (baseDir == null || baseDir.Length == 0 || snap == null) { return; }
+        try {
+            if (!Directory.Exists(baseDir)) {
+                Directory.CreateDirectoryRecursive(baseDir);
+            }
+            JsonValue root = JsonValue.NewObject();
+            root.PutInt("activeQueryTabIdx", (long)snap.activeQueryTabIdx);
+            root.PutInt("activeBrowseTabIdx", (long)snap.activeBrowseTabIdx);
+
+            JsonValue qArr = JsonValue.NewArray();
+            int qLimit = snap.queryTabs.Count > WorkspaceSessionStore.MaxSavedQueryTabs
+                ? WorkspaceSessionStore.MaxSavedQueryTabs
+                : snap.queryTabs.Count;
+            for (int i = 0; i < qLimit; i = i + 1) {
+                SavedQueryTabState st = snap.queryTabs[i];
+                if (st == null) { continue; }
+                string sqlTxt = st.sql != null ? st.sql : "";
+                if (sqlTxt.Length > WorkspaceSessionStore.MaxSqlDraftBytes) {
+                    sqlTxt = sqlTxt.Substring(0, WorkspaceSessionStore.MaxSqlDraftBytes);
+                }
+                JsonValue o = JsonValue.NewObject();
+                o.PutStr("title", st.title != null ? st.title : "");
+                o.PutStr("sql", sqlTxt);
+                o.PutStr("connId", st.connId != null ? st.connId : "");
+                o.PutStr("connName", st.connName != null ? st.connName : "");
+                o.PutStr("savedFilePath", st.savedFilePath != null ? st.savedFilePath : "");
+                o.PutInt("cursorPos", (long)(st.cursorPos >= 0 && st.cursorPos <= sqlTxt.Length ? st.cursorPos : sqlTxt.Length));
+                o.PutBool("isDirty", st.isDirty);
+                o.PutBool("isAutoTemplate", st.isAutoTemplate);
+                qArr.Append(o);
+            }
+            root.Put("queryTabs", qArr);
+
+            JsonValue bArr = JsonValue.NewArray();
+            int bLimit = snap.openBrowseTabs.Count > WorkspaceSessionStore.MaxSavedBrowseTabs
+                ? WorkspaceSessionStore.MaxSavedBrowseTabs
+                : snap.openBrowseTabs.Count;
+            for (int i = 0; i < bLimit; i = i + 1) {
+                if (snap.openBrowseTabs[i] != null) {
+                    bArr.Append(snap.openBrowseTabs[i].ToJson());
+                }
+            }
+            root.Put("openBrowseTabs", bArr);
+
+            ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "workspace_session.json"), root.ToJson());
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("save_workspace_session", ex, false);
+        }
+    }
+}

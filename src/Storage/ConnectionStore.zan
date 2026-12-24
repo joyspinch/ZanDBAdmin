@@ -412,4 +412,102 @@ public class ConnectionStore {
         if (vColor != null) { p.colorTag = vColor.Str(); }
         return p;
     }
+
+    // 脱敏导出连接配置 JSON（严格不含 password / passwordCipher，适合团队分享与跨机器迁移拓扑）。
+    public static string ExportProfilesJson(List<ConnectionProfile> profiles) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("format", "ZanDBAdmin-Connections-v1");
+        root.PutBool("includesSecrets", false);
+        JsonValue arr = JsonValue.NewArray();
+        if (profiles != null) {
+            for (int i = 0; i < profiles.Count; i = i + 1) {
+                ConnectionProfile p = profiles[i];
+                if (p == null) { continue; }
+                JsonValue o = JsonValue.NewObject();
+                o.PutStr("name", p.name != null ? p.name : "");
+                o.PutStr("groupName", p.groupName != null ? p.groupName : "默认分组");
+                o.PutStr("engine", EngineKind.KeyOf(p.engine));
+                o.PutStr("host", p.host != null ? p.host : "");
+                o.PutInt("port", (long)p.port);
+                o.PutStr("database", p.database != null ? p.database : "");
+                o.PutStr("user", p.user != null ? p.user : "");
+                o.PutStr("filePath", p.filePath != null ? p.filePath : "");
+                o.PutStr("odbcConnStr", p.odbcConnStr != null ? p.odbcConnStr : "");
+                o.PutInt("redisDb", (long)p.redisDb);
+                o.PutBool("useTls", p.useTls);
+                o.PutBool("readOnly", p.readOnly);
+                o.PutInt("keepAliveSec", (long)p.keepAliveSec);
+                o.PutStr("colorTag", p.colorTag != null ? p.colorTag : "");
+                arr.Append(o);
+            }
+        }
+        root.Put("connections", arr);
+        return JsonSerializer.SerializePretty(root);
+    }
+
+    static string ProfileDedupKey(ConnectionProfile p) {
+        if (p == null) { return ""; }
+        int port = p.port > 0 ? p.port : EngineKind.DefaultPort(p.engine);
+        return EngineKind.KeyOf(p.engine) + "|" + (p.host != null ? p.host.Trim().ToLower() : "")
+            + "|" + Convert.ToString(port)
+            + "|" + (p.database != null ? p.database.Trim() : "")
+            + "|" + (p.filePath != null ? p.filePath.Trim() : "")
+            + "|" + (p.user != null ? p.user.Trim() : "")
+            + "|" + Convert.ToString(p.redisDb);
+    }
+
+    // 导入连接配置 JSON：按引擎+端点+库+用户自动去重，不覆盖现有连接与密码，返回本次实际新增条数。
+    public static int ImportProfilesJson(string rawJson, List<ConnectionProfile> targetList, out int skippedDup) {
+        skippedDup = 0;
+        if (rawJson == null || rawJson.Trim().Length == 0 || targetList == null) { return 0; }
+        JsonValue? root = null;
+        try {
+            root = JsonValue.Parse(rawJson);
+        } catch (Exception) {
+            return -1;
+        }
+        if (root == null) { return -1; }
+        JsonValue? arr = root.IsArray() ? root : root.Get("connections");
+        if (arr == null || !arr.IsArray()) { return -1; }
+
+        HashSet<string> existingKeys = new HashSet<string>();
+        for (int i = 0; i < targetList.Count; i = i + 1) {
+            existingKeys.Add(ConnectionStore.ProfileDedupKey(targetList[i]));
+        }
+
+        int added = 0;
+        long ts = DateTime.GetCurrentUnixMilliseconds();
+        int n = arr.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            JsonValue? o = arr.At(i);
+            if (o == null || !o.IsObject()) { continue; }
+            ConnectionProfile p = new ConnectionProfile();
+            p.id = "conn-imp-" + Convert.ToString(ts) + "-" + Convert.ToString(i);
+            p.name = o.Str("name", "");
+            p.groupName = o.Str("groupName", "默认分组");
+            p.engine = EngineKind.FromKey(o.Str("engine", "sqlite"));
+            p.host = o.Str("host", "127.0.0.1");
+            p.port = o.Int("port", 0);
+            p.database = o.Str("database", "");
+            p.user = o.Str("user", "");
+            p.password = "";
+            p.filePath = o.Str("filePath", "");
+            p.odbcConnStr = o.Str("odbcConnStr", "");
+            p.redisDb = o.Int("redisDb", 0);
+            p.useTls = o.Bool("useTls", false);
+            p.readOnly = o.Bool("readOnly", false);
+            int ka = o.Int("keepAliveSec", 60);
+            p.keepAliveSec = ka < 0 ? 60 : (ka > 3600 ? 3600 : ka);
+            p.colorTag = o.Str("colorTag", "");
+
+            string dk = ConnectionStore.ProfileDedupKey(p);
+            if (!existingKeys.Add(dk)) {
+                skippedDup = skippedDup + 1;
+                continue;
+            }
+            targetList.Add(p);
+            added = added + 1;
+        }
+        return added;
+    }
 }

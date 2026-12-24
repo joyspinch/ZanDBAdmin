@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using Zan.AppUpdate;
+using Zan.Data;
 using Zan.IO.Compression;
 using Zan.Json;
 using Zan.Keychain;
@@ -340,6 +341,68 @@ public class DbAdminSecurityCommercialTest {
             "DbAdmin CLI --export-diagnostics .zip");
         DbAdminDiagnostics.MarkHealthy();
         DbAdminDiagnostics.Shutdown();
+
+        // 5. Management convenience: PinnedObject + UiPrefsStore round-trip, WorkspaceSessionStore persistence, safe ConnectionStore export/import, and ColumnStatsReport
+        string convDir = root + "/conv_prefs";
+        Directory.CreateDirectoryRecursive(convDir);
+        UiPrefsStore prefs = new UiPrefsStore();
+        prefs.sidebarOnlineOnly = true;
+        PinnedObject po1 = PinnedObject.ForSqlObject("c1", "LocalPG", "public", "orders", false);
+        PinnedObject po2 = PinnedObject.ForRedisDb("c2", "CacheRedis", 3);
+        Check(prefs.TogglePinnedObject(po1) && prefs.IsObjectPinned(po1.ObjectKey()), "TogglePinnedObject pins SQL table");
+        Check(prefs.TogglePinnedObject(po2) && prefs.pinnedObjects.Count == 2, "TogglePinnedObject pins Redis db");
+        prefs.RecordRecentObject(po1);
+        prefs.RecordRecentObject(po2);
+        prefs.RecordRecentObject(po1);
+        Check(prefs.recentObjects.Count == 2 && prefs.recentObjects[0].ObjectKey() == po1.ObjectKey(), "RecordRecentObject moves MRU to front without dup");
+        prefs.Save(convDir);
+        UiPrefsStore prefsReload = UiPrefsStore.Load(convDir);
+        Check(prefsReload.sidebarOnlineOnly && prefsReload.pinnedObjects.Count == 2 && prefsReload.recentObjects.Count == 2,
+            "UiPrefsStore round-trips sidebarOnlineOnly, pinnedObjects & recentObjects");
+        prefsReload.PurgeObjectsForConnection("c1");
+        Check(prefsReload.pinnedObjects.Count == 1 && prefsReload.recentObjects.Count == 1,
+            "PurgeObjectsForConnection cleans deleted connection entries");
+
+        WorkspaceSessionSnapshot snap = new WorkspaceSessionSnapshot();
+        snap.activeQueryTabIdx = 1;
+        SavedQueryTabState qt1 = new SavedQueryTabState();
+        qt1.title = "查询 1"; qt1.sql = "SELECT 1;"; qt1.connId = "c1";
+        SavedQueryTabState qt2 = new SavedQueryTabState();
+        qt2.title = "orders.sql"; qt2.sql = "SELECT * FROM orders LIMIT 10;"; qt2.connId = "c1"; qt2.cursorPos = 12;
+        snap.queryTabs.Add(qt1);
+        snap.queryTabs.Add(qt2);
+        snap.openBrowseTabs.Add(po1);
+        WorkspaceSessionStore.Save(convDir, snap);
+        WorkspaceSessionSnapshot snapReload = WorkspaceSessionStore.Load(convDir);
+        Check(snapReload.queryTabs.Count == 2 && snapReload.activeQueryTabIdx == 1 && snapReload.queryTabs[1].sql == "SELECT * FROM orders LIMIT 10;" && snapReload.openBrowseTabs.Count == 1,
+            "WorkspaceSessionStore round-trips multi-tab query drafts & open browse tabs");
+
+        string exportedJson = ConnectionStore.ExportProfilesJson(list);
+        Check(exportedJson.IndexOf("DbSecret!2026") < 0 && exportedJson.IndexOf("passwordCipher") < 0 && exportedJson.IndexOf("ProdPG") >= 0,
+            "ConnectionStore.ExportProfilesJson strips all passwords & ciphertext");
+        int skippedDup = 0;
+        int addedDup = ConnectionStore.ImportProfilesJson(exportedJson, list, out skippedDup);
+        Check(addedDup == 0 && skippedDup == 1 && list.Count == 1, "ConnectionStore.ImportProfilesJson deduplicates existing profiles");
+        List<ConnectionProfile> emptyTargets = new List<ConnectionProfile>();
+        int skippedFresh = 0;
+        int addedFresh = ConnectionStore.ImportProfilesJson(exportedJson, emptyTargets, out skippedFresh);
+        Check(addedFresh == 1 && skippedFresh == 0 && emptyTargets.Count == 1 && emptyTargets[0].password == "",
+            "ConnectionStore.ImportProfilesJson imports clean profiles with empty passwords");
+
+        DbResult statRes = new DbResult();
+        statRes.SetColumnCount(2);
+        statRes.AddColumnName("id");
+        statRes.AddColumnName("amount");
+        statRes.AddRow(new List<string>{ "1", "10.5" });
+        statRes.AddRow(new List<string>{ "2", "20.5" });
+        statRes.AddRow(new List<string>{ "3", "10.5" });
+        statRes.AddRow(new List<string>{ "4", "" });
+        DbResultRowSource statSrc = new DbResultRowSource(statRes);
+        statSrc.ApplyLocalOverride(3, 1, "", true);
+        ColumnStatsReport rep = ColumnStatsReport.Compute(statRes, null, 1, statSrc);
+        Check(rep.totalRows == 4 && rep.nonNullCount == 3 && rep.nullCount == 1 && rep.distinctCount == 2 && rep.numericCount == 3
+            && rep.sumVal > 41.49 && rep.sumVal < 41.51 && rep.minVal > 10.49 && rep.maxVal > 20.49,
+            "ColumnStatsReport.Compute calculates exact row/null/distinct/numeric aggregates");
 
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {

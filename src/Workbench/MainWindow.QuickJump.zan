@@ -11,7 +11,7 @@ namespace ZanDBAdmin;
 // 快速跳转候选项（100% 确定性前缀 / 子串 / 下划线首字母缩写匹配，零 AI）。
 [ThreadSafe]
 public class QuickJumpEntry {
-    public int kind = 0; // 0=表/视图, 1=数据库, 2=Redis库, 3=连接, 4=工作台动作
+    public int kind = 0; // 0=表/视图, 1=数据库, 2=Redis库, 3=连接, 4=工作台动作, 5=常用收藏/最近
     public string badge = "";
     public string title = "";
     public string subtitle = "";
@@ -21,6 +21,7 @@ public class QuickJumpEntry {
     public bool isView = false;
     public int intArg = 0;
     public int score = 0;
+    public PinnedObject? pinnedRef = null;
 
     public QuickJumpEntry(int kind, string badge, string title, string subtitle) {
         this.kind = kind;
@@ -211,6 +212,23 @@ public partial class MainWindow {
 
     void BuildQuickJumpCandidates() {
         this.quickJumpAll.Clear();
+        if (this.uiPrefs != null) {
+            for (int fi = 0; fi < this.uiPrefs.pinnedObjects.Count; fi = fi + 1) {
+                PinnedObject po = this.uiPrefs.pinnedObjects[fi];
+                QuickJumpEntry fe = new QuickJumpEntry(5, "★ 收藏", po.DisplayTitle(), po.DisplayTreeLabel());
+                fe.pinnedRef = po;
+                this.quickJumpAll.Add(fe);
+            }
+            int recAdded = 0;
+            for (int ri = 0; ri < this.uiPrefs.recentObjects.Count && recAdded < 6; ri = ri + 1) {
+                PinnedObject ro = this.uiPrefs.recentObjects[ri];
+                if (this.uiPrefs.IsObjectPinned(ro.ObjectKey())) { continue; }
+                QuickJumpEntry re2 = new QuickJumpEntry(5, "最近", ro.DisplayTitle(), ro.DisplayTreeLabel());
+                re2.pinnedRef = ro;
+                this.quickJumpAll.Add(re2);
+                recAdded = recAdded + 1;
+            }
+        }
         List<DbSession> openList = this.sessionMgr.ConnectedSessions();
 
         // 1. 当前活动连接与所有已连接会话的表 / 视图 / 数据库 / Redis 逻辑库
@@ -313,6 +331,8 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(9, "检查版本更新 (GitHub Releases)...", "检测 GitHub 最新版本、校验 SHA-256 并自动更新");
         this.AddQuickActionCandidate(10, "新建 ZanDB 文档集合 (Collection)...", "创建无模式 JSON + BM25 全文检索集合");
         this.AddQuickActionCandidate(11, "新建 ZanDB 向量表 (VectorTable / HNSW)...", "创建 .zvec + .zhnsw 近邻图向量表");
+        this.AddQuickActionCandidate(12, "导出连接配置 (脱敏 JSON)...", "导出全部连接清单（自动剥离密码，便于团队共享或迁移）");
+        this.AddQuickActionCandidate(13, "导入连接配置 JSON...", "从脱敏 JSON 智能去重合并数据库连接配置");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -369,7 +389,8 @@ public partial class MainWindow {
             QuickJumpEntry item = this.quickJumpAll[i];
             int sc = MainWindow.ScoreQuickJumpMatch(q, item.title, item.subtitle);
             if (sc > 0) {
-                item.score = sc + (item.kind == 0 ? 30 : (item.kind == 1 ? 20 : 0));
+                int boost = item.kind == 5 ? (item.badge == "★ 收藏" ? 60 : 45) : (item.kind == 0 ? 30 : (item.kind == 1 ? 20 : 0));
+                item.score = sc + boost;
                 this.quickJumpFiltered.Add(item);
             }
         }
@@ -452,6 +473,10 @@ public partial class MainWindow {
 
     void DispatchQuickJumpEntry(QuickJumpEntry it) {
         if (it == null) { return; }
+        if (it.kind == 5 && it.pinnedRef != null) {
+            this.OpenPinnedOrRecentObject(it.pinnedRef!);
+            return;
+        }
         if (it.kind == 0) {
             this.OpenOrActivateTableTabInDb(it.connId, it.dbName, it.tableName, it.isView, 0);
             return;
@@ -485,6 +510,8 @@ public partial class MainWindow {
             else if (it.intArg == 9) { this.OpenUpdateCenterDialog(null); }
             else if (it.intArg == 10) { this.OpenCreateZanDbCollectionDialog(); }
             else if (it.intArg == 11) { this.OpenCreateZanDbVectorTableDialog(); }
+            else if (it.intArg == 12) { this.ExportConnectionsConfigDialog(); }
+            else if (it.intArg == 13) { this.OpenImportConnectionsDialog(); }
         }
     }
 
@@ -657,6 +684,10 @@ public partial class MainWindow {
                 items.Add(TableContextMenuItem.Item("+ 在 " + objName + " 新建 Key...", "plus", (s1, d1, r1, c1) => {
                     this.OpenCreateRedisKeyInDbDialog(cidSnap, rdb);
                 }));
+                bool rPinned = this.IsRedisDbPinned(cidSnap, rdb);
+                items.Add(TableContextMenuItem.Item(rPinned ? "取消常用置顶" : "★ 收藏到常用置顶", "star", (s1, d1, r1, c1) => {
+                    this.TogglePinRedisDb(cidSnap, rdb);
+                }));
             } else {
                 bool isView = resSnap.ColumnCount() > 1 && resSnap.GetString(row, 1) == "VIEW";
                 items.Add(TableContextMenuItem.Item("打开「" + objName + "」浏览数据", "table", (s1, d1, r1, c1) => {
@@ -664,6 +695,10 @@ public partial class MainWindow {
                 }));
                 items.Add(TableContextMenuItem.Item("查看「" + objName + "」字段结构与 DDL", "sidebar", (s1, d1, r1, c1) => {
                     this.OpenOrActivateTableTabInDb(cidSnap, dbSnap, objName, isView, 1);
+                }));
+                bool sPinned = this.IsSqlObjectPinned(cidSnap, dbSnap, objName, isView);
+                items.Add(TableContextMenuItem.Item(sPinned ? "取消常用置顶" : "★ 收藏到常用置顶", "star", (s1, d1, r1, c1) => {
+                    this.TogglePinSqlObject(cidSnap, dbSnap, objName, isView);
                 }));
                 items.Add(TableContextMenuItem.Item("生成 SQL 模板...", "terminal", (s1, d1, r1, c1) => {
                     this.SwitchContextToConnAndDb(cidSnap, dbSnap);
