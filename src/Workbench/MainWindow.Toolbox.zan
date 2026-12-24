@@ -49,9 +49,21 @@ public partial class MainWindow {
             DbSession? s = this.ActiveSession();
             this.OpenSchemaDiffModal(s != null ? s.profile.id : "", this.activeDbName, this.activeTableName);
         });
+        this.AddToolboxRow(sc, "结构与比对", "整库级结构对比与发版迁移 SQL", "跨连接比对整个数据库全部表/字段/索引，生成拓扑序发版迁移脚本", () => {
+            this.CloseActiveModal();
+            this.OpenDatabaseSchemaDiffModal();
+        });
         this.AddToolboxRow(sc, "结构与比对", "跨连接 / 两表数据差异比对与同步 SQL", "按主键对齐任意已连接库的两张表，生成 INSERT/UPDATE/安全 DELETE", () => {
             this.CloseActiveModal();
             this.OpenTableDataDiffModal(this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "安全与运维", "账号、角色与安全授权管理 (GRANT/ACL)", "检视 PG/MySQL/SQL Server/Redis 账号角色并生成最小权限授权脚本", () => {
+            this.CloseActiveModal();
+            this.OpenPrivilegeInspectorModal();
+        });
+        this.AddToolboxRow(sc, "安全与运维", "Redis 大 Key / 无 TTL 与前缀内存分析", "非阻塞 SCAN 抽样统计命名空间内存占用、Top 大 Key 与永不过期风险", () => {
+            this.CloseActiveModal();
+            this.OpenRedisKeyspaceAnalyzerModal();
         });
         this.AddToolboxRow(sc, "结构与比对", "外键关系与 ER 拓扑 (Mermaid / JOIN)", "解析全库外键拓扑序、生成 Mermaid erDiagram 与多表 LEFT JOIN SQL", () => {
             this.CloseActiveModal();

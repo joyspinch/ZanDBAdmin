@@ -645,6 +645,46 @@ public class DbAdminSecurityCommercialTest {
                 TableDataDiffReport crossDiff = TableDataDiffer.CompareTablesSync(searchSess!, "users", sessB!, "users", 500, false);
                 Check(crossDiff.ok && crossDiff.modifiedCount >= 1 && crossDiff.syncSql.IndexOf("UPDATE \"users\" SET \"tier\" =") >= 0,
                     "TableDataDiffer compares tables across two distinct connected sessions");
+
+                // 15. Engine ordering (PG/MySQL/SQLite/Redis/SqlServer first), DatabaseSchemaDiffer, PrivilegeInspector & RedisKeyspaceAnalyzer
+                List<int> orderedEngines = EngineKind.AllIds();
+                Check(orderedEngines.Count >= 5
+                    && orderedEngines[0] == EngineKind.PostgreSQL
+                    && orderedEngines[1] == EngineKind.MySQL
+                    && orderedEngines[2] == EngineKind.SQLite
+                    && orderedEngines[3] == EngineKind.Redis
+                    && orderedEngines[4] == EngineKind.SqlServer,
+                    "EngineKind.AllIds prioritizes PG, MySQL, SQLite, Redis, SqlServer at the front");
+
+                sessB!.RunCommandSync("CREATE TABLE extra_target_only (id INTEGER PRIMARY KEY)");
+                sessB!.RunCommandSync("ALTER TABLE users ADD COLUMN target_legacy TEXT");
+                SchemaIntrospector.RefreshCatalogSync(sessB!);
+                DbSchemaDiffReport dbDiff = DatabaseSchemaDiffer.CompareDatabasesSync(searchSess!, sessB!, 100);
+                Check(dbDiff.ok && dbDiff.onlyInSrcCount >= 1 && dbDiff.alteredCount >= 1 && dbDiff.onlyInDstCount == 1
+                    && dbDiff.migrationSql.IndexOf("-- [NEW TABLE]") >= 0
+                    && dbDiff.migrationSql.IndexOf("-- [ALTER TABLE] users") >= 0
+                    && dbDiff.migrationSql.IndexOf("-- DROP TABLE IF EXISTS \"extra_target_only\";") >= 0,
+                    "DatabaseSchemaDiffer generates full cross-DB release migration SQL");
+
+                string pgGrant = PrivilegeInspector.BuildGrantTemplate(EngineKind.PostgreSQL, "bi_ro", "analytics", true);
+                string myGrant = PrivilegeInspector.BuildGrantTemplate(EngineKind.MySQL, "app_rw", "shop", false);
+                string msGrant = PrivilegeInspector.BuildGrantTemplate(EngineKind.SqlServer, "report_u", "erp", true);
+                string rdGrant = PrivilegeInspector.BuildGrantTemplate(EngineKind.Redis, "cache_ro", "", true);
+                Check(pgGrant.IndexOf("CREATE ROLE \"bi_ro\"") >= 0 && pgGrant.IndexOf("GRANT SELECT ON ALL TABLES") >= 0
+                    && myGrant.IndexOf("GRANT SELECT, INSERT, UPDATE, DELETE ON `shop`.*") >= 0
+                    && msGrant.IndexOf("ALTER ROLE [db_datareader] ADD MEMBER [report_u]") >= 0
+                    && rdGrant.IndexOf("ACL SETUSER cache_ro") >= 0,
+                    "PrivilegeInspector builds accurate GRANT/ACL templates for PG/MySQL/SqlServer/Redis");
+
+                List<string> rKeys = new List<string>{ "session:u1", "session:u2", "order:1001", "plain_key" };
+                List<long> rSizes = new List<long>{ 1200L, 4800L, 900L, 300L };
+                List<long> rTtls = new List<long>{ 3600L, -1L, -1L, 60L };
+                RedisKeyspaceReport rRep = RedisKeyspaceAnalyzer.AnalyzePrefixStats(rKeys, rSizes, rTtls);
+                Check(rRep.ok && rRep.sampledKeys == 4 && rRep.noTtlKeys == 2 && rRep.totalBytes == 7200L
+                    && rRep.prefixes.Count == 3 && rRep.prefixes[0].prefix == "session:*" && rRep.prefixes[0].totalBytes == 6000L
+                    && rRep.bigKeys.Count == 4 && rRep.bigKeys[0].key == "session:u2",
+                    "RedisKeyspaceAnalyzer aggregates prefix bytes, no-TTL counts & ranks top big keys");
+
                 sMgr.CloseSession(sampleProf2.id);
             }
 

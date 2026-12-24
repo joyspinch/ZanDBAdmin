@@ -1,0 +1,166 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 整库结构差异单表项。
+[ThreadSafe]
+public class DbSchemaDiffEntry {
+    public string tableName = "";
+    public string status = ""; // ONLY_IN_SRC | ONLY_IN_DST | ALTERED
+    public string summary = "";
+
+    public DbSchemaDiffEntry(string tableName, string status, string summary) {
+        this.tableName = tableName;
+        this.status = status;
+        this.summary = summary;
+    }
+}
+
+// 整库级结构差异对比报告与发版迁移 SQL（100% 确定性元数据对比，零 AI）。
+[ThreadSafe]
+public class DbSchemaDiffReport {
+    public bool ok = false;
+    public string error = "";
+    public string srcLabel = "";
+    public string dstLabel = "";
+    public int onlyInSrcCount = 0;
+    public int onlyInDstCount = 0;
+    public int alteredCount = 0;
+    public int identicalCount = 0;
+    public List<DbSchemaDiffEntry> entries = new List<DbSchemaDiffEntry>();
+    public string migrationSql = "";
+
+    public DbSchemaDiffReport() { }
+}
+
+public class DatabaseSchemaDiffer {
+    static Dictionary<string, TableMeta> CollectTableMap(DbSession sess, int maxTables, out List<string> orderedNames) {
+        Dictionary<string, TableMeta> map = new Dictionary<string, TableMeta>();
+        orderedNames = new List<string>();
+        if (sess == null || sess.catalog == null) { return map; }
+        int cap = maxTables > 0 ? maxTables : 150;
+        for (int i = 0; i < sess.catalog.tables.Count && orderedNames.Count < cap; i = i + 1) {
+            TableMeta tm = sess.catalog.tables[i];
+            if (tm.IsView() || tm.IsRedisDb() || tm.sqlSchema == "VECTOR") { continue; }
+            if (!tm.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm);
+            }
+            string key = tm.name.ToLower();
+            if (!map.ContainsKey(key)) {
+                map[key] = tm;
+                orderedNames.Add(key);
+            }
+        }
+        return map;
+    }
+
+    public static DbSchemaDiffReport CompareDatabasesSync(DbSession srcSess, DbSession dstSess, int maxTables) {
+        DbSchemaDiffReport rep = new DbSchemaDiffReport();
+        if (srcSess == null || !srcSess.IsConnected() || dstSess == null || !dstSess.IsConnected()) {
+            rep.error = "源连接或目标连接尚未打开";
+            return rep;
+        }
+        if (EngineKind.IsRedis(srcSess.profile.engine) || EngineKind.IsRedis(dstSess.profile.engine)) {
+            rep.error = "整库结构对比仅支持 SQL 数据库";
+            return rep;
+        }
+
+        rep.srcLabel = srcSess.profile.name;
+        rep.dstLabel = dstSess.profile.name;
+
+        List<string> srcKeys = new List<string>();
+        List<string> dstKeys = new List<string>();
+        Dictionary<string, TableMeta> srcMap = DatabaseSchemaDiffer.CollectTableMap(srcSess, maxTables, out srcKeys);
+        Dictionary<string, TableMeta> dstMap = DatabaseSchemaDiffer.CollectTableMap(dstSess, maxTables, out dstKeys);
+
+        int dstProv = dstSess.ProviderId();
+        StringBuilder sql = new StringBuilder();
+        sql.Append("-- 整库发版结构迁移脚本: " + rep.srcLabel + " -> " + rep.dstLabel + "\n");
+        sql.Append("-- 说明: 仅源库存在的新表按外键安全顺序建表；目标库多余表与多余列默认注释保护。\n\n");
+
+        // 1. 仅源库存在的新表（优先按源库外键拓扑序输出 CREATE TABLE）
+        SchemaTopologyReport topo = SchemaTopologyAnalyzer.AnalyzeDatabaseSync(srcSess, maxTables > 0 ? maxTables : 150);
+        List<string> orderedNewKeys = new List<string>();
+        Dictionary<string, bool> newSeen = new Dictionary<string, bool>();
+        for (int i = 0; i < topo.topoOrder.Count; i = i + 1) {
+            string k = topo.topoOrder[i].ToLower();
+            if (srcMap.ContainsKey(k) && !dstMap.ContainsKey(k) && !newSeen.ContainsKey(k)) {
+                newSeen[k] = true;
+                orderedNewKeys.Add(k);
+            }
+        }
+        for (int i = 0; i < srcKeys.Count; i = i + 1) {
+            string k = srcKeys[i];
+            if (!dstMap.ContainsKey(k) && !newSeen.ContainsKey(k)) {
+                newSeen[k] = true;
+                orderedNewKeys.Add(k);
+            }
+        }
+
+        for (int i = 0; i < orderedNewKeys.Count; i = i + 1) {
+            TableMeta tm = srcMap[orderedNewKeys[i]];
+            rep.onlyInSrcCount = rep.onlyInSrcCount + 1;
+            rep.entries.Add(new DbSchemaDiffEntry(tm.name, "ONLY_IN_SRC",
+                "目标库缺失该表（" + Convert.ToString(tm.columns.Count) + " 列 · " + Convert.ToString(tm.indexes.Count) + " 索引）"));
+            sql.Append("-- [NEW TABLE] " + tm.name + "\n");
+            string ddl = tm.ddl != null ? tm.ddl.Trim() : "";
+            if (ddl.Length > 0) {
+                sql.Append(ddl.EndsWith(";") ? ddl : (ddl + ";"));
+                sql.Append("\n");
+            } else {
+                sql.Append("-- 未能从源库读取建表 DDL，请手动创建表 " + Dialect.QuoteIdentifier(dstProv, tm.name) + "\n");
+            }
+            for (int k = 0; k < tm.indexes.Count; k = k + 1) {
+                IndexMeta idx = tm.indexes[k];
+                if (idx.name.Length > 0 && idx.columns.Length > 0) {
+                    string uniq = idx.unique ? "UNIQUE " : "";
+                    sql.Append("CREATE " + uniq + "INDEX " + Dialect.QuoteIdentifier(dstProv, idx.name)
+                        + " ON " + Dialect.QuoteIdentifier(dstProv, tm.name)
+                        + " (" + idx.columns + ");\n");
+                }
+            }
+            sql.Append("\n");
+        }
+
+        // 2. 共有表逐表比对字段与索引
+        for (int i = 0; i < srcKeys.Count; i = i + 1) {
+            string k = srcKeys[i];
+            if (!dstMap.ContainsKey(k)) { continue; }
+            TableMeta sTm = srcMap[k];
+            TableMeta dTm = dstMap[k];
+            SchemaDiffReport td = SchemaDiffer.Compare(sTm, rep.srcLabel + "." + sTm.name, dTm, rep.dstLabel + "." + dTm.name, dstProv);
+            int totalChanges = td.addColCount + td.modColCount + td.dropColCount + td.addIdxCount + td.dropIdxCount;
+            if (totalChanges == 0) {
+                rep.identicalCount = rep.identicalCount + 1;
+            } else {
+                rep.alteredCount = rep.alteredCount + 1;
+                string sum = "+" + Convert.ToString(td.addColCount) + " 列 / ~" + Convert.ToString(td.modColCount)
+                    + " 列 / -" + Convert.ToString(td.dropColCount) + " 列 / +" + Convert.ToString(td.addIdxCount) + " 索引";
+                rep.entries.Add(new DbSchemaDiffEntry(sTm.name, "ALTERED", sum));
+                sql.Append("-- [ALTER TABLE] " + sTm.name + " (" + sum + ")\n");
+                sql.Append(td.syncSql.Trim() + "\n\n");
+            }
+        }
+
+        // 3. 仅目标库多余表（默认注释保护）
+        for (int i = 0; i < dstKeys.Count; i = i + 1) {
+            string k = dstKeys[i];
+            if (srcMap.ContainsKey(k)) { continue; }
+            TableMeta dTm = dstMap[k];
+            rep.onlyInDstCount = rep.onlyInDstCount + 1;
+            rep.entries.Add(new DbSchemaDiffEntry(dTm.name, "ONLY_IN_DST", "仅目标库存在多余表（DROP 已注释保护）"));
+            sql.Append("-- [EXTRA IN TARGET] " + dTm.name + "\n");
+            sql.Append("-- DROP TABLE IF EXISTS " + Dialect.QuoteIdentifier(dstProv, dTm.name) + ";\n\n");
+        }
+
+        if (rep.entries.Count == 0) {
+            sql.Append("-- 两库表结构完全一致，无需发版迁移。\n");
+        }
+        rep.migrationSql = sql.ToString();
+        rep.ok = true;
+        return rep;
+    }
+}

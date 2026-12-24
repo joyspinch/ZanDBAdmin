@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// Redis 命名空间前缀聚合统计（大 Key 与无过期时间风险分析）。
+[ThreadSafe]
+public class RedisPrefixStat {
+    public string prefix = "";
+    public int keyCount = 0;
+    public long totalBytes = 0L;
+    public int noTtlCount = 0;
+    public string maxKeyName = "";
+    public long maxKeyBytes = 0L;
+
+    public RedisPrefixStat(string prefix) {
+        this.prefix = prefix;
+    }
+}
+
+[ThreadSafe]
+public class RedisBigKeyItem {
+    public string key = "";
+    public long bytes = 0L;
+    public long ttlSec = -1L;
+
+    public RedisBigKeyItem(string key, long bytes, long ttlSec) {
+        this.key = key;
+        this.bytes = bytes;
+        this.ttlSec = ttlSec;
+    }
+}
+
+[ThreadSafe]
+public class RedisKeyspaceReport {
+    public bool ok = false;
+    public string error = "";
+    public int sampledKeys = 0;
+    public int noTtlKeys = 0;
+    public long totalBytes = 0L;
+    public List<RedisPrefixStat> prefixes = new List<RedisPrefixStat>();
+    public List<RedisBigKeyItem> bigKeys = new List<RedisBigKeyItem>();
+
+    public RedisKeyspaceReport() { }
+}
+
+// Redis 大 Key / 无 TTL 风险与前缀内存分布分析器（仅用非阻塞 SCAN 抽样，零 KEYS *，100% 确定性，零 AI）。
+public class RedisKeyspaceAnalyzer {
+    public static string ExtractPrefix(string key) {
+        if (key == null || key.Length == 0) { return "(empty)"; }
+        int colon = key.IndexOf(":", 0);
+        if (colon > 0) { return key.Substring(0, colon) + ":*"; }
+        int slash = key.IndexOf("/", 0);
+        if (slash > 0) { return key.Substring(0, slash) + "/*"; }
+        return "(root)";
+    }
+
+    public static RedisKeyspaceReport AnalyzePrefixStats(List<string> keys, List<long> sizes, List<long> ttls) {
+        RedisKeyspaceReport rep = new RedisKeyspaceReport();
+        if (keys == null) { rep.ok = true; return rep; }
+
+        Dictionary<string, RedisPrefixStat> pMap = new Dictionary<string, RedisPrefixStat>();
+        List<RedisBigKeyItem> allKeys = new List<RedisBigKeyItem>();
+
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string k = keys[i];
+            long sz = (sizes != null && i < sizes.Count && sizes[i] > 0L) ? sizes[i] : 0L;
+            long ttl = (ttls != null && i < ttls.Count) ? ttls[i] : -1L;
+            rep.sampledKeys = rep.sampledKeys + 1;
+            rep.totalBytes = rep.totalBytes + sz;
+            if (ttl == -1L) { rep.noTtlKeys = rep.noTtlKeys + 1; }
+
+            string pfx = RedisKeyspaceAnalyzer.ExtractPrefix(k);
+            RedisPrefixStat? st = null;
+            if (!pMap.ContainsKey(pfx)) {
+                st = new RedisPrefixStat(pfx);
+                pMap[pfx] = st;
+                rep.prefixes.Add(st);
+            } else {
+                st = pMap[pfx];
+            }
+            st!.keyCount = st!.keyCount + 1;
+            st!.totalBytes = st!.totalBytes + sz;
+            if (ttl == -1L) { st!.noTtlCount = st!.noTtlCount + 1; }
+            if (sz >= st!.maxKeyBytes) {
+                st!.maxKeyBytes = sz;
+                st!.maxKeyName = k;
+            }
+            allKeys.Add(new RedisBigKeyItem(k, sz, ttl));
+        }
+
+        // 按总字节数降序排列前缀
+        for (int i = 0; i < rep.prefixes.Count; i = i + 1) {
+            for (int j = i + 1; j < rep.prefixes.Count; j = j + 1) {
+                if (rep.prefixes[j].totalBytes > rep.prefixes[i].totalBytes
+                    || (rep.prefixes[j].totalBytes == rep.prefixes[i].totalBytes && rep.prefixes[j].keyCount > rep.prefixes[i].keyCount)) {
+                    RedisPrefixStat tmp = rep.prefixes[i];
+                    rep.prefixes[i] = rep.prefixes[j];
+                    rep.prefixes[j] = tmp;
+                }
+            }
+        }
+
+        // 按单 Key 字节数降序提取 Top 20 大 Key
+        for (int i = 0; i < allKeys.Count; i = i + 1) {
+            for (int j = i + 1; j < allKeys.Count; j = j + 1) {
+                if (allKeys[j].bytes > allKeys[i].bytes) {
+                    RedisBigKeyItem tmp = allKeys[i];
+                    allKeys[i] = allKeys[j];
+                    allKeys[j] = tmp;
+                }
+            }
+        }
+        int topN = allKeys.Count > 20 ? 20 : allKeys.Count;
+        for (int i = 0; i < topN; i = i + 1) {
+            rep.bigKeys.Add(allKeys[i]);
+        }
+        rep.ok = true;
+        return rep;
+    }
+
+    static long ParseLongSafe(string s, long fallback) {
+        if (s == null || s.Trim().Length == 0) { return fallback; }
+        try { return Convert.ToLong(s.Trim()); } catch (Exception) { return fallback; }
+    }
+
+    public static RedisKeyspaceReport AnalyzeSessionSync(DbSession sess, int maxSample) {
+        RedisKeyspaceReport empty = new RedisKeyspaceReport();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            empty.error = "请先连接一个 Redis 数据库";
+            return empty;
+        }
+        int cap = maxSample > 0 ? (maxSample > 400 ? 400 : maxSample) : 200;
+        List<string> keys = new List<string>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        string cursor = "0";
+        int rounds = 0;
+        while (keys.Count < cap && rounds < 12) {
+            rounds = rounds + 1;
+            QueryOutcome sc = sess.RunCommandSync("SCAN " + cursor + " COUNT 100");
+            if (!sc.ok || sc.result == null || sc.result!.RowCount() == 0) { break; }
+            DbResult r = sc.result!;
+            string nextCursor = "0";
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                string v0 = r.GetString(i, 0);
+                if (i == 0 && r.ColumnCount() == 1) {
+                    nextCursor = v0;
+                    continue;
+                }
+                if (r.ColumnCount() >= 2) {
+                    if (i == 0) { nextCursor = v0; }
+                    string k = r.GetString(i, 1);
+                    if (k.Length > 0 && !seen.ContainsKey(k) && keys.Count < cap) {
+                        seen[k] = true;
+                        keys.Add(k);
+                    }
+                } else if (v0.Length > 0 && !seen.ContainsKey(v0) && keys.Count < cap) {
+                    seen[v0] = true;
+                    keys.Add(v0);
+                }
+            }
+            cursor = nextCursor;
+            if (cursor == "0" || cursor.Length == 0) { break; }
+        }
+
+        List<long> sizes = new List<long>();
+        List<long> ttls = new List<long>();
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string k = keys[i];
+            string qk = "\"" + k.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            long sz = 0L;
+            QueryOutcome mem = sess.RunCommandSync("MEMORY USAGE " + qk);
+            if (mem.ok && mem.result != null && mem.result!.RowCount() > 0) {
+                sz = RedisKeyspaceAnalyzer.ParseLongSafe(mem.result!.GetString(0, 0), 0L);
+            }
+            long ttl = -1L;
+            QueryOutcome tq = sess.RunCommandSync("TTL " + qk);
+            if (tq.ok && tq.result != null && tq.result!.RowCount() > 0) {
+                ttl = RedisKeyspaceAnalyzer.ParseLongSafe(tq.result!.GetString(0, 0), -1L);
+            }
+            sizes.Add(sz);
+            ttls.Add(ttl);
+        }
+        return RedisKeyspaceAnalyzer.AnalyzePrefixStats(keys, sizes, ttls);
+    }
+
+    public static string FormatSummaryText(RedisKeyspaceReport rep) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# Redis 键空间抽样诊断报告\n");
+        sb.Append("- 抽样 Key 总数: " + Convert.ToString(rep.sampledKeys)
+            + " | 估算总占用: " + Convert.ToString(rep.totalBytes) + " B"
+            + " | 永不过期 (TTL=-1): " + Convert.ToString(rep.noTtlKeys) + "\n\n");
+        sb.Append("## Top 大 Key 列表\n");
+        for (int i = 0; i < rep.bigKeys.Count; i = i + 1) {
+            RedisBigKeyItem b = rep.bigKeys[i];
+            sb.Append(Convert.ToString(i + 1) + ". " + b.key + " — "
+                + Convert.ToString(b.bytes) + " B (TTL=" + Convert.ToString(b.ttlSec) + "s)\n");
+        }
+        return sb.ToString();
+    }
+}

@@ -349,6 +349,9 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(27, "跨连接 / 两表数据差异比对与同步 SQL...", "按主键比对任意已连接库的两张表，一键生成 INSERT/UPDATE/安全 DELETE 同步脚本");
         this.AddQuickActionCandidate(28, "打开 DBA 与研发工具箱 (全部高频工具)...", "集中收纳结构/数据比对、审计、拓扑、字典、Mock 与调优入口");
         this.AddQuickActionCandidate(29, "查看数据库触发器 / 存储过程 / 函数 / 事件...", "跨引擎检视当前库的可编程对象列表及完整 SQL 定义");
+        this.AddQuickActionCandidate(30, "整库级结构对比与发版迁移 SQL...", "跨连接扫描两库所有新增表、字段变更与多余表，生成发版迁移脚本");
+        this.AddQuickActionCandidate(31, "账号、角色与安全授权管理 (GRANT / ACL)...", "检视 PG/MySQL/SQL Server/Redis 账号并生成最小权限授权脚本");
+        this.AddQuickActionCandidate(32, "Redis 大 Key / 无 TTL 与前缀内存分析...", "非阻塞 SCAN 抽样统计 Redis 前缀内存占用与无过期时间风险 Key");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -550,6 +553,9 @@ public partial class MainWindow {
             else if (it.intArg == 27) { this.OpenTableDataDiffModal(this.activeTableName); }
             else if (it.intArg == 28) { this.OpenDbaToolboxModal(); }
             else if (it.intArg == 29) { this.OpenAdvancedObjectsModal(); }
+            else if (it.intArg == 30) { this.OpenDatabaseSchemaDiffModal(); }
+            else if (it.intArg == 31) { this.OpenPrivilegeInspectorModal(); }
+            else if (it.intArg == 32) { this.OpenRedisKeyspaceAnalyzerModal(); }
         }
     }
 

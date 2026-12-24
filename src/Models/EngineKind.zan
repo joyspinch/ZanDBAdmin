@@ -22,16 +22,16 @@ public class EngineKind {
 
     public static List<int> AllIds() {
         List<int> ids = new List<int>();
+        ids.Add(EngineKind.PostgreSQL);
+        ids.Add(EngineKind.MySQL);
+        ids.Add(EngineKind.SQLite);
+        ids.Add(EngineKind.Redis);
+        ids.Add(EngineKind.SqlServer);
+        ids.Add(EngineKind.MariaDB);
         ids.Add(EngineKind.ZanDB);
         ids.Add(EngineKind.ZanDBServer);
-        ids.Add(EngineKind.SQLite);
-        ids.Add(EngineKind.MySQL);
-        ids.Add(EngineKind.MariaDB);
-        ids.Add(EngineKind.PostgreSQL);
         ids.Add(EngineKind.OpenGauss);
         ids.Add(EngineKind.Kingbase);
-        ids.Add(EngineKind.SqlServer);
-        ids.Add(EngineKind.Redis);
         ids.Add(EngineKind.Firebird);
         ids.Add(EngineKind.TDengine);
         ids.Add(EngineKind.ODBC);

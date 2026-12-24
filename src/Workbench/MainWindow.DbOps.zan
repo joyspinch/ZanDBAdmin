@@ -1,0 +1,456 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 整库级结构差异对比（发版迁移 SQL）、账号角色与权限模板生成器、Redis 键空间大 Key / 无 TTL 分析弹窗（100% 确定性，零 AI）。
+public partial class MainWindow {
+    SelectBox? dbDiffSrcSel = null;
+    SelectBox? dbDiffDstSel = null;
+    Label? dbDiffStatusLabel = null;
+    Panel? dbDiffGridHost = null;
+    TextArea? dbDiffSqlArea = null;
+    List<string> dbDiffConnIds = new List<string>();
+
+    Label? privStatusLabel = null;
+    Panel? privGridHost = null;
+    Input? privUserInput = null;
+    Input? privDbInput = null;
+    Checkbox? privReadOnlyChk = null;
+    TextArea? privSqlArea = null;
+
+    Label? redisAnaStatusLabel = null;
+    Panel? redisAnaGridHost = null;
+    TextArea? redisAnaSummaryArea = null;
+
+    // ---- 1. 整库级结构差异对比与发版迁移 SQL ----
+
+    public void OpenDatabaseSchemaDiffModal() {
+        List<DbSession> openList = this.sessionMgr.ConnectedSessions();
+        this.dbDiffConnIds.Clear();
+        StringBuilder optSb = new StringBuilder();
+        for (int i = 0; i < openList.Count; i = i + 1) {
+            DbSession s = openList[i];
+            if (!s.IsConnected() || EngineKind.IsRedis(s.profile.engine)) { continue; }
+            if (this.dbDiffConnIds.Count > 0) { optSb.Append("|"); }
+            optSb.Append("[" + EngineKind.ShortBadge(s.profile.engine) + "] " + MainWindow.CleanProfileDisplayName(s.profile));
+            this.dbDiffConnIds.Add(s.profile.id);
+        }
+        if (this.dbDiffConnIds.Count < 2) {
+            Toast.Show(this.app, "整库结构对比需要同时打开至少 2 个 SQL 数据库连接（如开发库与测试库）");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("整库级结构差异对比与发版迁移 SQL");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 780px;");
+
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-bar");
+        Flex pickers = Flex.Row().AlignCenter();
+        pickers.AddClass("db-subbar");
+        string joined = optSb.ToString();
+        SelectBox sSel = new SelectBox(joined);
+        sSel.SetIndex(0);
+        this.dbDiffSrcSel = sSel;
+        SelectBox dSel = new SelectBox(joined);
+        dSel.SetIndex(1);
+        this.dbDiffDstSel = dSel;
+        pickers.Add(new Label("基准源库:"));
+        pickers.Add(sSel);
+        pickers.Add(new Label("-> 目标库:"));
+        pickers.Add(dSel);
+        Button btnRun = new Button("扫描整库差异").Primary().Small();
+        btnRun.Click.Add(() => { this.RunDatabaseSchemaDiffInModal(); });
+        bar.Add(pickers);
+        bar.Add(btnRun);
+        body.Add(bar);
+
+        this.dbDiffStatusLabel = new Label("选择基准源库与目标库后点击“扫描整库差异”，自动生成外键安全顺序的发版迁移脚本。");
+        this.dbDiffStatusLabel!.AddClass("db-subtle");
+        body.Add(this.dbDiffStatusLabel);
+
+        this.dbDiffGridHost = Panel.Column();
+        this.dbDiffGridHost!.AddClass("db-grid-host");
+        this.dbDiffGridHost!.InlineStyle("min-height: 150px; max-height: 200px;");
+        body.Add(this.dbDiffGridHost);
+
+        TextArea ta = new TextArea("等待整库比对完成...");
+        ta.InlineStyle("min-height: 160px;");
+        this.dbDiffSqlArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftBtns = Flex.Row().AlignCenter();
+        leftBtns.AddClass("db-subbar");
+        Button btnCopy = new Button("复制迁移 SQL").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.dbDiffSqlArea != null ? this.dbDiffSqlArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制整库发版迁移 SQL");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Primary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.dbDiffSqlArea != null ? this.dbDiffSqlArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        leftBtns.Add(btnCopy);
+        leftBtns.Add(btnOpenTab);
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftBtns);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void RunDatabaseSchemaDiffInModal() {
+        if (this.dbDiffSrcSel == null || this.dbDiffDstSel == null) { return; }
+        int si = this.dbDiffSrcSel!.SelectedIndex;
+        int di = this.dbDiffDstSel!.SelectedIndex;
+        if (si < 0 || si >= this.dbDiffConnIds.Count || di < 0 || di >= this.dbDiffConnIds.Count) { return; }
+        DbSession? srcSess = this.sessionMgr.GetById(this.dbDiffConnIds[si]);
+        DbSession? dstSess = this.sessionMgr.GetById(this.dbDiffConnIds[di]);
+        if (srcSess == null || dstSess == null) { return; }
+
+        if (this.dbDiffStatusLabel != null) { this.dbDiffStatusLabel!.Text = "正在后台扫描两库全部表结构与索引差异..."; }
+        DbSession sSnap = srcSess!;
+        DbSession dSnap = dstSess!;
+        DbSchemaDiffReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = DatabaseSchemaDiffer.CompareDatabasesSync(sSnap, dSnap, 150);
+        }, (Exception? ex) => {
+            if (this.dbDiffStatusLabel == null || this.dbDiffSqlArea == null || this.dbDiffGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.dbDiffStatusLabel!.Text = "整库对比失败: " + (ex != null ? ex.Message : "未知错误");
+            } else if (!rep!.ok) {
+                this.dbDiffStatusLabel!.Text = rep!.error;
+            } else {
+                this.dbDiffStatusLabel!.Text = "新增表: " + Convert.ToString(rep!.onlyInSrcCount)
+                    + " · 变更表: " + Convert.ToString(rep!.alteredCount)
+                    + " · 目标多余表: " + Convert.ToString(rep!.onlyInDstCount)
+                    + " · 一致表: " + Convert.ToString(rep!.identicalCount);
+                this.MountDatabaseSchemaDiffGrid(rep!);
+                this.dbDiffSqlArea!.SetText(rep!.migrationSql);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountDatabaseSchemaDiffGrid(DbSchemaDiffReport rep) {
+        if (this.dbDiffGridHost == null) { return; }
+        this.ClearHost(this.dbDiffGridHost!);
+        if (rep.entries.Count == 0) {
+            Empty emp = new Empty("两库所有表结构完全一致（0 项差异）");
+            emp.WithIcon("check");
+            this.dbDiffGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(3);
+        res.AddColumnName("状态");
+        res.AddColumnName("数据表");
+        res.AddColumnName("差异摘要");
+        for (int i = 0; i < rep.entries.Count; i = i + 1) {
+            DbSchemaDiffEntry e = rep.entries[i];
+            res.AddRow(new List<string>{ e.status, e.tableName, e.summary });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.dbDiffGridHost!.Add(grid);
+    }
+
+    // ---- 2. 账号、角色与安全授权脚本生成器 ----
+
+    public void OpenPrivilegeInspectorModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) {
+            Toast.Show(this.app, "请先连接一个数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("账号、角色与安全授权管理（" + EngineKind.ShortBadge(sess.profile.engine) + "）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        this.privStatusLabel = new Label("正在后台查询账号与角色列表...");
+        this.privStatusLabel!.AddClass("db-subtle");
+        body.Add(this.privStatusLabel);
+
+        this.privGridHost = Panel.Column();
+        this.privGridHost!.AddClass("db-grid-host");
+        this.privGridHost!.InlineStyle("min-height: 150px; max-height: 190px;");
+        body.Add(this.privGridHost);
+
+        Flex genBar = Flex.Row().AlignCenter();
+        genBar.AddClass("db-bar");
+        Input uInp = new Input("账号名");
+        uInp.SetText("app_reader");
+        this.privUserInput = uInp;
+        Input dbInp = new Input("目标库名");
+        dbInp.SetText(sess.profile.database.Length > 0 ? sess.profile.database : "app_db");
+        this.privDbInput = dbInp;
+        Checkbox roChk = new Checkbox("仅只读权限");
+        roChk.Checked.Set(true);
+        this.privReadOnlyChk = roChk;
+        Button btnGen = new Button("生成授权脚本").Secondary().Small();
+        btnGen.Click.Add(() => { this.RefreshPrivilegeTemplateText(); });
+        genBar.Add(new Label("账号:"));
+        genBar.Add(uInp);
+        genBar.Add(new Label("库:"));
+        genBar.Add(dbInp);
+        genBar.Add(roChk);
+        genBar.Add(btnGen);
+        body.Add(genBar);
+
+        TextArea ta = new TextArea("");
+        ta.InlineStyle("min-height: 140px;");
+        this.privSqlArea = ta;
+        body.Add(ta);
+        this.RefreshPrivilegeTemplateText();
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftBtns = Flex.Row().AlignCenter();
+        leftBtns.AddClass("db-subbar");
+        Button btnCopy = new Button("复制授权脚本").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.privSqlArea != null ? this.privSqlArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制安全授权脚本");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Primary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.privSqlArea != null ? this.privSqlArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        leftBtns.Add(btnCopy);
+        leftBtns.Add(btnOpenTab);
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftBtns);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        PrivilegeReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = PrivilegeInspector.InspectSync(sessSnap);
+        }, (Exception? ex) => {
+            if (this.privStatusLabel == null || this.privGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.privStatusLabel!.Text = "查询账号角色失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.privStatusLabel!.Text = rep!.notice.Length > 0
+                    ? rep!.notice
+                    : ("引擎: " + rep!.engineLabel + " · 共查询到 " + Convert.ToString(rep!.items.Count) + " 个账号/角色");
+                this.MountPrivilegeGrid(rep!);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void RefreshPrivilegeTemplateText() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || this.privSqlArea == null) { return; }
+        string u = this.privUserInput != null ? this.privUserInput!.GetText() : "app_reader";
+        string d = this.privDbInput != null ? this.privDbInput!.GetText() : "app_db";
+        bool ro = this.privReadOnlyChk == null || this.privReadOnlyChk!.Checked.Get();
+        this.privSqlArea!.SetText(PrivilegeInspector.BuildGrantTemplate(sess.profile.engine, u, d, ro));
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void MountPrivilegeGrid(PrivilegeReport rep) {
+        if (this.privGridHost == null) { return; }
+        this.ClearHost(this.privGridHost!);
+        if (rep.items.Count == 0) {
+            Empty emp = new Empty("未返回账号/角色记录（可直接使用下方标准授权模板）");
+            emp.WithIcon("settings");
+            this.privGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("账号 / 角色");
+        res.AddColumnName("类型");
+        res.AddColumnName("权限标记");
+        res.AddColumnName("来源 / 明细");
+        for (int i = 0; i < rep.items.Count; i = i + 1) {
+            AccountPrivilegeItem it = rep.items[i];
+            res.AddRow(new List<string>{ it.principal, it.roleType, it.flags, it.detail });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.privGridHost!.Add(grid);
+    }
+
+    // ---- 3. Redis 大 Key / 无 TTL 风险与前缀内存分布分析 ----
+
+    public void OpenRedisKeyspaceAnalyzerModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || !EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接并激活一个 Redis 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("Redis 键空间分析（前缀内存分布 · 大 Key · 无 TTL 风险）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        this.redisAnaStatusLabel = new Label("正在通过非阻塞 SCAN 安全抽样（最多 200 个 Key）...");
+        this.redisAnaStatusLabel!.AddClass("db-subtle");
+        body.Add(this.redisAnaStatusLabel);
+
+        this.redisAnaGridHost = Panel.Column();
+        this.redisAnaGridHost!.AddClass("db-grid-host");
+        this.redisAnaGridHost!.InlineStyle("min-height: 170px; max-height: 210px;");
+        body.Add(this.redisAnaGridHost);
+
+        TextArea sumTa = new TextArea("等待抽样分析完成...");
+        sumTa.InlineStyle("min-height: 140px;");
+        this.redisAnaSummaryArea = sumTa;
+        body.Add(sumTa);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnCopy = new Button("复制分析报告").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.redisAnaSummaryArea != null ? this.redisAnaSummaryArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制 Redis 键空间分析报告");
+            }
+        });
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnCopy);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        RedisKeyspaceReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = RedisKeyspaceAnalyzer.AnalyzeSessionSync(sessSnap, 200);
+        }, (Exception? ex) => {
+            if (this.redisAnaStatusLabel == null || this.redisAnaGridHost == null || this.redisAnaSummaryArea == null) { return; }
+            if (ex != null || rep == null) {
+                this.redisAnaStatusLabel!.Text = "Redis 抽样分析失败: " + (ex != null ? ex.Message : "未知错误");
+            } else if (!rep!.ok) {
+                this.redisAnaStatusLabel!.Text = rep!.error;
+            } else {
+                this.redisAnaStatusLabel!.Text = "抽样 Key: " + Convert.ToString(rep!.sampledKeys)
+                    + " · 前缀组: " + Convert.ToString(rep!.prefixes.Count)
+                    + " · 估算内存: " + Convert.ToString(rep!.totalBytes) + " B"
+                    + " · 无过期时间(TTL=-1): " + Convert.ToString(rep!.noTtlKeys);
+                this.MountRedisPrefixGrid(rep!);
+                this.redisAnaSummaryArea!.SetText(RedisKeyspaceAnalyzer.FormatSummaryText(rep!));
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountRedisPrefixGrid(RedisKeyspaceReport rep) {
+        if (this.redisAnaGridHost == null) { return; }
+        this.ClearHost(this.redisAnaGridHost!);
+        if (rep.prefixes.Count == 0) {
+            Empty emp = new Empty("当前 Redis 逻辑库未抽样到 Key");
+            emp.WithIcon("database");
+            this.redisAnaGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(5);
+        res.AddColumnName("命名空间前缀");
+        res.AddColumnName("Key 数");
+        res.AddColumnName("估算字节");
+        res.AddColumnName("无 TTL 数");
+        res.AddColumnName("最大单 Key");
+        for (int i = 0; i < rep.prefixes.Count; i = i + 1) {
+            RedisPrefixStat st = rep.prefixes[i];
+            res.AddRow(new List<string>{
+                st.prefix,
+                Convert.ToString(st.keyCount),
+                Convert.ToString(st.totalBytes),
+                Convert.ToString(st.noTtlCount),
+                st.maxKeyName + " (" + Convert.ToString(st.maxKeyBytes) + " B)"
+            });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.redisAnaGridHost!.Add(grid);
+    }
+}
