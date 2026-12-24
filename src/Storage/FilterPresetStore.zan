@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+
+namespace ZanDBAdmin;
+
+// 单条数据表筛选与排序视图预设（如 orders 表的「待支付大额单」视图）。
+[ThreadSafe]
+public class TableFilterPreset {
+    public string id = "";
+    public string connId = "";
+    public string dbName = "";
+    public string tableName = "";
+    public string name = "";
+    public string whereClause = "";
+    public string sortCol = "";
+    public bool sortDesc = false;
+
+    public TableFilterPreset() { }
+
+    public TableFilterPreset(string id, string connId, string dbName, string tableName, string name,
+                             string whereClause, string sortCol, bool sortDesc) {
+        this.id = id != null ? id : "";
+        this.connId = connId != null ? connId : "";
+        this.dbName = dbName != null ? dbName : "";
+        this.tableName = tableName != null ? tableName : "";
+        this.name = name != null ? name : "";
+        this.whereClause = whereClause != null ? whereClause : "";
+        this.sortCol = sortCol != null ? sortCol : "";
+        this.sortDesc = sortDesc;
+    }
+
+    public string SummaryText() {
+        string w = this.whereClause.Trim().Length > 0 ? ("WHERE " + this.whereClause.Trim()) : "(无筛选条件)";
+        if (this.sortCol.Trim().Length > 0) {
+            return w + " · ORDER BY " + this.sortCol.Trim() + (this.sortDesc ? " DESC" : " ASC");
+        }
+        return w;
+    }
+}
+
+// 数据表筛选视图预设持久化存储（原子落盘到 <baseDir>/filter_presets.json）。
+[ThreadSafe]
+public class FilterPresetStore {
+    public static int MaxPresets = 200;
+
+    public static List<TableFilterPreset> Load(string baseDir) {
+        List<TableFilterPreset> list = new List<TableFilterPreset>();
+        if (baseDir == null || baseDir.Length == 0) { return list; }
+        string path = Path.Combine(baseDir, "filter_presets.json");
+        if (!File.Exists(path)) { return list; }
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw.Trim().Length == 0) { return list; }
+            JsonValue? root = JsonValue.Parse(raw);
+            if (root == null || !root.IsObject()) { return list; }
+            JsonValue? arr = root.Get("presets");
+            if (arr == null) { return list; }
+            int n = arr.Count();
+            if (n > FilterPresetStore.MaxPresets) { n = FilterPresetStore.MaxPresets; }
+            for (int i = 0; i < n; i = i + 1) {
+                JsonValue? o = arr.At(i);
+                if (o == null || !o.IsObject()) { continue; }
+                string nm = o.Str("name", "").Trim();
+                string tbl = o.Str("tableName", "").Trim();
+                if (nm.Length == 0 || tbl.Length == 0) { continue; }
+                string id = o.Str("id", "fp_" + Convert.ToString(i));
+                list.Add(new TableFilterPreset(
+                    id,
+                    o.Str("connId", ""),
+                    o.Str("dbName", ""),
+                    tbl,
+                    nm,
+                    o.Str("whereClause", ""),
+                    o.Str("sortCol", ""),
+                    o.Bool("sortDesc", false)
+                ));
+            }
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("load_filter_presets", ex, false);
+        }
+        return list;
+    }
+
+    public static void Save(string baseDir, List<TableFilterPreset> list) {
+        if (baseDir == null || baseDir.Length == 0 || list == null) { return; }
+        try {
+            if (!Directory.Exists(baseDir)) {
+                Directory.CreateDirectoryRecursive(baseDir);
+            }
+            JsonValue root = JsonValue.NewObject();
+            JsonValue arr = JsonValue.NewArray();
+            int limit = list.Count > FilterPresetStore.MaxPresets ? FilterPresetStore.MaxPresets : list.Count;
+            for (int i = 0; i < limit; i = i + 1) {
+                TableFilterPreset p = list[i];
+                if (p == null || p.name.Length == 0 || p.tableName.Length == 0) { continue; }
+                JsonValue o = JsonValue.NewObject();
+                o.PutStr("id", p.id);
+                o.PutStr("connId", p.connId);
+                o.PutStr("dbName", p.dbName);
+                o.PutStr("tableName", p.tableName);
+                o.PutStr("name", p.name);
+                o.PutStr("whereClause", p.whereClause);
+                o.PutStr("sortCol", p.sortCol);
+                o.PutBool("sortDesc", p.sortDesc);
+                arr.Append(o);
+            }
+            root.Put("presets", arr);
+            ConnectionStore.AtomicWriteAllText(Path.Combine(baseDir, "filter_presets.json"), root.ToJson());
+        } catch (Exception ex) {
+            DbAdminDiagnostics.RecordException("save_filter_presets", ex, false);
+        }
+    }
+
+    public static List<TableFilterPreset> FindForTable(List<TableFilterPreset> all, string connId, string dbName, string tableName) {
+        List<TableFilterPreset> hits = new List<TableFilterPreset>();
+        if (all == null || tableName == null || tableName.Length == 0) { return hits; }
+        string cLow = connId != null ? connId.ToLower() : "";
+        string dLow = dbName != null ? dbName.ToLower() : "";
+        string tLow = tableName.ToLower();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            TableFilterPreset p = all[i];
+            if (p.connId.ToLower() == cLow && p.dbName.ToLower() == dLow && p.tableName.ToLower() == tLow) {
+                hits.Add(p);
+            }
+        }
+        return hits;
+    }
+
+    public static void Upsert(List<TableFilterPreset> all, TableFilterPreset item) {
+        if (all == null || item == null || item.name.Trim().Length == 0) { return; }
+        string nmLow = item.name.Trim().ToLower();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            TableFilterPreset ex = all[i];
+            if (ex.connId == item.connId && ex.dbName == item.dbName
+                && ex.tableName.ToLower() == item.tableName.ToLower()
+                && ex.name.Trim().ToLower() == nmLow) {
+                ex.whereClause = item.whereClause;
+                ex.sortCol = item.sortCol;
+                ex.sortDesc = item.sortDesc;
+                return;
+            }
+        }
+        if (item.id.Length == 0) {
+            item.id = "fp_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + "_" + Convert.ToString(all.Count);
+        }
+        all.Insert(0, item);
+        if (all.Count > FilterPresetStore.MaxPresets) {
+            all.RemoveAt(all.Count - 1);
+        }
+    }
+
+    public static bool RemoveById(List<TableFilterPreset> all, string id) {
+        if (all == null || id == null || id.Length == 0) { return false; }
+        for (int i = 0; i < all.Count; i = i + 1) {
+            if (all[i].id == id) {
+                all.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+}

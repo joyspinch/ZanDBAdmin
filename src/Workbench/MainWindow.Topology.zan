@@ -39,6 +39,10 @@ public partial class MainWindow {
             this.ActivateConnectionSilent(connId);
             this.OpenSchemaAuditModal();
         });
+        cm.AddItem("多表批量运维工具箱...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenBatchTableMaintenanceModal();
+        });
     }
 
     void AppendTopologyAndDdlDbMenuItems(ContextMenu cm, string connId, string dbName) {
@@ -53,6 +57,10 @@ public partial class MainWindow {
         cm.AddItem("此库表健康与索引审计...", () => {
             this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
             this.OpenSchemaAuditModal();
+        });
+        cm.AddItem("多表批量运维工具箱...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenBatchTableMaintenanceModal();
         });
     }
 

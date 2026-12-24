@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 多表批量运维执行报告。
+[ThreadSafe]
+public class BatchMaintenanceReport {
+    public int total = 0;
+    public int succeeded = 0;
+    public int failed = 0;
+    public long elapsedMs = 0L;
+    public string summary = "";
+    public List<string> logs = new List<string>();
+
+    public BatchMaintenanceReport() { }
+}
+
+// 跨方言多表批量运维引擎（ANALYZE / OPTIMIZE / VACUUM / TRUNCATE / DROP，100% 确定性，零 AI）。
+public class BatchTableMaintenance {
+    public const int OpAnalyze = 0;
+    public const int OpOptimize = 1;
+    public const int OpTruncate = 2;
+    public const int OpDrop = 3;
+
+    public static bool IsDestructiveOp(int opKind) {
+        return opKind == BatchTableMaintenance.OpTruncate || opKind == BatchTableMaintenance.OpDrop;
+    }
+
+    public static string OpDisplayName(int opKind) {
+        if (opKind == BatchTableMaintenance.OpAnalyze) { return "统计信息分析 (ANALYZE)"; }
+        if (opKind == BatchTableMaintenance.OpOptimize) { return "碎片整理与空间优化 (OPTIMIZE / VACUUM)"; }
+        if (opKind == BatchTableMaintenance.OpTruncate) { return "清空选中表数据 (TRUNCATE / DELETE)"; }
+        return "删除选中数据表 (DROP TABLE)";
+    }
+
+    public static List<string> BuildStatements(int engine, int providerId, List<string> tableNames, int opKind) {
+        List<string> stmts = new List<string>();
+        if (tableNames == null || tableNames.Count == 0 || EngineKind.IsRedis(engine)) {
+            return stmts;
+        }
+        if (opKind == BatchTableMaintenance.OpOptimize && providerId == DbProvider.SQLite) {
+            stmts.Add("VACUUM;");
+            return stmts;
+        }
+
+        for (int i = 0; i < tableNames.Count; i = i + 1) {
+            string tn = tableNames[i];
+            if (tn == null || tn.Trim().Length == 0) { continue; }
+            string qt = Dialect.QuoteIdentifier(providerId, tn.Trim());
+
+            if (opKind == BatchTableMaintenance.OpAnalyze) {
+                if (EngineKind.IsMySqlFamily(engine)) {
+                    stmts.Add("ANALYZE TABLE " + qt + ";");
+                } else if (engine == EngineKind.SqlServer) {
+                    stmts.Add("UPDATE STATISTICS " + qt + ";");
+                } else {
+                    stmts.Add("ANALYZE " + qt + ";");
+                }
+            } else if (opKind == BatchTableMaintenance.OpOptimize) {
+                if (EngineKind.IsMySqlFamily(engine)) {
+                    stmts.Add("OPTIMIZE TABLE " + qt + ";");
+                } else if (EngineKind.IsPgFamily(engine)) {
+                    stmts.Add("VACUUM ANALYZE " + qt + ";");
+                } else if (engine == EngineKind.SqlServer) {
+                    stmts.Add("ALTER INDEX ALL ON " + qt + " REBUILD;");
+                } else {
+                    stmts.Add("ANALYZE " + qt + ";");
+                }
+            } else if (opKind == BatchTableMaintenance.OpTruncate) {
+                if (providerId == DbProvider.SQLite || providerId == DbProvider.Firebird) {
+                    stmts.Add("DELETE FROM " + qt + ";");
+                } else {
+                    stmts.Add("TRUNCATE TABLE " + qt + ";");
+                }
+            } else if (opKind == BatchTableMaintenance.OpDrop) {
+                stmts.Add(TableDdlBuilder.BuildDropTable(providerId, tn.Trim()) + ";");
+            }
+        }
+        return stmts;
+    }
+
+    public static string FormatPreviewScript(List<string> stmts) {
+        if (stmts == null || stmts.Count == 0) {
+            return "-- 请先勾选至少一张数据表";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            sb.Append(stmts[i]);
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    public static BatchMaintenanceReport ExecuteSync(DbSession sess, List<string> stmts) {
+        BatchMaintenanceReport rep = new BatchMaintenanceReport();
+        if (sess == null || !sess.IsConnected() || stmts == null || stmts.Count == 0) {
+            rep.summary = "没有可执行的运维语句";
+            return rep;
+        }
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        rep.total = stmts.Count;
+
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            string sql = stmts[i];
+            QueryOutcome outc = sess.RunCommandSync(sql);
+            if (outc.ok) {
+                rep.succeeded = rep.succeeded + 1;
+                rep.logs.Add("[OK] " + sql);
+            } else {
+                rep.failed = rep.failed + 1;
+                rep.logs.Add("[FAIL] " + sql + " -> " + outc.error);
+            }
+        }
+        rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+        rep.summary = "批量运维完成：成功 " + Convert.ToString(rep.succeeded)
+            + "/" + Convert.ToString(rep.total)
+            + (rep.failed > 0 ? (" · 失败 " + Convert.ToString(rep.failed)) : "")
+            + " · 耗时 " + Convert.ToString(rep.elapsedMs) + " ms";
+        return rep;
+    }
+}

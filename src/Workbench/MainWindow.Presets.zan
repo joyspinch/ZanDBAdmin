@@ -1,0 +1,423 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 数据表筛选视图预设（保存/一键应用/删除）+ 多表批量运维工具箱（ANALYZE / OPTIMIZE / TRUNCATE / DROP）。
+public partial class MainWindow {
+    List<TableFilterPreset> filterPresets = new List<TableFilterPreset>();
+    bool filterPresetsLoaded = false;
+    Input? presetNameInput = null;
+    Panel? presetGridHost = null;
+    List<TableFilterPreset> currentTablePresets = new List<TableFilterPreset>();
+    int selectedPresetIdx = -1;
+
+    List<string> maintTableNames = new List<string>();
+    List<Checkbox> maintTableChecks = new List<Checkbox>();
+    SelectBox? maintOpSelect = null;
+    TextArea? maintPreviewArea = null;
+    Label? maintStatusLabel = null;
+
+    void EnsureFilterPresetsLoaded() {
+        if (!this.filterPresetsLoaded) {
+            this.filterPresets = FilterPresetStore.Load(this.store.baseDir);
+            this.filterPresetsLoaded = true;
+        }
+    }
+
+    // ---- 1. 数据表筛选视图预设弹窗 ----
+
+    public void OpenFilterPresetsModal() {
+        DbSession? sess = this.ActiveSession();
+        BrowseTabModel? curTab = this.CurrentBrowseTab();
+        if (sess == null || !sess.IsConnected() || curTab == null || curTab.isRedisDb || curTab.tableName.Length == 0) {
+            Toast.Show(this.app, "请先在数据浏览页打开一张 SQL 数据表");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.EnsureFilterPresetsLoaded();
+        this.selectedPresetIdx = -1;
+
+        string curWhere = this.BuildEffectiveBrowseWhere(sess);
+        string curSort = this.BuildEffectiveBrowseSortColumn();
+        bool curDesc = this.browseSortDesc;
+
+        Modal m = new Modal("筛选视图预设 · " + curTab.tableName);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 680px;");
+
+        Label curDescLbl = new Label("当前视图条件："
+            + (curWhere.Length > 0 ? ("WHERE " + curWhere) : "(无筛选)")
+            + (curSort.Length > 0 ? (" · ORDER BY " + curSort + (curDesc ? " DESC" : " ASC")) : ""));
+        curDescLbl.AddClass("db-subtle");
+        curDescLbl.wrap = true;
+        body.Add(curDescLbl);
+
+        Flex saveRow = Flex.Row().AlignCenter();
+        saveRow.AddClass("db-bar");
+        Input nameInp = new Input("输入新视图名称（如：待支付订单 / VIP大额单）...");
+        nameInp.Grow();
+        this.presetNameInput = nameInp;
+
+        string connIdSnap = curTab.connId;
+        string dbSnap = curTab.dbName;
+        string tblSnap = curTab.tableName;
+        Button btnSavePreset = new Button("保存当前条件为视图").Primary().Small();
+        btnSavePreset.AddClass("db-no-shrink");
+        btnSavePreset.Click.Add(() => {
+            string nm = this.presetNameInput != null ? this.presetNameInput!.GetText().Trim() : "";
+            if (nm.Length == 0) {
+                Toast.Show(this.app, "请输入视图名称");
+                return;
+            }
+            TableFilterPreset item = new TableFilterPreset("", connIdSnap, dbSnap, tblSnap, nm, curWhere, curSort, curDesc);
+            FilterPresetStore.Upsert(this.filterPresets, item);
+            FilterPresetStore.Save(this.store.baseDir, this.filterPresets);
+            if (this.presetNameInput != null) { this.presetNameInput!.SetText(""); }
+            this.RefreshFilterPresetsGrid(connIdSnap, dbSnap, tblSnap);
+            Toast.Show(this.app, "已保存筛选视图「" + nm + "」");
+        });
+        saveRow.Add(nameInp);
+        saveRow.Add(btnSavePreset);
+        body.Add(saveRow);
+
+        this.presetGridHost = Panel.Column();
+        this.presetGridHost!.AddClass("db-grid-host");
+        this.presetGridHost!.InlineStyle("min-height: 200px; max-height: 260px;");
+        body.Add(this.presetGridHost);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnApply = new Button("应用选中视图").Primary().Small();
+        btnApply.Click.Add(() => { this.ApplySelectedFilterPreset(); });
+        Button btnDelete = new Button("删除选中视图").Danger().Small();
+        btnDelete.Click.Add(() => {
+            if (this.selectedPresetIdx < 0 || this.selectedPresetIdx >= this.currentTablePresets.Count) {
+                Toast.Show(this.app, "请先选择一条视图预设");
+                return;
+            }
+            TableFilterPreset victim = this.currentTablePresets[this.selectedPresetIdx];
+            FilterPresetStore.RemoveById(this.filterPresets, victim.id);
+            FilterPresetStore.Save(this.store.baseDir, this.filterPresets);
+            this.RefreshFilterPresetsGrid(connIdSnap, dbSnap, tblSnap);
+            Toast.Show(this.app, "已删除视图「" + victim.name + "」");
+        });
+        leftActs.Add(btnApply);
+        leftActs.Add(btnDelete);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.RefreshFilterPresetsGrid(connIdSnap, dbSnap, tblSnap);
+        m.Show(this.app);
+        nameInp.Focus();
+    }
+
+    void RefreshFilterPresetsGrid(string connId, string dbName, string tableName) {
+        if (this.presetGridHost == null) { return; }
+        this.ClearHost(this.presetGridHost!);
+        this.currentTablePresets = FilterPresetStore.FindForTable(this.filterPresets, connId, dbName, tableName);
+        this.selectedPresetIdx = this.currentTablePresets.Count > 0 ? 0 : -1;
+
+        if (this.currentTablePresets.Count == 0) {
+            Empty emp = new Empty("当前表尚无保存的筛选视图，可在上方命名并保存当前条件");
+            emp.WithIcon("filter");
+            this.presetGridHost!.Add(emp);
+            if (this.app != null) { this.app!.RequestRedraw(); }
+            return;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(3);
+        res.AddColumnName("视图名称");
+        res.AddColumnName("WHERE 筛选条件");
+        res.AddColumnName("排序方式");
+        for (int i = 0; i < this.currentTablePresets.Count; i = i + 1) {
+            TableFilterPreset p = this.currentTablePresets[i];
+            string sTxt = p.sortCol.Length > 0 ? (p.sortCol + (p.sortDesc ? " DESC" : " ASC")) : "-";
+            res.AddRow(new List<string>{ p.name, p.whereClause.Length > 0 ? p.whereClause : "(全部)", sTxt });
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        st.RowClick.Add(() => { this.selectedPresetIdx = st.HitRow(); });
+        st.CellClick.Add(() => { this.selectedPresetIdx = st.HitRow(); });
+        st.CellDoubleClick.Add(() => {
+            this.selectedPresetIdx = st.HitRow();
+            this.ApplySelectedFilterPreset();
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.presetGridHost!.Add(grid);
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void ApplySelectedFilterPreset() {
+        if (this.selectedPresetIdx < 0 || this.selectedPresetIdx >= this.currentTablePresets.Count) {
+            Toast.Show(this.app, "请先选择一条视图预设");
+            return;
+        }
+        TableFilterPreset p = this.currentTablePresets[this.selectedPresetIdx];
+        this.CloseActiveModal();
+
+        this.suppressFilterUi = true;
+        if (this.filterColSelect != null) { this.filterColSelect!.SetIndex(0); }
+        if (this.whereInput != null) { this.whereInput!.SetText(p.whereClause); }
+        this.browseSortDesc = p.sortDesc;
+        if (this.browseSortColSelect != null) {
+            int matchIdx = 0;
+            for (int i = 0; i < this.browseSortColNames.Count; i = i + 1) {
+                if (this.browseSortColNames[i].ToLower() == p.sortCol.ToLower()) {
+                    matchIdx = i;
+                    break;
+                }
+            }
+            this.browseSortColSelect!.SetIndex(matchIdx);
+        }
+        if (this.btnBrowseSortDir != null) {
+            this.btnBrowseSortDir!.SetText(this.browseSortDesc ? "降序" : "升序");
+        }
+        this.suppressFilterUi = false;
+
+        this.browsePage = 0;
+        this.SyncPagerPage(1);
+        this.SaveCurrentBrowseTabUiState();
+        this.LoadActiveTableRows();
+        Toast.Show(this.app, "已应用筛选视图「" + p.name + "」");
+    }
+
+    // ---- 2. 多表批量运维工具箱（ANALYZE / OPTIMIZE / TRUNCATE / DROP） ----
+
+    public void OpenBatchTableMaintenanceModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        this.maintTableNames.Clear();
+        this.maintTableChecks.Clear();
+        for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+            TableMeta tm = sess.catalog.tables[i];
+            if (tm.IsView() || tm.IsRedisDb() || tm.sqlSchema == "VECTOR") { continue; }
+            this.maintTableNames.Add(tm.QualifiedSqlName());
+        }
+        if (this.maintTableNames.Count == 0) {
+            Toast.Show(this.app, "当前数据库暂无可运维的数据表");
+            return;
+        }
+
+        Modal m = new Modal("多表批量运维工具箱 · " + MainWindow.CleanProfileDisplayName(sess.profile));
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 720px;");
+
+        Flex opBar = Flex.Row().Between().AlignCenter();
+        opBar.AddClass("db-bar");
+        List<string> opOpts = new List<string>{
+            BatchTableMaintenance.OpDisplayName(BatchTableMaintenance.OpAnalyze),
+            BatchTableMaintenance.OpDisplayName(BatchTableMaintenance.OpOptimize),
+            BatchTableMaintenance.OpDisplayName(BatchTableMaintenance.OpTruncate),
+            BatchTableMaintenance.OpDisplayName(BatchTableMaintenance.OpDrop)
+        };
+        this.maintOpSelect = SelectBox.FromOptions(opOpts, "运维操作");
+        this.maintOpSelect!.SetIndex(0);
+        this.maintOpSelect!.Grow();
+        this.maintOpSelect!.Change.Add(() => { this.RefreshBatchMaintPreview(); });
+
+        Flex selBtns = Flex.Row().AlignCenter();
+        selBtns.AddClass("db-subbar");
+        Button btnAll = new Button("全选").Ghost().Small();
+        btnAll.Click.Add(() => { this.SetAllMaintChecks(true); });
+        Button btnNone = new Button("清空").Ghost().Small();
+        btnNone.Click.Add(() => { this.SetAllMaintChecks(false); });
+        selBtns.Add(btnAll);
+        selBtns.Add(btnNone);
+
+        opBar.Add(this.maintOpSelect);
+        opBar.Add(selBtns);
+        body.Add(opBar);
+
+        ScrollColumn tblScroll = new ScrollColumn();
+        tblScroll.InlineStyle("max-height: 140px;");
+        Flex rowBox = Flex.Row().AlignCenter();
+        rowBox.AddClass("db-bar");
+        for (int i = 0; i < this.maintTableNames.Count; i = i + 1) {
+            Checkbox chk = new Checkbox(this.maintTableNames[i]);
+            chk.Checked.Set(true);
+            chk.Change.Add(() => { this.RefreshBatchMaintPreview(); });
+            this.maintTableChecks.Add(chk);
+            rowBox.Add(chk);
+            if (rowBox.SnapshotChildren().Count >= 3) {
+                tblScroll.Add(rowBox);
+                rowBox = Flex.Row().AlignCenter();
+                rowBox.AddClass("db-bar");
+            }
+        }
+        if (rowBox.SnapshotChildren().Count > 0) { tblScroll.Add(rowBox); }
+        body.Add(tblScroll);
+
+        this.maintStatusLabel = new Label("预览将要执行的批处理 SQL：");
+        this.maintStatusLabel!.AddClass("db-subtle");
+        body.Add(this.maintStatusLabel);
+
+        TextArea ta = new TextArea("");
+        ta.InlineStyle("min-height: 150px;");
+        this.maintPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnOpenTab = new Button("在查询页签打开脚本").Secondary().Small();
+        btnOpenTab.Click.Add(() => {
+            string sql = this.maintPreviewArea != null ? this.maintPreviewArea!.GetText().Trim() : "";
+            if (sql.Length == 0 || sql.StartsWith("--")) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(sql);
+        });
+        Button btnExec = new Button("立即批量执行").Primary().Small();
+        btnExec.Click.Add(() => { this.TriggerBatchMaintenanceExecution(); });
+        leftActs.Add(btnOpenTab);
+        leftActs.Add(btnExec);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.RefreshBatchMaintPreview();
+        m.Show(this.app);
+    }
+
+    void SetAllMaintChecks(bool val) {
+        for (int i = 0; i < this.maintTableChecks.Count; i = i + 1) {
+            this.maintTableChecks[i].Checked.Set(val);
+        }
+        this.RefreshBatchMaintPreview();
+    }
+
+    List<string> CollectSelectedMaintTables() {
+        List<string> picked = new List<string>();
+        for (int i = 0; i < this.maintTableChecks.Count && i < this.maintTableNames.Count; i = i + 1) {
+            if (this.maintTableChecks[i].Checked.Get()) {
+                picked.Add(this.maintTableNames[i]);
+            }
+        }
+        return picked;
+    }
+
+    void RefreshBatchMaintPreview() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || this.maintPreviewArea == null) { return; }
+        int opKind = this.maintOpSelect != null ? this.maintOpSelect!.SelectedIndex : 0;
+        List<string> picked = this.CollectSelectedMaintTables();
+        List<string> stmts = BatchTableMaintenance.BuildStatements(sess.profile.engine, sess.ProviderId(), picked, opKind);
+        this.maintPreviewArea!.SetText(BatchTableMaintenance.FormatPreviewScript(stmts));
+        if (this.maintStatusLabel != null) {
+            this.maintStatusLabel!.Text = "已勾选 " + Convert.ToString(picked.Count) + " 张表 · 生成 "
+                + Convert.ToString(stmts.Count) + " 条运维语句"
+                + (BatchTableMaintenance.IsDestructiveOp(opKind) ? "（高危操作，执行前将二次确认）" : "");
+        }
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void TriggerBatchMaintenanceExecution() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) { return; }
+        int opKind = this.maintOpSelect != null ? this.maintOpSelect!.SelectedIndex : 0;
+        if (sess.profile.readOnly && BatchTableMaintenance.IsDestructiveOp(opKind)) {
+            Toast.Show(this.app, "当前连接处于只读保护模式，禁止执行清空/删表操作");
+            return;
+        }
+        List<string> picked = this.CollectSelectedMaintTables();
+        List<string> stmts = BatchTableMaintenance.BuildStatements(sess.profile.engine, sess.ProviderId(), picked, opKind);
+        if (stmts.Count == 0) {
+            Toast.Show(this.app, "请先勾选至少一张数据表");
+            return;
+        }
+
+        if (BatchTableMaintenance.IsDestructiveOp(opKind)) {
+            string opTitle = BatchTableMaintenance.OpDisplayName(opKind);
+            List<string> stmtsSnap = stmts;
+            bool needRefreshSchema = (opKind == BatchTableMaintenance.OpDrop);
+            this.CloseActiveModal();
+            this.ConfirmDanger(
+                "确认高危批量运维：" + opTitle,
+                "即将对 " + Convert.ToString(picked.Count) + " 张数据表执行 " + Convert.ToString(stmts.Count)
+                    + " 条破坏性语句，此操作不可撤销。确定继续吗？",
+                "确认执行",
+                () => { this.RunBatchMaintenanceBackground(stmtsSnap, needRefreshSchema); }
+            );
+            return;
+        }
+        this.CloseActiveModal();
+        this.RunBatchMaintenanceBackground(stmts, false);
+    }
+
+    void RunBatchMaintenanceBackground(List<string> stmts, bool refreshSchemaAfter) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) { return; }
+        this.SetStatus("正在后台执行 " + Convert.ToString(stmts.Count) + " 条批量运维语句...");
+        DbSession sessSnap = sess;
+        BatchMaintenanceReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = BatchTableMaintenance.ExecuteSync(sessSnap, stmts);
+            if (refreshSchemaAfter) {
+                SchemaIntrospector.RefreshCatalogSync(sessSnap);
+            }
+        }, (Exception? ex) => {
+            if (ex != null || rep == null) {
+                string err = "批量运维异常: " + (ex != null ? ex.Message : "未知错误");
+                Toast.Show(this.app, err);
+                this.SetStatus(err);
+            } else {
+                Toast.Show(this.app, rep!.summary);
+                this.SetStatus(rep!.summary);
+                if (refreshSchemaAfter) {
+                    this.RebuildObjectTree();
+                } else if (this.HasOpenBrowseTabs()) {
+                    this.LoadActiveTableRows();
+                }
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+}

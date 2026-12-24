@@ -582,6 +582,31 @@ public class DbAdminSecurityCommercialTest {
             && maskedRes.GetString(0, 4) == "622********7890",
             "DataMaskingExporter auto-detects sensitive columns & masks values safely");
 
+        // 11. FilterPresetStore & BatchTableMaintenance
+        string presetDir = root + "/presets_test";
+        Directory.CreateDirectoryRecursive(presetDir);
+        List<TableFilterPreset> fpList = new List<TableFilterPreset>();
+        FilterPresetStore.Upsert(fpList, new TableFilterPreset("fp1", "c1", "main", "orders", "待支付单", "status = 'pending'", "id", true));
+        FilterPresetStore.Upsert(fpList, new TableFilterPreset("fp2", "c1", "main", "orders", "待支付单", "status = 'paid'", "total_cents", true));
+        FilterPresetStore.Upsert(fpList, new TableFilterPreset("fp3", "c1", "main", "users", "VIP用户", "tier = 'vip'", "id", false));
+        FilterPresetStore.Save(presetDir, fpList);
+        List<TableFilterPreset> fpReload = FilterPresetStore.Load(presetDir);
+        List<TableFilterPreset> orderPresets = FilterPresetStore.FindForTable(fpReload, "c1", "main", "orders");
+        Check(fpReload.Count == 2 && orderPresets.Count == 1
+            && orderPresets[0].whereClause == "status = 'paid'" && orderPresets[0].sortCol == "total_cents" && orderPresets[0].sortDesc,
+            "FilterPresetStore upserts, persists & filters table view presets");
+        Check(FilterPresetStore.RemoveById(fpReload, orderPresets[0].id) && fpReload.Count == 1,
+            "FilterPresetStore.RemoveById deletes target preset");
+
+        List<string> maintTbls = new List<string>{ "users", "orders" };
+        List<string> myAnalyze = BatchTableMaintenance.BuildStatements(EngineKind.MySQL, Zan.Data.Orm.DbProvider.MySQL, maintTbls, BatchTableMaintenance.OpAnalyze);
+        List<string> pgOpt = BatchTableMaintenance.BuildStatements(EngineKind.PostgreSQL, Zan.Data.Orm.DbProvider.PostgreSQL, maintTbls, BatchTableMaintenance.OpOptimize);
+        List<string> sqOpt = BatchTableMaintenance.BuildStatements(EngineKind.SQLite, Zan.Data.Orm.DbProvider.SQLite, maintTbls, BatchTableMaintenance.OpOptimize);
+        Check(myAnalyze.Count == 2 && myAnalyze[0] == "ANALYZE TABLE `users`;"
+            && pgOpt.Count == 2 && pgOpt[0] == "VACUUM ANALYZE \"users\";"
+            && sqOpt.Count == 1 && sqOpt[0] == "VACUUM;",
+            "BatchTableMaintenance builds dialect-specific ANALYZE/OPTIMIZE/VACUUM scripts");
+
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));

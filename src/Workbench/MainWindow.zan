@@ -835,6 +835,9 @@ public partial class MainWindow {
         items.Add(TableContextMenuItem.Item("按此格值筛选 (" + colName + ")", "filter", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NULL" : "=", cellVal);
         }));
+        items.Add(TableContextMenuItem.Item("保存 / 切换表筛选视图预设...", "star", (s, ds, r, c) => {
+            this.OpenFilterPresetsModal();
+        }));
         items.Add(TableContextMenuItem.Item("排除此格值 (!=)", "x", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NOT NULL" : "!=", cellVal);
         }));
