@@ -1,0 +1,316 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 数据库数据字典导出（Markdown / HTML）+ 确定性测试假数据生成弹窗（零 AI）。
+public partial class MainWindow {
+    SelectBox? dictFormatSelect = null;
+    Label? dictStatusLabel = null;
+    TextArea? dictPreviewArea = null;
+    string dictTargetTable = "";
+
+    Input? mockCountInput = null;
+    Input? mockSeedInput = null;
+    Label? mockStatusLabel = null;
+    TextArea? mockPreviewArea = null;
+    TableMeta? mockTargetMeta = null;
+
+    // ---- 1. 数据库数据字典文档生成器（Markdown / HTML） ----
+
+    public void OpenDataDictionaryModal(string singleTable) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.dictTargetTable = singleTable != null ? singleTable.Trim() : "";
+
+        string scopeTxt = this.dictTargetTable.Length > 0 ? ("单表 " + this.dictTargetTable) : "整库全部表";
+        Modal m = new Modal("生成数据字典文档 · " + scopeTxt);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        Flex bar = Flex.Row().Between().AlignCenter();
+        bar.AddClass("db-bar");
+        List<string> fmts = new List<string>{ "Markdown 文档 (.md)", "独立网页文档 (.html)" };
+        this.dictFormatSelect = SelectBox.FromOptions(fmts, "输出格式");
+        this.dictFormatSelect!.SetIndex(0);
+        this.dictFormatSelect!.Change.Add(() => { this.RunDataDictionaryPreview(); });
+
+        Button btnRefresh = new Button("重新生成").Secondary().Small();
+        btnRefresh.Click.Add(() => { this.RunDataDictionaryPreview(); });
+        bar.Add(this.dictFormatSelect);
+        bar.Add(btnRefresh);
+        body.Add(bar);
+
+        this.dictStatusLabel = new Label("正在扫描表字段、主键、索引与外键信息...");
+        this.dictStatusLabel!.AddClass("db-subtle");
+        body.Add(this.dictStatusLabel);
+
+        TextArea ta = new TextArea("正在生成数据字典...");
+        ta.InlineStyle("min-height: 300px;");
+        this.dictPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnCopy = new Button("复制文档内容").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.dictPreviewArea != null ? this.dictPreviewArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制数据字典内容到剪贴板");
+            }
+        });
+        Button btnSave = new Button("保存为文件...").Primary().Small();
+        btnSave.Click.Add(() => { this.SaveDataDictionaryFile(); });
+        leftActs.Add(btnCopy);
+        leftActs.Add(btnSave);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        this.RunDataDictionaryPreview();
+    }
+
+    void RunDataDictionaryPreview() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) { return; }
+        int fmt = (this.dictFormatSelect != null && this.dictFormatSelect!.SelectedIndex == 1)
+            ? DataDictionaryGenerator.FormatHtml
+            : DataDictionaryGenerator.FormatMarkdown;
+        string singleTbl = this.dictTargetTable;
+        DbSession sessSnap = sess;
+        DataDictionaryResult? outRes = null;
+
+        this.workQueue.Submit(this.app!, () => {
+            outRes = DataDictionaryGenerator.GenerateSync(sessSnap, singleTbl, fmt, 150);
+        }, (Exception? ex) => {
+            if (this.dictStatusLabel == null || this.dictPreviewArea == null) { return; }
+            if (ex != null || outRes == null) {
+                this.dictStatusLabel!.Text = "生成数据字典失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.dictStatusLabel!.Text = "库「" + outRes!.dbLabel + "」· "
+                    + Convert.ToString(outRes!.tableCount) + " 张表 · "
+                    + Convert.ToString(outRes!.totalColumns) + " 个字段（"
+                    + Convert.ToString(outRes!.content.Length) + " 字符）";
+                this.dictPreviewArea!.SetText(outRes!.content);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void SaveDataDictionaryFile() {
+        string txt = this.dictPreviewArea != null ? this.dictPreviewArea!.GetText() : "";
+        if (txt.Trim().Length == 0) { return; }
+        bool isHtml = this.dictFormatSelect != null && this.dictFormatSelect!.SelectedIndex == 1;
+        string ext = isHtml ? "html" : "md";
+        if (!this.CanUseNativeFileDialog()) {
+            NativeClipboard.SetText(txt);
+            Toast.Show(this.app, "已复制数据字典到剪贴板");
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = isHtml ? "保存 HTML 数据字典" : "保存 Markdown 数据字典";
+        opts.DefaultName = "data_dictionary_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + "." + ext;
+        opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+        FileDialogFilter flt = new FileDialogFilter(isHtml ? "HTML 文档 (*.html)" : "Markdown 文档 (*.md)");
+        flt.Add(ext);
+        opts.Filters.Add(flt);
+        string snap = txt;
+        FileDialog.SaveFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+            string targetPath = r.Path;
+            this.workQueue.Submit(this.app!, () => {
+                ConnectionStore.AtomicWriteAllText(targetPath, snap);
+            }, (Exception? ex) => {
+                if (ex != null) { Toast.Show(this.app, "保存失败: " + ex.Message); }
+                else { Toast.Show(this.app, "已保存数据字典 -> " + targetPath); }
+                if (this.app != null) { this.app!.RequestRedraw(); }
+            });
+        });
+    }
+
+    // ---- 2. 确定性测试假数据生成弹窗（Mock INSERT） ----
+
+    public void OpenMockDataGeneratorModal(string tableName) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        string targetTbl = (tableName != null && tableName.Trim().Length > 0) ? tableName.Trim() : this.activeTableName;
+        if (targetTbl.Length == 0 && sess.catalog.tables.Count > 0) {
+            targetTbl = sess.catalog.tables[0].name;
+        }
+        TableMeta? meta = sess.catalog.FindObjectInDb(this.activeDbName, targetTbl);
+        if (meta == null || meta!.IsView()) {
+            Toast.Show(this.app, "请先选择一张可写入的 SQL 数据表");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.mockTargetMeta = meta;
+
+        Modal m = new Modal("生成测试数据 (Mock INSERT) · " + meta!.name);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 720px;");
+
+        Flex cfgRow = Flex.Row().AlignCenter();
+        cfgRow.AddClass("db-bar");
+        Label lblCnt = new Label("生成行数 (1-500):");
+        lblCnt.AddClass("db-no-shrink");
+        Input cntInp = new Input("20");
+        cntInp.SetText("20");
+        this.mockCountInput = cntInp;
+
+        Label lblSeed = new Label("随机种子:");
+        lblSeed.AddClass("db-no-shrink");
+        Input seedInp = new Input("20261224");
+        seedInp.SetText("20261224");
+        this.mockSeedInput = seedInp;
+
+        Button btnGen = new Button("重新生成预览").Secondary().Small();
+        btnGen.AddClass("db-no-shrink");
+        btnGen.Click.Add(() => { this.RefreshMockDataPreview(); });
+
+        cfgRow.Add(lblCnt);
+        cfgRow.Add(cntInp);
+        cfgRow.Add(lblSeed);
+        cfgRow.Add(seedInp);
+        cfgRow.Add(btnGen);
+        body.Add(cfgRow);
+
+        this.mockStatusLabel = new Label("正在加载表字段结构...");
+        this.mockStatusLabel!.AddClass("db-subtle");
+        body.Add(this.mockStatusLabel);
+
+        TextArea ta = new TextArea("");
+        ta.InlineStyle("min-height: 250px;");
+        this.mockPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnCopy = new Button("复制 SQL").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.mockPreviewArea != null ? this.mockPreviewArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制测试数据 INSERT SQL");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Secondary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.mockPreviewArea != null ? this.mockPreviewArea!.GetText().Trim() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        Button btnExec = new Button("直接写入此表").Primary().Small();
+        btnExec.Click.Add(() => { this.ExecuteMockDataInsert(); });
+        leftActs.Add(btnCopy);
+        leftActs.Add(btnOpenTab);
+        leftActs.Add(btnExec);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        TableMeta metaSnap = meta!;
+        this.workQueue.Submit(this.app!, () => {
+            if (!metaSnap.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sessSnap, metaSnap);
+            }
+        }, (Exception? ex) => {
+            this.RefreshMockDataPreview();
+        });
+    }
+
+    int ParsePositiveIntOrDefault(Input? inp, int fallback, int minV, int maxV) {
+        if (inp == null) { return fallback; }
+        string t = inp!.GetText().Trim();
+        if (t.Length == 0) { return fallback; }
+        try {
+            int v = Convert.ToInt32(t);
+            if (v < minV) { return minV; }
+            if (v > maxV) { return maxV; }
+            return v;
+        } catch (Exception) {
+            return fallback;
+        }
+    }
+
+    void RefreshMockDataPreview() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || this.mockTargetMeta == null || this.mockPreviewArea == null) { return; }
+        int cnt = this.ParsePositiveIntOrDefault(this.mockCountInput, 20, 1, 500);
+        int seed = this.ParsePositiveIntOrDefault(this.mockSeedInput, 20261224, 1, 2000000000);
+        List<string> stmts = MockDataGenerator.BuildInsertStatements(sess.ProviderId(), this.mockTargetMeta!, cnt, seed);
+        this.mockPreviewArea!.SetText(MockDataGenerator.FormatScript(stmts));
+        if (this.mockStatusLabel != null) {
+            this.mockStatusLabel!.Text = "已为「" + this.mockTargetMeta!.name + "」生成 " + Convert.ToString(stmts.Count)
+                + " 条确定性测试 INSERT（自动跳过自增主键，按列名/类型生成仿真值）";
+        }
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void ExecuteMockDataInsert() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || this.mockTargetMeta == null) { return; }
+        if (sess.profile.readOnly) {
+            Toast.Show(this.app, "当前连接处于只读保护模式，禁止写入测试数据");
+            return;
+        }
+        int cnt = this.ParsePositiveIntOrDefault(this.mockCountInput, 20, 1, 500);
+        int seed = this.ParsePositiveIntOrDefault(this.mockSeedInput, 20261224, 1, 2000000000);
+        List<string> stmts = MockDataGenerator.BuildInsertStatements(sess.ProviderId(), this.mockTargetMeta!, cnt, seed);
+        if (stmts.Count == 0) { return; }
+
+        if (SqlSafetyGuard.IsProd(sess.profile)) {
+            List<string> stmtsSnap = stmts;
+            string tblSnap = this.mockTargetMeta!.name;
+            this.CloseActiveModal();
+            this.ConfirmDanger(
+                "生产环境写入确认",
+                "当前连接标记为生产环境，确定要向表「" + tblSnap + "」写入 " + Convert.ToString(stmtsSnap.Count) + " 条模拟测试数据吗？",
+                "确认写入",
+                () => { this.RunBatchMaintenanceBackground(stmtsSnap, false); }
+            );
+            return;
+        }
+        this.CloseActiveModal();
+        this.RunBatchMaintenanceBackground(stmts, false);
+    }
+}

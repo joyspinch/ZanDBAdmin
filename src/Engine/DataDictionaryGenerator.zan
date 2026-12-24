@@ -1,0 +1,175 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 数据库数据字典生成结果。
+[ThreadSafe]
+public class DataDictionaryResult {
+    public string dbLabel = "";
+    public int tableCount = 0;
+    public int viewCount = 0;
+    public int totalColumns = 0;
+    public string content = "";
+
+    public DataDictionaryResult() { }
+}
+
+// 数据库数据字典文档生成器（支持 Markdown 与独立 HTML 网页文档，100% 确定性元数据驱动，零 AI）。
+public class DataDictionaryGenerator {
+    public const int FormatMarkdown = 0;
+    public const int FormatHtml = 1;
+
+    static string EscapeMd(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("|", "\\|").Replace("\r", "").Replace("\n", " ");
+    }
+
+    static string EscapeHtml(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;")
+            .Replace("\"", "&quot;");
+    }
+
+    static List<TableMeta> CollectTargetTables(DbSession sess, string singleTable, int maxTables) {
+        List<TableMeta> targets = new List<TableMeta>();
+        if (sess == null || sess.catalog == null) { return targets; }
+        string filter = singleTable != null ? singleTable.Trim().ToLower() : "";
+        int cap = maxTables > 0 ? maxTables : 150;
+        for (int i = 0; i < sess.catalog.tables.Count && targets.Count < cap; i = i + 1) {
+            TableMeta tm = sess.catalog.tables[i];
+            if (tm.IsView() || tm.IsRedisDb() || tm.sqlSchema == "VECTOR") { continue; }
+            if (filter.Length > 0 && tm.name.ToLower() != filter) { continue; }
+            if (!tm.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm);
+            }
+            targets.Add(tm);
+        }
+        return targets;
+    }
+
+    public static DataDictionaryResult GenerateSync(DbSession sess, string singleTable, int formatKind, int maxTables) {
+        DataDictionaryResult res = new DataDictionaryResult();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            return res;
+        }
+        SchemaCatalog cat = sess.catalog;
+        res.dbLabel = (cat.multiDbTree && cat.currentDatabase.Length > 0)
+            ? cat.currentDatabase
+            : (sess.profile.database.Length > 0 ? sess.profile.database : sess.profile.name);
+
+        List<TableMeta> tables = DataDictionaryGenerator.CollectTargetTables(sess, singleTable, maxTables);
+        res.tableCount = tables.Count;
+        res.viewCount = (singleTable == null || singleTable.Trim().Length == 0) ? cat.views.Count : 0;
+        for (int i = 0; i < tables.Count; i = i + 1) {
+            res.totalColumns = res.totalColumns + tables[i].columns.Count;
+        }
+
+        if (formatKind == DataDictionaryGenerator.FormatHtml) {
+            res.content = DataDictionaryGenerator.BuildHtml(sess, res, tables);
+        } else {
+            res.content = DataDictionaryGenerator.BuildMarkdown(sess, res, tables);
+        }
+        return res;
+    }
+
+    static string BuildMarkdown(DbSession sess, DataDictionaryResult meta, List<TableMeta> tables) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# 数据库数据字典 — " + meta.dbLabel + "\n\n");
+        sb.Append("- 引擎：" + EngineKind.DisplayName(sess.profile.engine)
+            + " | 数据表：" + Convert.ToString(meta.tableCount)
+            + " | 字段总数：" + Convert.ToString(meta.totalColumns)
+            + (meta.viewCount > 0 ? (" | 视图：" + Convert.ToString(meta.viewCount)) : "") + "\n\n");
+
+        if (tables.Count > 1) {
+            sb.Append("## 目录总览\n\n");
+            sb.Append("| 数据表 | 字段数 | 主键 | 索引数 | 预估行数 |\n");
+            sb.Append("| :--- | ---: | :--- | ---: | ---: |\n");
+            for (int i = 0; i < tables.Count; i = i + 1) {
+                TableMeta tm = tables[i];
+                List<string> pks = tm.PrimaryKeyColumns();
+                string pkStr = pks.Count > 0 ? string.Join(", ", pks) : "-";
+                string rowStr = tm.rowCountEstimate >= 0L ? Convert.ToString(tm.rowCountEstimate) : "-";
+                sb.Append("| `" + tm.name + "` | " + Convert.ToString(tm.columns.Count)
+                    + " | " + DataDictionaryGenerator.EscapeMd(pkStr)
+                    + " | " + Convert.ToString(tm.indexes.Count)
+                    + " | " + rowStr + " |\n");
+            }
+            sb.Append("\n");
+        }
+
+        for (int i = 0; i < tables.Count; i = i + 1) {
+            TableMeta tm = tables[i];
+            sb.Append("## " + tm.name + "\n\n");
+            sb.Append("| 字段名 | 类型 | 主键 | 可空 | 默认值 | 说明 |\n");
+            sb.Append("| :--- | :--- | :---: | :---: | :--- | :--- |\n");
+            for (int c = 0; c < tm.columns.Count; c = c + 1) {
+                ColumnMeta cm = tm.columns[c];
+                sb.Append("| `" + DataDictionaryGenerator.EscapeMd(cm.name) + "` | `"
+                    + DataDictionaryGenerator.EscapeMd(cm.dataType) + "` | "
+                    + (cm.primaryKey ? "PK" : "") + " | "
+                    + (cm.nullable ? "YES" : "NO") + " | "
+                    + DataDictionaryGenerator.EscapeMd(cm.defaultValue) + " | "
+                    + DataDictionaryGenerator.EscapeMd(cm.comment) + " |\n");
+            }
+            sb.Append("\n");
+
+            if (tm.indexes.Count > 0) {
+                sb.Append("**索引：**\n");
+                for (int k = 0; k < tm.indexes.Count; k = k + 1) {
+                    IndexMeta idx = tm.indexes[k];
+                    sb.Append("- `" + idx.name + "` (" + (idx.unique ? "UNIQUE" : "INDEX")
+                        + (idx.columns.Length > 0 ? (": " + idx.columns) : "") + ")\n");
+                }
+                sb.Append("\n");
+            }
+
+            List<ForeignKeyEdge> fks = SchemaTopologyAnalyzer.ParseForeignKeysFromDdl(tm.name, tm.ddl);
+            if (fks.Count > 0) {
+                sb.Append("**外键关联：**\n");
+                for (int k = 0; k < fks.Count; k = k + 1) {
+                    ForeignKeyEdge e = fks[k];
+                    sb.Append("- `" + e.fromColumn + "` -> `" + e.toTable + "." + e.toColumn + "`\n");
+                }
+                sb.Append("\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    static string BuildHtml(DbSession sess, DataDictionaryResult meta, List<TableMeta> tables) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n");
+        sb.Append("<title>数据字典 - " + DataDictionaryGenerator.EscapeHtml(meta.dbLabel) + "</title>\n");
+        sb.Append("<style>body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:1040px;margin:32px auto;padding:0 20px;color:#1e293b;line-height:1.5;}");
+        sb.Append("h1{border-bottom:2px solid #e2e8f0;padding-bottom:8px;}h2{margin-top:28px;color:#0f172a;}");
+        sb.Append(".meta{color:#64748b;margin-bottom:20px;}table{width:100%;border-collapse:collapse;margin:12px 0 20px;font-size:14px;}");
+        sb.Append("th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;}th{background:#f8fafc;}code{background:#f1f5f9;padding:1px 5px;border-radius:4px;}</style>\n");
+        sb.Append("</head>\n<body>\n");
+        sb.Append("<h1>数据库数据字典 — " + DataDictionaryGenerator.EscapeHtml(meta.dbLabel) + "</h1>\n");
+        sb.Append("<p class=\"meta\">引擎：" + DataDictionaryGenerator.EscapeHtml(EngineKind.DisplayName(sess.profile.engine))
+            + " · 数据表：" + Convert.ToString(meta.tableCount)
+            + " · 字段总数：" + Convert.ToString(meta.totalColumns) + "</p>\n");
+
+        for (int i = 0; i < tables.Count; i = i + 1) {
+            TableMeta tm = tables[i];
+            sb.Append("<h2>" + DataDictionaryGenerator.EscapeHtml(tm.name) + "</h2>\n");
+            sb.Append("<table><thead><tr><th>字段名</th><th>类型</th><th>主键</th><th>可空</th><th>默认值</th><th>说明</th></tr></thead><tbody>\n");
+            for (int c = 0; c < tm.columns.Count; c = c + 1) {
+                ColumnMeta cm = tm.columns[c];
+                sb.Append("<tr><td><code>" + DataDictionaryGenerator.EscapeHtml(cm.name) + "</code></td><td><code>"
+                    + DataDictionaryGenerator.EscapeHtml(cm.dataType) + "</code></td><td>"
+                    + (cm.primaryKey ? "PK" : "") + "</td><td>"
+                    + (cm.nullable ? "YES" : "NO") + "</td><td>"
+                    + DataDictionaryGenerator.EscapeHtml(cm.defaultValue) + "</td><td>"
+                    + DataDictionaryGenerator.EscapeHtml(cm.comment) + "</td></tr>\n");
+            }
+            sb.Append("</tbody></table>\n");
+        }
+        sb.Append("</body>\n</html>\n");
+        return sb.ToString();
+    }
+}

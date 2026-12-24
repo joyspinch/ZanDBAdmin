@@ -551,6 +551,48 @@ public class DbAdminSecurityCommercialTest {
                 && audMd.IndexOf("| audit_nopk_log |") >= 0 && audMd.IndexOf("冗余索引") >= 0,
                 "SchemaAuditor detects NO_PK, left-prefix redundant index & formats Markdown report");
 
+            // 12. DataDictionaryGenerator (Markdown + HTML) & MockDataGenerator (deterministic seed + live INSERT)
+            DataDictionaryResult ddMd = DataDictionaryGenerator.GenerateSync(searchSess!, "", DataDictionaryGenerator.FormatMarkdown, 50);
+            Check(ddMd.tableCount >= 5 && ddMd.totalColumns >= 20 && ddMd.viewCount >= 1
+                && ddMd.content.IndexOf("# 数据库数据字典") >= 0
+                && ddMd.content.IndexOf("## 目录总览") >= 0
+                && ddMd.content.IndexOf("`order_no`") >= 0
+                && ddMd.content.IndexOf("`users.id`") >= 0,
+                "DataDictionaryGenerator generates complete Markdown dictionary with TOC, columns & FKs");
+
+            DataDictionaryResult ddHtml = DataDictionaryGenerator.GenerateSync(searchSess!, "orders", DataDictionaryGenerator.FormatHtml, 50);
+            Check(ddHtml.tableCount == 1 && ddHtml.content.IndexOf("<!DOCTYPE html>") >= 0
+                && ddHtml.content.IndexOf("<table>") >= 0 && ddHtml.content.IndexOf("order_no") >= 0,
+                "DataDictionaryGenerator generates self-contained HTML dictionary for single table");
+
+            TableMeta? usersMeta = null;
+            if (searchSess!.catalog != null) {
+                for (int ui = 0; ui < searchSess!.catalog.tables.Count; ui = ui + 1) {
+                    if (searchSess!.catalog.tables[ui].name == "users") {
+                        usersMeta = searchSess!.catalog.tables[ui];
+                        break;
+                    }
+                }
+            }
+            if (usersMeta != null && !usersMeta!.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(searchSess!, usersMeta!);
+            }
+            Check(usersMeta != null && usersMeta!.columns.Count >= 5, "FindTable + LoadTableDetailSync loads users metadata for MockDataGenerator");
+            if (usersMeta != null) {
+                List<string> m1 = MockDataGenerator.BuildInsertStatements(searchSess!.ProviderId(), usersMeta!, 8, 2026);
+                List<string> m2 = MockDataGenerator.BuildInsertStatements(searchSess!.ProviderId(), usersMeta!, 8, 2026);
+                string mockScript = MockDataGenerator.FormatScript(m1);
+                Check(m1.Count == 8 && m2.Count == 8 && m1[0] == m2[0] && m1[7] == m2[7]
+                    && m1[0].IndexOf("INSERT INTO \"users\"") >= 0
+                    && m1[0].IndexOf("\"id\"") < 0
+                    && m1[0].IndexOf("@example.com") >= 0
+                    && mockScript.IndexOf("INSERT INTO \"users\"") >= 0
+                    && mockScript.Length > m1[0].Length * 5,
+                    "MockDataGenerator produces deterministic, dialect-quoted INSERT statements skipping auto PK");
+                QueryOutcome insRes = searchSess!.RunCommandSync(m1[0]);
+                Check(insRes.ok, "MockDataGenerator generated INSERT executes cleanly against live SQLite table: " + insRes.error);
+            }
+
             sMgr.CloseSession(sampleProf.id);
         }
 

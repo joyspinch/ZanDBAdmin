@@ -43,6 +43,10 @@ public partial class MainWindow {
             this.ActivateConnectionSilent(connId);
             this.OpenBatchTableMaintenanceModal();
         });
+        cm.AddItem("生成整库数据字典 (Markdown / HTML)...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenDataDictionaryModal("");
+        });
     }
 
     void AppendTopologyAndDdlDbMenuItems(ContextMenu cm, string connId, string dbName) {
@@ -62,12 +66,24 @@ public partial class MainWindow {
             this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
             this.OpenBatchTableMaintenanceModal();
         });
+        cm.AddItem("生成此库数据字典 (Markdown / HTML)...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenDataDictionaryModal("");
+        });
     }
 
     void AppendTopologyTableMenuItem(ContextMenu cm, string connId, string dbName, string tblName) {
         cm.AddItem("查看外键关系与生成多表 JOIN...", () => {
             this.SwitchContextToConnAndDb(connId, dbName);
             this.OpenSchemaTopologyModal(tblName);
+        });
+        cm.AddItem("生成此表数据字典...", () => {
+            this.SwitchContextToConnAndDb(connId, dbName);
+            this.OpenDataDictionaryModal(tblName);
+        });
+        cm.AddItem("生成测试数据 (Mock INSERT)...", () => {
+            this.SwitchContextToConnAndDb(connId, dbName);
+            this.OpenMockDataGeneratorModal(tblName);
         });
     }
 

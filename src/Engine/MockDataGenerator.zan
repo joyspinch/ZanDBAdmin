@@ -1,0 +1,170 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 确定性测试假数据生成器（LCG 伪随机 + 列名/类型语义规则，零 AI，100% 可复现）。
+public class MockDataGenerator {
+    static long NextRand(ref long state) {
+        state = (state * 1103515245L + 12345L) & 0x7FFFFFFFL;
+        return state;
+    }
+
+    static bool IsNumericSqlType(string rawType) {
+        if (rawType == null) { return false; }
+        string u = rawType.ToUpper();
+        return u.IndexOf("INT", 0) >= 0 || u.IndexOf("REAL", 0) >= 0 || u.IndexOf("FLOAT", 0) >= 0
+            || u.IndexOf("DOUBLE", 0) >= 0 || u.IndexOf("DEC", 0) >= 0 || u.IndexOf("NUM", 0) >= 0;
+    }
+
+    static bool IsDecimalSqlType(string rawType) {
+        if (rawType == null) { return false; }
+        string u = rawType.ToUpper();
+        return u.IndexOf("REAL", 0) >= 0 || u.IndexOf("FLOAT", 0) >= 0
+            || u.IndexOf("DOUBLE", 0) >= 0 || u.IndexOf("DEC", 0) >= 0 || u.IndexOf("NUM", 0) >= 0;
+    }
+
+    static bool IsBoolSqlType(string rawType) {
+        if (rawType == null) { return false; }
+        string u = rawType.ToUpper();
+        return u.IndexOf("BOOL", 0) >= 0 || u == "BIT";
+    }
+
+    static string QuoteStr(string s) {
+        return "'" + s.Replace("'", "''") + "'";
+    }
+
+    static string GenerateColumnLiteral(int providerId, ColumnMeta col, int seqNum, ref long rng) {
+        string low = col.name.ToLower();
+        long r = MockDataGenerator.NextRand(ref rng);
+        bool isNum = MockDataGenerator.IsNumericSqlType(col.dataType);
+        bool isDec = MockDataGenerator.IsDecimalSqlType(col.dataType);
+        bool isBool = MockDataGenerator.IsBoolSqlType(col.dataType);
+
+        if (isBool || low.StartsWith("is_") || low == "active" || low == "enabled") {
+            bool bVal = (r % 2L) == 0L;
+            if (providerId == DbProvider.PostgreSQL || providerId == DbProvider.OpenGauss || providerId == DbProvider.Kingbase) {
+                return bVal ? "TRUE" : "FALSE";
+            }
+            return bVal ? "1" : "0";
+        }
+
+        if (low.IndexOf("email", 0) >= 0 || low == "mail") {
+            return MockDataGenerator.QuoteStr("mock_user_" + Convert.ToString(seqNum) + "@example.com");
+        }
+        if (low.IndexOf("phone", 0) >= 0 || low.IndexOf("mobile", 0) >= 0 || low.IndexOf("tel", 0) >= 0) {
+            long tail = 1000L + (r % 8999L);
+            return MockDataGenerator.QuoteStr("1380013" + Convert.ToString(tail));
+        }
+        if (low.IndexOf("city", 0) >= 0) {
+            string[] cities = new string[]{ "Shanghai", "Beijing", "Shenzhen", "Hangzhou", "Chengdu", "Suzhou" };
+            return MockDataGenerator.QuoteStr(cities[(int)(r % 6L)]);
+        }
+        if (low.IndexOf("status", 0) >= 0 || low.IndexOf("state", 0) >= 0) {
+            string[] stats = new string[]{ "pending", "paid", "shipped", "completed" };
+            return MockDataGenerator.QuoteStr(stats[(int)(r % 4L)]);
+        }
+        if (low.IndexOf("tier", 0) >= 0 || low.IndexOf("level", 0) >= 0) {
+            string[] tiers = new string[]{ "standard", "pro", "vip" };
+            return MockDataGenerator.QuoteStr(tiers[(int)(r % 3L)]);
+        }
+        if (low.IndexOf("category", 0) >= 0) {
+            string[] cats = new string[]{ "Hardware", "Books", "Accessories", "Software" };
+            return MockDataGenerator.QuoteStr(cats[(int)(r % 4L)]);
+        }
+        if (low.IndexOf("sku", 0) >= 0) {
+            return MockDataGenerator.QuoteStr("SKU-MOCK-" + Convert.ToString(1000 + seqNum));
+        }
+        if (low.IndexOf("order_no", 0) >= 0) {
+            return MockDataGenerator.QuoteStr("ORD-MOCK-" + Convert.ToString(10000 + seqNum));
+        }
+        if (low.IndexOf("created_at", 0) >= 0 || low.IndexOf("updated_at", 0) >= 0 || low.IndexOf("time", 0) >= 0 || low.IndexOf("date", 0) >= 0) {
+            if (isNum) {
+                return Convert.ToString(1736000000L + (long)(seqNum * 3600));
+            }
+            int day = 1 + (seqNum % 28);
+            string dayStr = day < 10 ? ("0" + Convert.ToString(day)) : Convert.ToString(day);
+            return MockDataGenerator.QuoteStr("2026-12-" + dayStr + " 10:30:00");
+        }
+        if (low.IndexOf("username", 0) >= 0) {
+            return MockDataGenerator.QuoteStr("mock_user_" + Convert.ToString(seqNum));
+        }
+        if (low.IndexOf("title", 0) >= 0 || low.IndexOf("name", 0) >= 0) {
+            return MockDataGenerator.QuoteStr("Sample " + col.name + " #" + Convert.ToString(seqNum));
+        }
+
+        if (isDec) {
+            long whole = 10L + (r % 900L);
+            long frac = (r / 7L) % 100L;
+            string fracStr = frac < 10L ? ("0" + Convert.ToString(frac)) : Convert.ToString(frac);
+            return Convert.ToString(whole) + "." + fracStr;
+        }
+        if (isNum) {
+            if (low.EndsWith("_id")) {
+                return Convert.ToString(1L + (r % 5L));
+            }
+            if (low.IndexOf("cents", 0) >= 0 || low.IndexOf("price", 0) >= 0 || low.IndexOf("amount", 0) >= 0) {
+                return Convert.ToString((10L + (r % 500L)) * 100L);
+            }
+            if (low.IndexOf("qty", 0) >= 0 || low.IndexOf("quantity", 0) >= 0) {
+                return Convert.ToString(1L + (r % 10L));
+            }
+            if (col.primaryKey) {
+                return Convert.ToString(1000 + seqNum);
+            }
+            return Convert.ToString(1L + (r % 1000L));
+        }
+        return MockDataGenerator.QuoteStr(col.name + "_" + Convert.ToString(seqNum));
+    }
+
+    public static List<string> BuildInsertStatements(int providerId, TableMeta meta, int rowCount, int seed) {
+        List<string> stmts = new List<string>();
+        if (meta == null || meta.name.Length == 0 || meta.columns.Count == 0 || rowCount <= 0) {
+            return stmts;
+        }
+        int cap = rowCount > 500 ? 500 : rowCount;
+        List<ColumnMeta> insertCols = new List<ColumnMeta>();
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            if (RowEditorDialog.LooksAutoIncrementPk(meta.columns[i])) { continue; }
+            insertCols.Add(meta.columns[i]);
+        }
+        if (insertCols.Count == 0) {
+            insertCols.Add(meta.columns[0]);
+        }
+
+        string qTbl = Dialect.QuoteIdentifier(providerId, meta.QualifiedSqlName());
+        StringBuilder colHeader = new StringBuilder();
+        colHeader.Append("INSERT INTO " + qTbl + " (");
+        for (int c = 0; c < insertCols.Count; c = c + 1) {
+            if (c > 0) { colHeader.Append(", "); }
+            colHeader.Append(Dialect.QuoteIdentifier(providerId, insertCols[c].name));
+        }
+        colHeader.Append(") VALUES (");
+        string pfx = colHeader.ToString();
+
+        long rng = seed > 0 ? (long)seed : 20261224L;
+        for (int r = 1; r <= cap; r = r + 1) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(pfx);
+            for (int c = 0; c < insertCols.Count; c = c + 1) {
+                if (c > 0) { sb.Append(", "); }
+                sb.Append(MockDataGenerator.GenerateColumnLiteral(providerId, insertCols[c], r, ref rng));
+            }
+            sb.Append(");");
+            stmts.Add(sb.ToString());
+        }
+        return stmts;
+    }
+
+    public static string FormatScript(List<string> stmts) {
+        if (stmts == null || stmts.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            sb.Append(stmts[i]);
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+}

@@ -343,6 +343,8 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(21, "脱敏导出当前数据结果...", "自动识别邮箱/手机号/密钥/卡号并安全遮罩导出 CSV 或 Markdown");
         this.AddQuickActionCandidate(22, "管理当前表筛选视图预设...", "保存当前 WHERE/排序条件为命名视图并随时一键切换");
         this.AddQuickActionCandidate(23, "多表批量运维工具箱 (ANALYZE / OPTIMIZE)...", "勾选多张表批量执行统计信息分析、碎片优化或安全清空");
+        this.AddQuickActionCandidate(24, "生成数据库数据字典文档 (Markdown / HTML)...", "一键导出整库或单表字段规格、索引与外键文档，支持实时预览与保存");
+        this.AddQuickActionCandidate(25, "为当前表生成测试数据 (Mock INSERT)...", "基于字段名与类型确定性生成可复现 INSERT 脚本，支持直跑或打开编辑");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -538,6 +540,8 @@ public partial class MainWindow {
             }
             else if (it.intArg == 22) { this.OpenFilterPresetsModal(); }
             else if (it.intArg == 23) { this.OpenBatchTableMaintenanceModal(); }
+            else if (it.intArg == 24) { this.OpenDataDictionaryModal(""); }
+            else if (it.intArg == 25) { this.OpenMockDataGeneratorModal(this.activeTableName); }
         }
     }
 
