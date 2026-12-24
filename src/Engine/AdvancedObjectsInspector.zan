@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// 数据库高级可编程对象项（触发器 / 存储过程 / 函数 / 定时事件）。
+[ThreadSafe]
+public class AdvancedObjectItem {
+    public string kind = ""; // TRIGGER | PROCEDURE | FUNCTION | EVENT
+    public string name = "";
+    public string parentTable = "";
+    public string metaInfo = "";
+    public string definition = "";
+
+    public AdvancedObjectItem(string kind, string name, string parentTable, string metaInfo, string definition) {
+        this.kind = kind != null ? kind : "";
+        this.name = name != null ? name : "";
+        this.parentTable = parentTable != null ? parentTable : "";
+        this.metaInfo = metaInfo != null ? metaInfo : "";
+        this.definition = definition != null ? definition : "";
+    }
+}
+
+[ThreadSafe]
+public class AdvancedObjectsReport {
+    public bool ok = false;
+    public string error = "";
+    public string dbLabel = "";
+    public List<AdvancedObjectItem> items = new List<AdvancedObjectItem>();
+
+    public AdvancedObjectsReport() { }
+}
+
+// 数据库高级对象（触发器 / 存储过程 / 函数 / 事件）跨引擎只读检视器（100% 确定性元数据查询，零 AI）。
+public class AdvancedObjectsInspector {
+    public static AdvancedObjectsReport InspectSync(DbSession sess) {
+        AdvancedObjectsReport rep = new AdvancedObjectsReport();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            rep.error = "请先连接一个 SQL 数据库";
+            return rep;
+        }
+        SchemaCatalog? cat = sess.catalog;
+        rep.dbLabel = (cat != null && cat.multiDbTree && cat.currentDatabase.Length > 0)
+            ? cat.currentDatabase
+            : (sess.profile.database.Length > 0 ? sess.profile.database : sess.profile.name);
+
+        int eng = sess.profile.engine;
+        if (eng == EngineKind.SQLite) {
+            AdvancedObjectsInspector.LoadSqliteObjects(sess, rep);
+        } else if (EngineKind.IsMySqlFamily(eng)) {
+            AdvancedObjectsInspector.LoadMysqlObjects(sess, rep);
+        } else if (EngineKind.IsPgFamily(eng)) {
+            AdvancedObjectsInspector.LoadPostgresObjects(sess, rep);
+        } else if (eng == EngineKind.SqlServer) {
+            AdvancedObjectsInspector.LoadSqlServerObjects(sess, rep);
+        } else if (eng == EngineKind.ODBC) {
+            AdvancedObjectsInspector.LoadOracleObjects(sess, rep);
+        }
+        rep.ok = true;
+        return rep;
+    }
+
+    static void LoadSqliteObjects(DbSession sess, AdvancedObjectsReport rep) {
+        QueryOutcome tr = sess.RunCommandSync(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY tbl_name, name");
+        if (tr.ok && tr.result != null) {
+            DbResult r = tr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "TRIGGER",
+                    r.GetString(i, 0),
+                    r.GetString(i, 1),
+                    "SQLite Trigger",
+                    r.IsNull(i, 2) ? "" : r.GetString(i, 2)));
+            }
+        }
+    }
+
+    static void LoadMysqlObjects(DbSession sess, AdvancedObjectsReport rep) {
+        QueryOutcome tr = sess.RunCommandSync(
+            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION), ACTION_STATEMENT "
+            + "FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME LIMIT 200");
+        if (tr.ok && tr.result != null) {
+            DbResult r = tr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "TRIGGER", r.GetString(i, 0), r.GetString(i, 1), r.GetString(i, 2),
+                    r.IsNull(i, 3) ? "" : r.GetString(i, 3)));
+            }
+        }
+        QueryOutcome rt = sess.RunCommandSync(
+            "SELECT ROUTINE_TYPE, ROUTINE_NAME, DATA_TYPE, ROUTINE_DEFINITION "
+            + "FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_TYPE, ROUTINE_NAME LIMIT 200");
+        if (rt.ok && rt.result != null) {
+            DbResult r = rt.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                string rType = r.GetString(i, 0).ToUpper();
+                if (rType != "FUNCTION") { rType = "PROCEDURE"; }
+                rep.items.Add(new AdvancedObjectItem(
+                    rType, r.GetString(i, 1), "-",
+                    r.IsNull(i, 2) ? rType : ("RETURNS " + r.GetString(i, 2)),
+                    r.IsNull(i, 3) ? "" : r.GetString(i, 3)));
+            }
+        }
+        QueryOutcome ev = sess.RunCommandSync(
+            "SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, EVENT_DEFINITION "
+            + "FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE() ORDER BY EVENT_NAME LIMIT 100");
+        if (ev.ok && ev.result != null) {
+            DbResult r = ev.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "EVENT", r.GetString(i, 0), "-",
+                    r.GetString(i, 1) + (r.IsNull(i, 2) ? "" : (" / " + r.GetString(i, 2))),
+                    r.IsNull(i, 3) ? "" : r.GetString(i, 3)));
+            }
+        }
+    }
+
+    static void LoadPostgresObjects(DbSession sess, AdvancedObjectsReport rep) {
+        QueryOutcome tr = sess.RunCommandSync(
+            "SELECT t.tgname, c.relname, pg_get_triggerdef(t.oid) "
+            + "FROM pg_trigger t JOIN pg_class c ON t.tgrelid = c.oid "
+            + "JOIN pg_namespace n ON c.relnamespace = n.oid "
+            + "WHERE NOT t.tgisinternal AND n.nspname = current_schema() ORDER BY c.relname, t.tgname LIMIT 200");
+        if (tr.ok && tr.result != null) {
+            DbResult r = tr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "TRIGGER", r.GetString(i, 0), r.GetString(i, 1), "PG Trigger",
+                    r.IsNull(i, 2) ? "" : r.GetString(i, 2)));
+            }
+        }
+        QueryOutcome rt = sess.RunCommandSync(
+            "SELECT routine_type, routine_name, data_type, routine_definition "
+            + "FROM information_schema.routines WHERE routine_schema = current_schema() ORDER BY routine_type, routine_name LIMIT 200");
+        if (rt.ok && rt.result != null) {
+            DbResult r = rt.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                string rType = r.GetString(i, 0).ToUpper();
+                if (rType != "PROCEDURE") { rType = "FUNCTION"; }
+                rep.items.Add(new AdvancedObjectItem(
+                    rType, r.GetString(i, 1), "-",
+                    r.IsNull(i, 2) ? rType : ("RETURNS " + r.GetString(i, 2)),
+                    r.IsNull(i, 3) ? "" : r.GetString(i, 3)));
+            }
+        }
+    }
+
+    static void LoadSqlServerObjects(DbSession sess, AdvancedObjectsReport rep) {
+        QueryOutcome tr = sess.RunCommandSync(
+            "SELECT TOP 200 tr.name, t.name, OBJECT_DEFINITION(tr.object_id) "
+            + "FROM sys.triggers tr LEFT JOIN sys.tables t ON tr.parent_id = t.object_id ORDER BY tr.name");
+        if (tr.ok && tr.result != null) {
+            DbResult r = tr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "TRIGGER", r.GetString(i, 0), r.IsNull(i, 1) ? "-" : r.GetString(i, 1), "T-SQL Trigger",
+                    r.IsNull(i, 2) ? "" : r.GetString(i, 2)));
+            }
+        }
+        QueryOutcome pr = sess.RunCommandSync(
+            "SELECT TOP 200 name, OBJECT_DEFINITION(object_id) FROM sys.procedures ORDER BY name");
+        if (pr.ok && pr.result != null) {
+            DbResult r = pr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "PROCEDURE", r.GetString(i, 0), "-", "Stored Procedure",
+                    r.IsNull(i, 1) ? "" : r.GetString(i, 1)));
+            }
+        }
+    }
+
+    static void LoadOracleObjects(DbSession sess, AdvancedObjectsReport rep) {
+        QueryOutcome tr = sess.RunCommandSync(
+            "SELECT TRIGGER_NAME, TABLE_NAME, TRIGGER_TYPE, TRIGGER_BODY FROM USER_TRIGGERS WHERE ROWNUM <= 200 ORDER BY TABLE_NAME, TRIGGER_NAME");
+        if (tr.ok && tr.result != null) {
+            DbResult r = tr.result!;
+            for (int i = 0; i < r.RowCount(); i = i + 1) {
+                rep.items.Add(new AdvancedObjectItem(
+                    "TRIGGER", r.GetString(i, 0), r.GetString(i, 1), r.GetString(i, 2),
+                    r.IsNull(i, 3) ? "" : r.GetString(i, 3)));
+            }
+        }
+    }
+}

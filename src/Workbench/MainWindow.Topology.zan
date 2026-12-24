@@ -47,6 +47,10 @@ public partial class MainWindow {
             this.ActivateConnectionSilent(connId);
             this.OpenDataDictionaryModal("");
         });
+        cm.AddItem("查看触发器 / 存储过程 / 函数 / 事件...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenAdvancedObjectsModal();
+        });
     }
 
     void AppendTopologyAndDdlDbMenuItems(ContextMenu cm, string connId, string dbName) {
@@ -69,6 +73,10 @@ public partial class MainWindow {
         cm.AddItem("生成此库数据字典 (Markdown / HTML)...", () => {
             this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
             this.OpenDataDictionaryModal("");
+        });
+        cm.AddItem("查看此库触发器 / 存储过程 / 函数 / 事件...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenAdvancedObjectsModal();
         });
     }
 

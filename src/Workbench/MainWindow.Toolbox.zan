@@ -1,0 +1,283 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 顶部「DBA 工具箱」聚合面板与数据库高级对象（触发器/存储过程/函数/事件）检视弹窗（100% 确定性，零 AI）。
+public partial class MainWindow {
+    Label? advObjStatusLabel = null;
+    Panel? advObjGridHost = null;
+    TextArea? advObjDefArea = null;
+    AdvancedObjectsReport? lastAdvObjReport = null;
+
+    // ---- 1. 顶部工具栏「DBA 工具箱」统一聚合入口 ----
+
+    public void OpenDbaToolboxModal() {
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("DBA 与研发工具箱（全部高频效率工具）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 700px;");
+
+        Label intro = new Label("所有核心比对、审计、生成、调优与批量运维工具集中收纳于此，也可随时按 Cmd/Ctrl+K 检索直达。");
+        intro.AddClass("db-subtle");
+        body.Add(intro);
+
+        ScrollColumn sc = new ScrollColumn();
+        sc.InlineStyle("min-height: 360px; max-height: 440px;");
+
+        this.AddToolboxRow(sc, "数据与检索", "全库跨表搜索数据", "在当前库所有 SQL 表中按关键字扫描命中行并双击直达", () => {
+            this.CloseActiveModal();
+            this.OpenGlobalDataSearchModal();
+        });
+        this.AddToolboxRow(sc, "数据与检索", "脱敏导出当前数据结果", "自动识别邮箱/手机号/密钥/卡号并安全遮罩导出 CSV 或 Markdown", () => {
+            this.CloseActiveModal();
+            DbResult? activeRes = this.currentWorkspaceTab == 2 ? this.lastQueryResult : this.lastBrowseResult;
+            this.OpenMaskedExportModal(activeRes, this.currentWorkspaceTab == 2 ? "query_result" : this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "结构与比对", "表结构对比与一键同步 DDL", "跨库/跨连接比对两张表的字段与索引差异并生成方言同步脚本", () => {
+            this.CloseActiveModal();
+            DbSession? s = this.ActiveSession();
+            this.OpenSchemaDiffModal(s != null ? s.profile.id : "", this.activeDbName, this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "结构与比对", "跨连接 / 两表数据差异比对与同步 SQL", "按主键对齐任意已连接库的两张表，生成 INSERT/UPDATE/安全 DELETE", () => {
+            this.CloseActiveModal();
+            this.OpenTableDataDiffModal(this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "结构与比对", "外键关系与 ER 拓扑 (Mermaid / JOIN)", "解析全库外键拓扑序、生成 Mermaid erDiagram 与多表 LEFT JOIN SQL", () => {
+            this.CloseActiveModal();
+            this.OpenSchemaTopologyModal(this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "结构与比对", "查看触发器 / 存储过程 / 函数 / 事件", "检视当前数据库的高级可编程对象及其完整 SQL 定义", () => {
+            this.CloseActiveModal();
+            this.OpenAdvancedObjectsModal();
+        });
+        this.AddToolboxRow(sc, "调优与审计", "SQL 执行计划分析与索引建议 (EXPLAIN)", "只读运行方言 EXPLAIN，自动识别全表扫描/临时排序并给出 CREATE INDEX", () => {
+            this.CloseActiveModal();
+            this.OpenExplainAnalyzerModal("");
+        });
+        this.AddToolboxRow(sc, "调优与审计", "整库表健康与冗余索引审计", "统计各表精确行数、发现缺失主键与左前缀冗余索引并导出 Markdown", () => {
+            this.CloseActiveModal();
+            this.OpenSchemaAuditModal();
+        });
+        this.AddToolboxRow(sc, "调优与审计", "多表批量运维工具箱 (ANALYZE / OPTIMIZE)", "勾选多张表批量执行统计信息分析、碎片优化或安全清空", () => {
+            this.CloseActiveModal();
+            this.OpenBatchTableMaintenanceModal();
+        });
+        this.AddToolboxRow(sc, "文档与生成", "生成数据库数据字典 (Markdown / HTML)", "一键导出整库或单表字段规格、索引与外键文档，支持保存 .md/.html", () => {
+            this.CloseActiveModal();
+            this.OpenDataDictionaryModal("");
+        });
+        this.AddToolboxRow(sc, "文档与生成", "生成当前表实体代码 (Zan / TS / Go / C#)", "按表元数据生成强类型结构体、接口定义与 JSON Schema", () => {
+            this.CloseActiveModal();
+            this.OpenEntityCodeGenModal("", this.activeDbName, this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "文档与生成", "生成测试数据 (Mock INSERT)", "基于可复现种子与列名语义自动生成方言转义测试 INSERT 脚本", () => {
+            this.CloseActiveModal();
+            this.OpenMockDataGeneratorModal(this.activeTableName);
+        });
+        this.AddToolboxRow(sc, "脚本与配置", "导出整库结构 DDL (外键安全拓扑序)", "按父表优先拓扑序批量导出建表、索引与视图 DDL", () => {
+            this.CloseActiveModal();
+            this.OpenBatchDdlExportModal();
+        });
+        this.AddToolboxRow(sc, "脚本与配置", "SQL / Redis 运维代码片段库", "按当前数据库引擎检索慢查询、锁等待、表体积等精选运维模板", () => {
+            this.CloseActiveModal();
+            this.OpenSqlSnippetsModal();
+        });
+        this.AddToolboxRow(sc, "脚本与配置", "导出 / 导入连接配置 (脱敏 JSON)", "团队共享或跨机迁移连接清单（自动剥离密码与密文）", () => {
+            this.CloseActiveModal();
+            this.ExportConnectionsConfigDialog();
+        });
+
+        body.Add(sc);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void AddToolboxRow(ScrollColumn host, string catBadge, string title, string desc, Action onOpen) {
+        Flex row = Flex.Row().Between().AlignCenter();
+        row.AddClass("db-qj-item");
+
+        Flex left = Flex.Row().AlignCenter();
+        left.AddClass("db-bar");
+        left.AddClass("db-min-zero");
+        Label b = new Label(catBadge);
+        b.AddClass("db-pin-badge");
+        Label t = new Label(title);
+        t.AddClass("db-section-title");
+        left.Add(b);
+        left.Add(t);
+
+        Flex right = Flex.Row().AlignCenter();
+        right.AddClass("db-subbar");
+        Label d = new Label(BrowseTabModel.TruncateUtf8(desc, 36, "…"));
+        d.AddClass("db-subtle");
+        Button openBtn = new Button("打开").Secondary().Small();
+        openBtn.AddClass("db-no-shrink");
+        Action capAct = onOpen;
+        openBtn.Click.Add(() => { capAct(); });
+        right.Add(d);
+        right.Add(openBtn);
+
+        row.Add(left);
+        row.Add(right);
+        row.Click.Add(() => { capAct(); });
+        host.Add(row);
+    }
+
+    // ---- 2. 数据库高级对象检视弹窗（触发器 / 存储过程 / 函数 / 事件） ----
+
+    public void OpenAdvancedObjectsModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.lastAdvObjReport = null;
+
+        Modal m = new Modal("数据库高级对象检视（触发器 / 存储过程 / 函数 / 事件）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        this.advObjStatusLabel = new Label("正在后台查询当前库的触发器、存储过程、函数与事件...");
+        this.advObjStatusLabel!.AddClass("db-subtle");
+        body.Add(this.advObjStatusLabel);
+
+        this.advObjGridHost = Panel.Column();
+        this.advObjGridHost!.AddClass("db-grid-host");
+        this.advObjGridHost!.InlineStyle("min-height: 170px; max-height: 210px;");
+        body.Add(this.advObjGridHost);
+
+        TextArea defTa = new TextArea("点击上方任意对象查看完整 SQL 定义...");
+        defTa.InlineStyle("min-height: 160px;");
+        this.advObjDefArea = defTa;
+        body.Add(defTa);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+        Button btnCopy = new Button("复制 SQL 定义").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.advObjDefArea != null ? this.advObjDefArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制对象 SQL 定义");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Primary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.advObjDefArea != null ? this.advObjDefArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        leftActs.Add(btnCopy);
+        leftActs.Add(btnOpenTab);
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        AdvancedObjectsReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = AdvancedObjectsInspector.InspectSync(sessSnap);
+        }, (Exception? ex) => {
+            if (this.advObjStatusLabel == null || this.advObjGridHost == null || this.advObjDefArea == null) { return; }
+            if (ex != null || rep == null) {
+                this.advObjStatusLabel!.Text = "查询高级对象失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.lastAdvObjReport = rep;
+                this.advObjStatusLabel!.Text = "库「" + rep!.dbLabel + "」· 共发现 " + Convert.ToString(rep!.items.Count)
+                    + " 个触发器/存储过程/函数/事件（点击行查看完整定义）";
+                this.MountAdvancedObjectsGrid(rep!);
+                if (rep!.items.Count > 0) {
+                    this.advObjDefArea!.SetText(rep!.items[0].definition);
+                } else {
+                    this.advObjDefArea!.SetText("-- 当前数据库未定义触发器、存储过程、函数或事件。");
+                }
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountAdvancedObjectsGrid(AdvancedObjectsReport rep) {
+        if (this.advObjGridHost == null) { return; }
+        this.ClearHost(this.advObjGridHost!);
+        if (rep.items.Count == 0) {
+            Empty emp = new Empty("当前库暂无触发器、存储过程、函数或事件");
+            emp.WithIcon("code");
+            this.advObjGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("类型");
+        res.AddColumnName("对象名称");
+        res.AddColumnName("所属表");
+        res.AddColumnName("摘要");
+        for (int i = 0; i < rep.items.Count; i = i + 1) {
+            AdvancedObjectItem it = rep.items[i];
+            res.AddRow(new List<string>{ it.kind, it.name, it.parentTable, it.metaInfo });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        AdvancedObjectsReport repSnap = rep;
+        st.RowClick.Add(() => {
+            int r = st.HitRow();
+            if (r >= 0 && r < repSnap.items.Count && this.advObjDefArea != null) {
+                this.advObjDefArea!.SetText(repSnap.items[r].definition);
+                if (this.app != null) { this.app!.RequestRedraw(); }
+            }
+        });
+        st.CellClick.Add(() => {
+            int r = st.HitRow();
+            if (r >= 0 && r < repSnap.items.Count && this.advObjDefArea != null) {
+                this.advObjDefArea!.SetText(repSnap.items[r].definition);
+                if (this.app != null) { this.app!.RequestRedraw(); }
+            }
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.advObjGridHost!.Add(grid);
+    }
+}

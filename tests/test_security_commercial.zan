@@ -624,6 +624,30 @@ public class DbAdminSecurityCommercialTest {
                 && tdd.syncSql.IndexOf("-- DELETE FROM \"users_diff_dst\" WHERE \"id\" = 9999;") >= 0,
                 "TableDataDiffer detects insert/update/delete diffs & generates safe dialect sync SQL");
 
+            // 14. AdvancedObjectsInspector (triggers) & Cross-Connection TableDataDiffer
+            searchSess!.RunCommandSync("CREATE TRIGGER trg_users_after_insert AFTER INSERT ON users BEGIN SELECT 1; END;");
+            AdvancedObjectsReport advRep = AdvancedObjectsInspector.InspectSync(searchSess!);
+            Check(advRep.ok && advRep.items.Count == 1
+                && advRep.items[0].kind == "TRIGGER"
+                && advRep.items[0].name == "trg_users_after_insert"
+                && advRep.items[0].parentTable == "users"
+                && advRep.items[0].definition.IndexOf("AFTER INSERT") >= 0,
+                "AdvancedObjectsInspector inspects SQLite triggers with table binding & full SQL definition");
+
+            string searchDir2 = root + "/search_sample_b";
+            Directory.CreateDirectoryRecursive(searchDir2);
+            ConnectionProfile sampleProf2 = SampleDatabase.CreateDefaultProfile(searchDir2);
+            sampleProf2.id = "sample-sqlite-demo-b";
+            DbSession? sessB = sMgr.OpenAndActivateSync(sampleProf2);
+            Check(sessB != null && sessB!.IsConnected(), "Second SQLite session connected for cross-connection data diff");
+            if (sessB != null && sessB!.IsConnected()) {
+                sessB!.RunCommandSync("UPDATE users SET tier = 'enterprise' WHERE id = 1");
+                TableDataDiffReport crossDiff = TableDataDiffer.CompareTablesSync(searchSess!, "users", sessB!, "users", 500, false);
+                Check(crossDiff.ok && crossDiff.modifiedCount >= 1 && crossDiff.syncSql.IndexOf("UPDATE \"users\" SET \"tier\" =") >= 0,
+                    "TableDataDiffer compares tables across two distinct connected sessions");
+                sMgr.CloseSession(sampleProf2.id);
+            }
+
             sMgr.CloseSession(sampleProf.id);
         }
 

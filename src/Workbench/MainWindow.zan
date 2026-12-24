@@ -51,6 +51,7 @@ public partial class MainWindow {
     int tsNewQuery = -1;
     int tsNewTable = -1;
     int tsImport = -1;
+    int tsToolbox = -1;
     int tsToggleInsp = -1;
     int tsMonitor = -1;
     int tsMigrate = -1;
@@ -391,6 +392,7 @@ public partial class MainWindow {
         this.tsNewQuery = this.mainToolStrip!.Add("新建查询", "terminal");
         this.tsNewTable = this.mainToolStrip!.Add("新建表", "table");
         this.tsImport = this.mainToolStrip!.Add("导入数据", "upload");
+        this.tsToolbox = this.mainToolStrip!.Add("工具箱", "code");
 
         // 标题栏已由 ThemeSettings.Enable(app) 原生提供主题/皮肤切换入口
         this.tsUpdate = this.mainToolStrip!.AddRight("检查更新", "download");
@@ -418,6 +420,8 @@ public partial class MainWindow {
                 this.OpenCreateTableDialog();
             } else if (idx == this.tsImport) {
                 this.OpenImportDataDialog(this.currentWorkspaceTab == 0 ? this.activeTableName : "");
+            } else if (idx == this.tsToolbox) {
+                this.OpenDbaToolboxModal();
             } else if (idx == this.tsMonitor) {
                 this.ShowWorkspaceTab(3);
             } else if (idx == this.tsMigrate) {
