@@ -638,6 +638,14 @@ public partial class MainWindow {
                 this.activeTableName = tblName;
                 this.OpenGenerateSqlModal(tblName);
             });
+            cm.AddItem("生成实体代码 (Zan/TS/Go/C#)...", () => {
+                this.OpenEntityCodeGenModal(connId, dbName, tblName);
+            });
+            if (!isView) {
+                cm.AddItem("表结构对比与同步 DDL...", () => {
+                    this.OpenSchemaDiffModal(connId, dbName, tblName);
+                });
+            }
             DbSession? zSess = this.sessionMgr.GetById(connId);
             if (!isView && zSess != null && EngineKind.IsZanDb(zSess.profile.engine) && zSess.catalog != null) {
                 this.AppendZanDbTableMenuItems(cm, connId, zSess.catalog.FindObjectInDb(dbName, tblName));

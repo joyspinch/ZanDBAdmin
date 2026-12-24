@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 表结构一键生成多语言强类型实体代码（Zan / TypeScript / Go / C# / JSON Schema，100% 确定性映射，零 AI）。
+public class EntityCodeGenerator {
+    public static int LangZan = 0;
+    public static int LangTypeScript = 1;
+    public static int LangGo = 2;
+    public static int LangCSharp = 3;
+    public static int LangJsonSchema = 4;
+
+    public static string LangLabel(int lang) {
+        if (lang == EntityCodeGenerator.LangTypeScript) { return "TypeScript"; }
+        if (lang == EntityCodeGenerator.LangGo) { return "Go"; }
+        if (lang == EntityCodeGenerator.LangCSharp) { return "C#"; }
+        if (lang == EntityCodeGenerator.LangJsonSchema) { return "JSON Schema"; }
+        return "Zan";
+    }
+
+    public static string ToPascalCase(string raw) {
+        if (raw == null || raw.Length == 0) { return "Entity"; }
+        int n = raw.Length;
+        byte[] buf = new byte[n];
+        int pos = 0;
+        bool capNext = true;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = raw[i] & 255;
+            if (c == 95 || c == 45 || c == 32 || c == 46) {
+                capNext = true;
+            } else if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+                if (capNext && c >= 97 && c <= 122) {
+                    buf[pos] = (byte)(c - 32);
+                } else {
+                    buf[pos] = (byte)c;
+                }
+                pos = pos + 1;
+                capNext = false;
+            }
+        }
+        if (pos == 0) { return "Entity"; }
+        string outStr = buf.ToStr(0, pos);
+        int c0 = outStr[0] & 255;
+        if (c0 >= 48 && c0 <= 57) { return "T" + outStr; }
+        return outStr;
+    }
+
+    public static string ToCamelCase(string raw) {
+        string p = EntityCodeGenerator.ToPascalCase(raw);
+        if (p.Length == 0) { return "field"; }
+        int c0 = p[0] & 255;
+        if (c0 >= 65 && c0 <= 90) {
+            byte[] first = new byte[1];
+            first[0] = (byte)(c0 + 32);
+            string rest = p.Length > 1 ? p.Substring(1, p.Length - 1) : "";
+            return first.ToStr(0, 1) + rest;
+        }
+        return p;
+    }
+
+    // 统一 SQL 类型分类：0=int32, 1=int64, 2=double, 3=bool, 4=string
+    static int ClassifySqlType(string rawType) {
+        if (rawType == null || rawType.Length == 0) { return 4; }
+        string u = rawType.Trim().ToUpper();
+        if (u.IndexOf("BOOL", 0) >= 0 || u == "BIT" || u == "TINYINT(1)") { return 3; }
+        if (u.IndexOf("BIGINT", 0) >= 0 || u.IndexOf("INT8", 0) >= 0 || u.IndexOf("INT64", 0) >= 0) { return 1; }
+        if (u.IndexOf("INT", 0) >= 0 || u.IndexOf("SERIAL", 0) >= 0) { return 0; }
+        if (u.IndexOf("DEC", 0) >= 0 || u.IndexOf("NUM", 0) >= 0 || u.IndexOf("FLOAT", 0) >= 0
+            || u.IndexOf("DOUBLE", 0) >= 0 || u.IndexOf("REAL", 0) >= 0 || u.IndexOf("MONEY", 0) >= 0) {
+            return 2;
+        }
+        return 4;
+    }
+
+    public static string Generate(TableMeta meta, int lang) {
+        if (meta == null) { return "// 未选择有效表结构"; }
+        string clsName = EntityCodeGenerator.ToPascalCase(meta.name);
+        if (lang == EntityCodeGenerator.LangTypeScript) {
+            return EntityCodeGenerator.GenTypeScript(meta, clsName);
+        }
+        if (lang == EntityCodeGenerator.LangGo) {
+            return EntityCodeGenerator.GenGo(meta, clsName);
+        }
+        if (lang == EntityCodeGenerator.LangCSharp) {
+            return EntityCodeGenerator.GenCSharp(meta, clsName);
+        }
+        if (lang == EntityCodeGenerator.LangJsonSchema) {
+            return EntityCodeGenerator.GenJsonSchema(meta, clsName);
+        }
+        return EntityCodeGenerator.GenZan(meta, clsName);
+    }
+
+    static string GenZan(TableMeta meta, string clsName) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// 由 ZanDBAdmin 根据表 `" + meta.name + "` 自动生成\n");
+        sb.Append("[ThreadSafe]\n");
+        sb.Append("public class " + clsName + " {\n");
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            ColumnMeta c = meta.columns[i];
+            int tc = EntityCodeGenerator.ClassifySqlType(c.dataType);
+            string zt = "string";
+            string defVal = "\"\"";
+            if (tc == 0) { zt = "int"; defVal = "0"; }
+            else if (tc == 1) { zt = "long"; defVal = "0L"; }
+            else if (tc == 2) { zt = "double"; defVal = "0.0"; }
+            else if (tc == 3) { zt = "bool"; defVal = "false"; }
+            string fname = EntityCodeGenerator.ToCamelCase(c.name);
+            string cmt = c.primaryKey ? " // PK" : (c.comment.Length > 0 ? (" // " + c.comment) : "");
+            sb.Append("    public " + zt + " " + fname + " = " + defVal + ";" + cmt + "\n");
+        }
+        sb.Append("\n    public " + clsName + "() { }\n");
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    static string GenTypeScript(TableMeta meta, string clsName) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// Generated by ZanDBAdmin from table `" + meta.name + "`\n");
+        sb.Append("export interface " + clsName + " {\n");
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            ColumnMeta c = meta.columns[i];
+            int tc = EntityCodeGenerator.ClassifySqlType(c.dataType);
+            string tt = (tc == 0 || tc == 1 || tc == 2) ? "number" : (tc == 3 ? "boolean" : "string");
+            string nullSfx = (c.nullable && !c.primaryKey) ? " | null" : "";
+            sb.Append("  " + c.name + ": " + tt + nullSfx + ";\n");
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    static string GenGo(TableMeta meta, string clsName) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// Generated by ZanDBAdmin from table `" + meta.name + "`\n");
+        sb.Append("type " + clsName + " struct {\n");
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            ColumnMeta c = meta.columns[i];
+            int tc = EntityCodeGenerator.ClassifySqlType(c.dataType);
+            string gt = "string";
+            if (tc == 0) { gt = "int32"; }
+            else if (tc == 1) { gt = "int64"; }
+            else if (tc == 2) { gt = "float64"; }
+            else if (tc == 3) { gt = "bool"; }
+            if (c.nullable && !c.primaryKey) { gt = "*" + gt; }
+            string fname = EntityCodeGenerator.ToPascalCase(c.name);
+            sb.Append("\t" + fname + " " + gt + " `json:\"" + c.name + "\" db:\"" + c.name + "\"`\n");
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    static string GenCSharp(TableMeta meta, string clsName) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// Generated by ZanDBAdmin from table `" + meta.name + "`\n");
+        sb.Append("public sealed class " + clsName + "\n{\n");
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            ColumnMeta c = meta.columns[i];
+            int tc = EntityCodeGenerator.ClassifySqlType(c.dataType);
+            string ct = "string";
+            if (tc == 0) { ct = "int"; }
+            else if (tc == 1) { ct = "long"; }
+            else if (tc == 2) { ct = "double"; }
+            else if (tc == 3) { ct = "bool"; }
+            bool opt = c.nullable && !c.primaryKey;
+            string fname = EntityCodeGenerator.ToPascalCase(c.name);
+            string initSfx = (!opt && tc == 4) ? " = string.Empty;" : "";
+            sb.Append("    public " + ct + (opt ? "?" : "") + " " + fname + " { get; set; }" + initSfx + "\n");
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    static string GenJsonSchema(TableMeta meta, string clsName) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n");
+        sb.Append("  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n");
+        sb.Append("  \"title\": \"" + clsName + "\",\n");
+        sb.Append("  \"type\": \"object\",\n");
+        sb.Append("  \"properties\": {\n");
+        List<string> req = new List<string>();
+        for (int i = 0; i < meta.columns.Count; i = i + 1) {
+            ColumnMeta c = meta.columns[i];
+            int tc = EntityCodeGenerator.ClassifySqlType(c.dataType);
+            string jt = "string";
+            if (tc == 0 || tc == 1) { jt = "integer"; }
+            else if (tc == 2) { jt = "number"; }
+            else if (tc == 3) { jt = "boolean"; }
+            if (!c.nullable || c.primaryKey) { req.Add(c.name); }
+            string comma = (i + 1 < meta.columns.Count) ? "," : "";
+            string typeSpec = (c.nullable && !c.primaryKey) ? ("[\"" + jt + "\", \"null\"]") : ("\"" + jt + "\"");
+            sb.Append("    \"" + c.name + "\": { \"type\": " + typeSpec + " }" + comma + "\n");
+        }
+        sb.Append("  }");
+        if (req.Count > 0) {
+            sb.Append(",\n  \"required\": [");
+            for (int i = 0; i < req.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append("\"" + req[i] + "\"");
+            }
+            sb.Append("]\n");
+        } else {
+            sb.Append("\n");
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+}

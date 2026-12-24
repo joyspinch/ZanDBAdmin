@@ -32,6 +32,19 @@ public partial class MainWindow {
         btnGenSql.Tip = "一键生成当前表的全字段 SELECT / INSERT / UPDATE 语句模板";
         btnGenSql.Click.Add(() => { this.OpenGenerateSqlModal(this.activeTableName); });
 
+        Button btnGenCode = new Button("生成代码").Ghost().Small();
+        btnGenCode.AddClass("db-no-shrink");
+        btnGenCode.Tip = "根据当前表结构一键生成 Zan / TypeScript / Go / C# / JSON Schema 实体代码";
+        btnGenCode.Click.Add(() => { this.OpenEntityCodeGenModal("", this.activeDbName, this.activeTableName); });
+
+        Button btnSchemaDiff = new Button("结构对比").Ghost().Small();
+        btnSchemaDiff.AddClass("db-no-shrink");
+        btnSchemaDiff.Tip = "对比任意两张表的字段与索引差异并生成方言同步 DDL";
+        btnSchemaDiff.Click.Add(() => {
+            DbSession? s = this.ActiveSession();
+            this.OpenSchemaDiffModal(s != null ? s.profile.id : "", this.activeDbName, this.activeTableName);
+        });
+
         Button btnCopyDdl = new Button("复制 DDL").Ghost().Small();
         btnCopyDdl.AddClass("db-no-shrink");
         btnCopyDdl.Click.Add(() => {
@@ -62,6 +75,8 @@ public partial class MainWindow {
         btnNewTbl.Click.Add(() => { this.OpenCreateTableDialog(); });
 
         actions.Add(btnGenSql);
+        actions.Add(btnGenCode);
+        actions.Add(btnSchemaDiff);
         actions.Add(btnCopyDdl);
         actions.Add(btnAddCol);
         actions.Add(btnAddIdx);

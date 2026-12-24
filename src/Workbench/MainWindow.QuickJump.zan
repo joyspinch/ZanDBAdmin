@@ -333,6 +333,8 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(11, "新建 ZanDB 向量表 (VectorTable / HNSW)...", "创建 .zvec + .zhnsw 近邻图向量表");
         this.AddQuickActionCandidate(12, "导出连接配置 (脱敏 JSON)...", "导出全部连接清单（自动剥离密码，便于团队共享或迁移）");
         this.AddQuickActionCandidate(13, "导入连接配置 JSON...", "从脱敏 JSON 智能去重合并数据库连接配置");
+        this.AddQuickActionCandidate(14, "表结构对比与一键同步 DDL...", "跨库/跨连接比对两张表字段与索引差异并生成同步 DDL");
+        this.AddQuickActionCandidate(15, "生成当前表实体代码 (Zan/TS/Go/C#)...", "一键生成强类型结构体/接口/JSON Schema");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -512,6 +514,11 @@ public partial class MainWindow {
             else if (it.intArg == 11) { this.OpenCreateZanDbVectorTableDialog(); }
             else if (it.intArg == 12) { this.ExportConnectionsConfigDialog(); }
             else if (it.intArg == 13) { this.OpenImportConnectionsDialog(); }
+            else if (it.intArg == 14) {
+                DbSession? s = this.ActiveSession();
+                this.OpenSchemaDiffModal(s != null ? s.profile.id : "", this.activeDbName, this.activeTableName);
+            }
+            else if (it.intArg == 15) { this.OpenEntityCodeGenModal("", this.activeDbName, this.activeTableName); }
         }
     }
 

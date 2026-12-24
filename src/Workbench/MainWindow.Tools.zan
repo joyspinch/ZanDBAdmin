@@ -1,0 +1,462 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+using Zan.Gui;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// 列值分组频次分布条目。
+[ThreadSafe]
+public class ColumnPivotBucket {
+    public string valueText = "";
+    public int count = 0;
+    public double percent = 0.0;
+
+    public ColumnPivotBucket(string val, int cnt, double pct) {
+        this.valueText = val;
+        this.count = cnt;
+        this.percent = pct;
+    }
+}
+
+// 列值分组分布透视报告（Top-50 频次与占比，100% 确定性内存聚合）。
+[ThreadSafe]
+public class ColumnPivotReport {
+    public string colName = "";
+    public int totalRows = 0;
+    public int distinctCount = 0;
+    public List<ColumnPivotBucket> buckets = new List<ColumnPivotBucket>();
+
+    public ColumnPivotReport() { }
+
+    public static ColumnPivotReport Compute(DbResult res, List<int>? rowIndices, int colIdx, DbResultRowSource? browseSrc) {
+        ColumnPivotReport rep = new ColumnPivotReport();
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return rep; }
+        rep.colName = res.GetColumnName(colIdx);
+
+        int count = (rowIndices != null && rowIndices.Count > 0) ? rowIndices.Count : res.RowCount();
+        rep.totalRows = count;
+        if (count <= 0) { return rep; }
+
+        Dictionary<string, int> freq = new Dictionary<string, int>();
+        List<string> keys = new List<string>();
+        for (int i = 0; i < count; i = i + 1) {
+            int r = (rowIndices != null && rowIndices.Count > 0) ? rowIndices[i] : i;
+            if (r < 0 || r >= res.RowCount()) { continue; }
+            bool isN = browseSrc != null ? browseSrc.IsCellNull(r, colIdx) : res.IsNull(r, colIdx);
+            string key = isN ? "(NULL)" : (browseSrc != null ? browseSrc.RawValue(r, colIdx) : res.GetString(r, colIdx));
+            if (key == null) { key = ""; }
+            if (key.Length == 0) { key = "(空字符串)"; }
+            int prev = 0;
+            if (freq.TryGetValue(key, out prev)) {
+                freq[key] = prev + 1;
+            } else {
+                freq[key] = 1;
+                keys.Add(key);
+            }
+        }
+        rep.distinctCount = keys.Count;
+
+        // 按频次降序排序，截取 Top-50
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            for (int j = i + 1; j < keys.Count; j = j + 1) {
+                if (freq[keys[j]] > freq[keys[i]]) {
+                    string tmp = keys[i];
+                    keys[i] = keys[j];
+                    keys[j] = tmp;
+                }
+            }
+        }
+        int limit = keys.Count > 50 ? 50 : keys.Count;
+        for (int i = 0; i < limit; i = i + 1) {
+            string k = keys[i];
+            int c = freq[k];
+            double pct = ((double)c * 100.0) / (double)count;
+            rep.buckets.Add(new ColumnPivotBucket(k, c, pct));
+        }
+        return rep;
+    }
+
+    public string FormatTsv() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(this.colName + "\t行数\t占比(%)\n");
+        for (int i = 0; i < this.buckets.Count; i = i + 1) {
+            ColumnPivotBucket b = this.buckets[i];
+            double p = Math.Round(b.percent * 100.0) / 100.0;
+            sb.Append(b.valueText + "\t" + Convert.ToString(b.count) + "\t" + Convert.ToString(p) + "%\n");
+        }
+        return sb.ToString();
+    }
+
+    public string FormatDisplayText() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("字段：" + this.colName + " · 样本 " + Convert.ToString(this.totalRows)
+            + " 行 · 去重 " + Convert.ToString(this.distinctCount) + " 个值（展示 Top-"
+            + Convert.ToString(this.buckets.Count) + "）\n\n");
+        for (int i = 0; i < this.buckets.Count; i = i + 1) {
+            ColumnPivotBucket b = this.buckets[i];
+            double p = Math.Round(b.percent * 10.0) / 10.0;
+            int barLen = (int)(b.percent / 5.0);
+            if (barLen < 1) { barLen = 1; }
+            if (barLen > 20) { barLen = 20; }
+            StringBuilder bar = new StringBuilder();
+            for (int k = 0; k < barLen; k = k + 1) { bar.Append("█"); }
+            string valDisp = BrowseTabModel.TruncateUtf8(b.valueText, 36, "…");
+            sb.Append(Convert.ToString(i + 1) + ". " + valDisp + "  —  "
+                + Convert.ToString(b.count) + " (" + Convert.ToString(p) + "%)  " + bar.ToString() + "\n");
+        }
+        return sb.ToString().Trim();
+    }
+}
+
+// 表结构对比候选项（跨连接/跨库）。
+[ThreadSafe]
+public class DiffTableOption {
+    public string label = "";
+    public string connId = "";
+    public string dbName = "";
+    public string tableName = "";
+
+    public DiffTableOption(string label, string connId, string dbName, string tableName) {
+        this.label = label;
+        this.connId = connId;
+        this.dbName = dbName;
+        this.tableName = tableName;
+    }
+}
+
+// MainWindow 高频研发与 DBA 提效工具弹窗分片：
+// 1. 表结构对比与一键同步 DDL（支持同库/跨库/跨连接）；
+// 2. 表结构一键生成多语言强类型实体代码（Zan / TypeScript / Go / C# / JSON Schema）；
+// 3. 列值分组分布透视（Top-50 频次与占比 + 一键转全表 GROUP BY 查询）；
+// 4. 选中行/当前页列值一键复制为 SQL IN (...) 条件。
+public partial class MainWindow {
+    List<DiffTableOption> diffOptions = new List<DiffTableOption>();
+    SelectBox? diffSrcSelect = null;
+    SelectBox? diffDstSelect = null;
+    TextArea? diffResultArea = null;
+    string lastGeneratedDiffSql = "";
+    string lastDiffTargetConnId = "";
+
+    TableMeta? codeGenTargetMeta = null;
+    TextArea? codeGenArea = null;
+
+    // ---- 1. 表结构对比与一键同步 DDL ----
+
+    List<DiffTableOption> CollectConnectedSqlTableOptions() {
+        List<DiffTableOption> list = new List<DiffTableOption>();
+        List<DbSession> open = this.sessionMgr.ConnectedSessions();
+        for (int si = 0; si < open.Count; si = si + 1) {
+            DbSession s = open[si];
+            if (EngineKind.IsRedis(s.profile.engine) || s.catalog == null) { continue; }
+            string cDisp = MainWindow.CleanProfileDisplayName(s.profile);
+            if (s.catalog.multiDbTree) {
+                for (int di = 0; di < s.catalog.databases.Count; di = di + 1) {
+                    string dn = s.catalog.databases[di];
+                    SchemaDbEntry? de = s.catalog.GetDbEntry(dn);
+                    if (de == null || !de!.loaded) { continue; }
+                    for (int t = 0; t < de!.tables.Count; t = t + 1) {
+                        string tn = de!.tables[t].name;
+                        list.Add(new DiffTableOption(tn + " (" + dn + " @" + cDisp + ")", s.profile.id, dn, tn));
+                    }
+                }
+            } else {
+                for (int t = 0; t < s.catalog.tables.Count; t = t + 1) {
+                    string tn = s.catalog.tables[t].name;
+                    list.Add(new DiffTableOption(tn + " (@" + cDisp + ")", s.profile.id, "", tn));
+                }
+            }
+        }
+        return list;
+    }
+
+    public void OpenSchemaDiffModal(string preselectConnId, string preselectDb, string preselectTable) {
+        this.diffOptions = this.CollectConnectedSqlTableOptions();
+        if (this.diffOptions.Count < 2) {
+            Toast.Show(this.app, "需要至少 2 张已加载的 SQL 数据表才能对比（可在左侧展开其他库或打开第二个连接）");
+            return;
+        }
+        this.lastGeneratedDiffSql = "";
+        this.lastDiffTargetConnId = "";
+
+        List<string> labels = new List<string>();
+        int srcIdx = 0;
+        for (int i = 0; i < this.diffOptions.Count; i = i + 1) {
+            DiffTableOption opt = this.diffOptions[i];
+            labels.Add(opt.label);
+            if (preselectTable.Length > 0 && opt.tableName == preselectTable
+                && (preselectConnId.Length == 0 || opt.connId == preselectConnId)
+                && (preselectDb.Length == 0 || opt.dbName == preselectDb)) {
+                srcIdx = i;
+            }
+        }
+        int dstIdx = (srcIdx + 1 < this.diffOptions.Count) ? (srcIdx + 1) : 0;
+
+        Modal m = new Modal("表结构对比与一键同步 DDL");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Label tip = new Label("选择源表（基准结构）与目标表（待同步结构），自动比对字段与索引差异并生成方言同步 DDL：");
+        tip.wrap = true;
+        body.Add(tip);
+
+        Flex pickRow = Flex.Row().AlignCenter();
+        pickRow.AddClass("db-bar");
+        this.diffSrcSelect = SelectBox.FromOptions(labels, "源表（基准）");
+        this.diffSrcSelect!.SetIndex(srcIdx);
+        this.diffSrcSelect!.Grow();
+        Label arrowLbl = new Label("→");
+        arrowLbl.AddClass("db-section-title");
+        this.diffDstSelect = SelectBox.FromOptions(labels, "目标表（待同步）");
+        this.diffDstSelect!.SetIndex(dstIdx);
+        this.diffDstSelect!.Grow();
+        Button btnCompare = new Button("立即对比").Primary().Small();
+        btnCompare.AddClass("db-no-shrink");
+        btnCompare.Click.Add(() => { this.RunSchemaDiffComparison(); });
+
+        pickRow.Add(this.diffSrcSelect);
+        pickRow.Add(arrowLbl);
+        pickRow.Add(this.diffDstSelect);
+        pickRow.Add(btnCompare);
+        body.Add(pickRow);
+
+        this.diffResultArea = new TextArea("点击「立即对比」生成结构差异报告与同步 DDL...");
+        this.diffResultArea!.AddClass("db-editor");
+        this.diffResultArea!.InlineStyle("min-height: 260px;");
+        body.Add(this.diffResultArea);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnCopy = new Button("复制同步 DDL").Secondary();
+        btnCopy.Click.Add(() => {
+            if (this.lastGeneratedDiffSql.Length > 0) {
+                NativeClipboard.SetText(this.lastGeneratedDiffSql);
+                Toast.Show(this.app, "已复制同步 DDL 到剪贴板");
+            }
+        });
+        Button btnToQuery = new Button("在查询页打开 DDL").Primary();
+        btnToQuery.Click.Add(() => {
+            if (this.lastGeneratedDiffSql.Length == 0) {
+                Toast.Show(this.app, "请先执行表结构对比");
+                return;
+            }
+            string sqlSnap = this.lastGeneratedDiffSql;
+            string dstCid = this.lastDiffTargetConnId;
+            this.CloseActiveModal();
+            if (dstCid.Length > 0 && this.sessionMgr.IsConnected(dstCid)) {
+                this.ActivateConnectionSilent(dstCid);
+            }
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(sqlSnap);
+            Toast.Show(this.app, "已将同步 DDL 载入新查询页签（请审阅后按需执行）");
+        });
+        Button btnClose = new Button("关闭").Ghost();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnCopy);
+        footer.Add(btnToQuery);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        this.RunSchemaDiffComparison();
+    }
+
+    void RunSchemaDiffComparison() {
+        if (this.diffSrcSelect == null || this.diffDstSelect == null || this.diffResultArea == null) { return; }
+        int si = this.diffSrcSelect!.SelectedIndex;
+        int di = this.diffDstSelect!.SelectedIndex;
+        if (si < 0 || si >= this.diffOptions.Count || di < 0 || di >= this.diffOptions.Count) { return; }
+
+        DiffTableOption srcOpt = this.diffOptions[si];
+        DiffTableOption dstOpt = this.diffOptions[di];
+        DbSession? srcSess = this.sessionMgr.GetById(srcOpt.connId);
+        DbSession? dstSess = this.sessionMgr.GetById(dstOpt.connId);
+        if (srcSess == null || dstSess == null || srcSess.catalog == null || dstSess.catalog == null) { return; }
+
+        TableMeta? srcMeta = srcSess.catalog.FindObjectInDb(srcOpt.dbName, srcOpt.tableName);
+        TableMeta? dstMeta = dstSess.catalog.FindObjectInDb(dstOpt.dbName, dstOpt.tableName);
+        if (srcMeta == null || dstMeta == null) { return; }
+
+        this.diffResultArea!.SetText("正在加载两表完整字段与索引元数据并进行比对...");
+        this.app!.RequestRedraw();
+
+        SchemaDiffReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            if (!srcMeta!.detailLoaded) { SchemaIntrospector.LoadTableDetailSync(srcSess, srcMeta!); }
+            if (!dstMeta!.detailLoaded) { SchemaIntrospector.LoadTableDetailSync(dstSess, dstMeta!); }
+            rep = SchemaDiffer.Compare(srcMeta!, srcOpt.label, dstMeta!, dstOpt.label, dstSess.ProviderId());
+        }, (Exception? ex) => {
+            if (this.diffResultArea == null) { return; }
+            if (ex != null || rep == null) {
+                this.diffResultArea!.SetText("对比失败: " + (ex != null ? ex.Message : "未知错误"));
+            } else {
+                this.lastGeneratedDiffSql = rep!.syncSql;
+                this.lastDiffTargetConnId = dstOpt.connId;
+                this.diffResultArea!.SetText(rep!.FormatSummaryText() + "\n\n" + rep!.syncSql);
+                this.SetStatus("表结构对比完成：发现 " + Convert.ToString(rep!.items.Count) + " 项差异");
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    // ---- 2. 表结构一键生成多语言实体代码 ----
+
+    public void OpenEntityCodeGenModal(string connId, string dbName, string tableName) {
+        DbSession? sess = connId.Length > 0 ? this.sessionMgr.GetById(connId) : this.ActiveSession();
+        string tbl = tableName.Length > 0 ? tableName : this.activeTableName;
+        if (sess == null || !sess.IsConnected() || sess.catalog == null || tbl.Length == 0) {
+            Toast.Show(this.app, "请先选择一张数据表");
+            return;
+        }
+        TableMeta? meta = sess.catalog.FindObjectInDb(dbName, tbl);
+        if (meta == null) {
+            Toast.Show(this.app, "未找到表「" + tbl + "」的元数据");
+            return;
+        }
+        this.codeGenTargetMeta = meta;
+
+        Modal m = new Modal("生成强类型实体代码 · " + tbl);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        Flex langBar = Flex.Row().AlignCenter();
+        langBar.AddClass("db-subbar");
+        for (int lg = 0; lg <= 4; lg = lg + 1) {
+            int capLang = lg;
+            Button b = new Button(EntityCodeGenerator.LangLabel(lg)).Secondary().Small();
+            b.Click.Add(() => {
+                if (this.codeGenTargetMeta != null && this.codeGenArea != null) {
+                    this.codeGenArea!.SetText(EntityCodeGenerator.Generate(this.codeGenTargetMeta!, capLang));
+                    if (this.app != null) { this.app!.RequestRedraw(); }
+                }
+            });
+            langBar.Add(b);
+        }
+        body.Add(langBar);
+
+        this.codeGenArea = new TextArea("正在加载表字段结构...");
+        this.codeGenArea!.AddClass("db-editor");
+        this.codeGenArea!.InlineStyle("min-height: 260px;");
+        body.Add(this.codeGenArea);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnCopy = new Button("复制代码").Primary();
+        btnCopy.Click.Add(() => {
+            if (this.codeGenArea != null) {
+                NativeClipboard.SetText(this.codeGenArea!.GetText());
+                Toast.Show(this.app, "已复制实体代码到剪贴板");
+            }
+        });
+        Button btnClose = new Button("关闭").Ghost();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnCopy);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        TableMeta metaSnap = meta!;
+        this.workQueue.Submit(this.app!, () => {
+            if (!metaSnap.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, metaSnap);
+            }
+        }, (Exception? ex) => {
+            if (this.codeGenArea != null) {
+                this.codeGenArea!.SetText(ex == null
+                    ? EntityCodeGenerator.Generate(metaSnap, EntityCodeGenerator.LangZan)
+                    : ("加载结构失败: " + ex.Message));
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    // ---- 3. 按列分组分布透视（Top-50 值与占比 + 一键跑全表 GROUP BY） ----
+
+    void ShowColumnPivotModal(DbResult res, List<int>? rowIndices, int colIdx, bool isBrowseGrid) {
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return; }
+        DbResultRowSource? src = isBrowseGrid ? this.browseRowSource : null;
+        ColumnPivotReport rep = ColumnPivotReport.Compute(res, rowIndices, colIdx, src);
+
+        Modal m = new Modal("列值分组分布 (Top-50) · " + rep.colName);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+
+        TextArea ta = new TextArea("");
+        ta.AddClass("db-editor");
+        ta.InlineStyle("min-height: 240px;");
+        ta.SetText(rep.FormatDisplayText());
+        body.Add(ta);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        string tsvSnap = rep.FormatTsv();
+        Button btnCopyTsv = new Button("复制分布 TSV").Secondary();
+        btnCopyTsv.Click.Add(() => {
+            NativeClipboard.SetText(tsvSnap);
+            Toast.Show(this.app, "已复制列值分布表 (TSV)");
+        });
+        footer.Add(btnCopyTsv);
+
+        if (isBrowseGrid && this.activeTableName.Length > 0) {
+            string colSnap = rep.colName;
+            Button btnFullGroup = new Button("在查询页跑全表 GROUP BY").Primary();
+            btnFullGroup.Click.Add(() => {
+                this.CloseActiveModal();
+                DbSession? s = this.ActiveSession();
+                if (s == null || !s.IsConnected()) { return; }
+                int prov = s.ProviderId();
+                TableMeta? tm = s.catalog != null ? s.catalog.FindObjectInDb(this.activeDbName, this.activeTableName) : null;
+                string tblRef = tm != null ? tm!.QualifiedSqlName() : this.activeTableName;
+                string qTbl = Dialect.QuoteIdentifier(prov, tblRef);
+                string qCol = Dialect.QuoteIdentifier(prov, colSnap);
+                string sql = "SELECT " + qCol + ", COUNT(*) AS row_count\nFROM " + qTbl
+                    + "\nGROUP BY " + qCol + "\nORDER BY row_count DESC\nLIMIT 100;";
+                this.ShowWorkspaceTab(2);
+                this.AddNewQueryTab(sql);
+                this.ExecuteEditorQuery(false);
+            });
+            footer.Add(btnFullGroup);
+        }
+
+        Button btnClose = new Button("关闭").Ghost();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    // ---- 4. 一键复制此列值为 SQL IN (...) 条件 ----
+
+    void CopyColumnAsSqlInClause(DbResult res, List<int>? rowIndices, int colIdx, bool isBrowseGrid) {
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return; }
+        DbSession? sess = this.ActiveSession();
+        int prov = sess != null ? sess.ProviderId() : DbProvider.SQLite;
+        DbResultRowSource? src = isBrowseGrid ? this.browseRowSource : null;
+        string clause = DataExporter.BuildSqlInClause(res, colIdx, rowIndices, src, prov);
+        if (clause.Length == 0) {
+            Toast.Show(this.app, "所选行此列均为 NULL，无法生成 IN 条件");
+            return;
+        }
+        NativeClipboard.SetText(clause);
+        Toast.Show(this.app, "已复制 SQL IN 条件到剪贴板");
+        this.SetStatus("已复制: " + BrowseTabModel.TruncateUtf8(clause, 72, "…"));
+    }
+}

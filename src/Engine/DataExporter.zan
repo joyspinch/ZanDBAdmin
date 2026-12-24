@@ -143,6 +143,66 @@ public class DataExporter {
         return sb.ToString();
     }
 
+    // 生成去重后的 SQL IN (...) 条件片段（自动识别全数值列不加引号，字符串安全转义单引号）。
+    public static string BuildSqlInClause(DbResult res, int colIdx, List<int>? rowIndices, DbResultRowSource? browseSrc, int providerId) {
+        if (res == null || colIdx < 0 || colIdx >= res.ColumnCount()) { return ""; }
+        int count = (rowIndices != null && rowIndices.Count > 0) ? rowIndices.Count : res.RowCount();
+        if (count <= 0) { return ""; }
+
+        List<string> uniqVals = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        bool allNumeric = true;
+        for (int i = 0; i < count; i = i + 1) {
+            int r = (rowIndices != null && rowIndices.Count > 0) ? rowIndices[i] : i;
+            if (r < 0 || r >= res.RowCount()) { continue; }
+            bool isN = browseSrc != null ? browseSrc.IsCellNull(r, colIdx) : res.IsNull(r, colIdx);
+            if (isN) { continue; }
+            string v = browseSrc != null ? browseSrc.RawValue(r, colIdx) : res.GetString(r, colIdx);
+            if (v == null) { continue; }
+            if (seen.Contains(v)) { continue; }
+            seen.Add(v);
+            uniqVals.Add(v);
+            if (!DataExporter.IsSingleNumericToken(v)) {
+                allNumeric = false;
+            }
+        }
+        if (uniqVals.Count == 0) { return ""; }
+
+        string qCol = Dialect.QuoteIdentifier(providerId, res.GetColumnName(colIdx));
+        StringBuilder sb = new StringBuilder();
+        sb.Append(qCol + " IN (");
+        for (int i = 0; i < uniqVals.Count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            if (allNumeric) {
+                sb.Append(uniqVals[i].Trim());
+            } else {
+                sb.Append(DataExporter.QuoteSqlLiteral(uniqVals[i]));
+            }
+        }
+        sb.Append(")");
+        return sb.ToString();
+    }
+
+    static bool IsSingleNumericToken(string raw) {
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s.Length == 0 || s.Length > 32) { return false; }
+        int i = ((s[0] & 255) == 45 || (s[0] & 255) == 43) ? 1 : 0;
+        if (i >= s.Length) { return false; }
+        bool dot = false;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                if (dot) { return false; }
+                dot = true;
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
     static string SanitizeInlineCell(string s) {
         if (s == null || s.Length == 0) { return ""; }
         return s.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");

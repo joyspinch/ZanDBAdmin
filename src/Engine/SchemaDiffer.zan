@@ -1,0 +1,216 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 表结构差异单条记录。
+[ThreadSafe]
+public class SchemaDiffItem {
+    public string kind = "";    // ADD_COL | DROP_COL | MOD_COL | ADD_IDX | DROP_IDX
+    public string name = "";
+    public string detail = "";
+
+    public SchemaDiffItem(string kind, string name, string detail) {
+        this.kind = kind != null ? kind : "";
+        this.name = name != null ? name : "";
+        this.detail = detail != null ? detail : "";
+    }
+}
+
+// 表结构对比结果与可执行同步 DDL 报告（目标表 <- 源表）。
+[ThreadSafe]
+public class SchemaDiffReport {
+    public string srcTitle = "";
+    public string dstTitle = "";
+    public List<SchemaDiffItem> items = new List<SchemaDiffItem>();
+    public string syncSql = "";
+    public int addColCount = 0;
+    public int modColCount = 0;
+    public int dropColCount = 0;
+    public int addIdxCount = 0;
+    public int dropIdxCount = 0;
+
+    public SchemaDiffReport() { }
+
+    public bool HasDifferences() {
+        return this.items.Count > 0;
+    }
+
+    public string FormatSummaryText() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("源表（基准）：" + this.srcTitle + "\n");
+        sb.Append("目标表（待同步）：" + this.dstTitle + "\n");
+        if (this.items.Count == 0) {
+            sb.Append("结论：两张表的字段与索引结构完全一致，无需同步。");
+            return sb.ToString();
+        }
+        sb.Append("差异汇总：新增列 " + Convert.ToString(this.addColCount)
+            + " · 变更列 " + Convert.ToString(this.modColCount)
+            + " · 目标多余列 " + Convert.ToString(this.dropColCount)
+            + " · 新增索引 " + Convert.ToString(this.addIdxCount)
+            + " · 目标多余索引 " + Convert.ToString(this.dropIdxCount) + "\n\n");
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            SchemaDiffItem it = this.items[i];
+            string tag = "[变更]";
+            if (it.kind == "ADD_COL") { tag = "[+ 新增列]"; }
+            else if (it.kind == "DROP_COL") { tag = "[- 多余列]"; }
+            else if (it.kind == "MOD_COL") { tag = "[~ 列差异]"; }
+            else if (it.kind == "ADD_IDX") { tag = "[+ 新增索引]"; }
+            else if (it.kind == "DROP_IDX") { tag = "[- 多余索引]"; }
+            sb.Append(tag + " " + it.name + " : " + it.detail + "\n");
+        }
+        return sb.ToString().Trim();
+    }
+}
+
+// 跨连接 / 跨引擎确定性表结构对比与同步 DDL 生成器（零 AI，破坏性 DROP 默认以注释呈现防误删）。
+public class SchemaDiffer {
+    static string NormalizeType(string raw) {
+        if (raw == null) { return ""; }
+        return raw.Trim().ToUpper();
+    }
+
+    static string NormalizeDefault(string raw) {
+        if (raw == null) { return ""; }
+        return raw.Trim();
+    }
+
+    static ColumnMeta? FindCol(List<ColumnMeta> list, string name) {
+        string low = name != null ? name.ToLower() : "";
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].name.ToLower() == low) { return list[i]; }
+        }
+        return null;
+    }
+
+    static IndexMeta? FindIdx(List<IndexMeta> list, string name) {
+        string low = name != null ? name.ToLower() : "";
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].name.ToLower() == low) { return list[i]; }
+        }
+        return null;
+    }
+
+    static bool IsAutoIndex(string name) {
+        if (name == null || name.Length == 0) { return true; }
+        string low = name.ToLower();
+        return low == "primary" || low.StartsWith("sqlite_autoindex_");
+    }
+
+    static string BuildColumnDefSql(int providerId, ColumnMeta c) {
+        string qCol = Dialect.QuoteIdentifier(providerId, c.name);
+        string dtype = c.dataType.Trim().Length > 0 ? c.dataType.Trim() : "TEXT";
+        StringBuilder sb = new StringBuilder();
+        sb.Append(qCol + " " + dtype);
+        if (!c.nullable) { sb.Append(" NOT NULL"); }
+        if (c.defaultValue != null && c.defaultValue.Trim().Length > 0) {
+            sb.Append(" DEFAULT " + c.defaultValue.Trim());
+        }
+        return sb.ToString();
+    }
+
+    public static SchemaDiffReport Compare(
+            TableMeta src, string srcLabel,
+            TableMeta dst, string dstLabel,
+            int dstProviderId) {
+        SchemaDiffReport rep = new SchemaDiffReport();
+        rep.srcTitle = srcLabel != null && srcLabel.Length > 0 ? srcLabel : (src != null ? src.name : "");
+        rep.dstTitle = dstLabel != null && dstLabel.Length > 0 ? dstLabel : (dst != null ? dst.name : "");
+        if (src == null || dst == null) { return rep; }
+
+        string dstSqlTbl = dst.QualifiedSqlName();
+        string qDstTbl = Dialect.QuoteIdentifier(dstProviderId, dstSqlTbl);
+        StringBuilder ddl = new StringBuilder();
+        ddl.Append("-- 表结构同步 DDL（目标表 <- 源表）\n");
+        ddl.Append("-- 源表: " + rep.srcTitle + "\n");
+        ddl.Append("-- 目标: " + rep.dstTitle + "\n\n");
+
+        // 1. 源表有而目标表缺失的列，或类型/可空/默认值不同的列
+        for (int i = 0; i < src.columns.Count; i = i + 1) {
+            ColumnMeta sc = src.columns[i];
+            ColumnMeta? dc = SchemaDiffer.FindCol(dst.columns, sc.name);
+            if (dc == null) {
+                rep.addColCount = rep.addColCount + 1;
+                string info = sc.dataType + (sc.nullable ? " NULL" : " NOT NULL")
+                    + (sc.defaultValue.Length > 0 ? (" DEFAULT " + sc.defaultValue) : "");
+                rep.items.Add(new SchemaDiffItem("ADD_COL", sc.name, info));
+                ddl.Append("ALTER TABLE " + qDstTbl + " ADD COLUMN " + SchemaDiffer.BuildColumnDefSql(dstProviderId, sc) + ";\n");
+            } else {
+                string sType = SchemaDiffer.NormalizeType(sc.dataType);
+                string dType = SchemaDiffer.NormalizeType(dc!.dataType);
+                string sDef = SchemaDiffer.NormalizeDefault(sc.defaultValue);
+                string dDef = SchemaDiffer.NormalizeDefault(dc!.defaultValue);
+                if (sType != dType || sc.nullable != dc!.nullable || sDef != dDef) {
+                    rep.modColCount = rep.modColCount + 1;
+                    string dDesc = dType + (dc!.nullable ? " NULL" : " NOT NULL") + (dDef.Length > 0 ? (" DEF=" + dDef) : "");
+                    string sDesc = sType + (sc.nullable ? " NULL" : " NOT NULL") + (sDef.Length > 0 ? (" DEF=" + sDef) : "");
+                    rep.items.Add(new SchemaDiffItem("MOD_COL", sc.name, dDesc + " -> " + sDesc));
+                    if (dstProviderId == DbProvider.MySQL || dstProviderId == DbProvider.MariaDB) {
+                        ddl.Append("ALTER TABLE " + qDstTbl + " MODIFY COLUMN " + SchemaDiffer.BuildColumnDefSql(dstProviderId, sc) + ";\n");
+                    } else if (dstProviderId == DbProvider.PostgreSQL) {
+                        string qCol = Dialect.QuoteIdentifier(dstProviderId, sc.name);
+                        if (sType != dType) {
+                            ddl.Append("ALTER TABLE " + qDstTbl + " ALTER COLUMN " + qCol + " TYPE " + sc.dataType + ";\n");
+                        }
+                        if (sc.nullable != dc!.nullable) {
+                            ddl.Append("ALTER TABLE " + qDstTbl + " ALTER COLUMN " + qCol + (sc.nullable ? " DROP NOT NULL;\n" : " SET NOT NULL;\n"));
+                        }
+                        if (sDef != dDef) {
+                            ddl.Append("ALTER TABLE " + qDstTbl + " ALTER COLUMN " + qCol
+                                + (sDef.Length > 0 ? (" SET DEFAULT " + sDef + ";\n") : " DROP DEFAULT;\n"));
+                        }
+                    } else if (dstProviderId == DbProvider.SqlServer) {
+                        ddl.Append("ALTER TABLE " + qDstTbl + " ALTER COLUMN " + SchemaDiffer.BuildColumnDefSql(dstProviderId, sc) + ";\n");
+                    } else {
+                        ddl.Append("-- [需人工核对] 列 " + sc.name + " 差异 (" + dDesc + " -> " + sDesc + ")，当前方言不支持直接 ALTER COLUMN\n");
+                    }
+                }
+            }
+        }
+
+        // 2. 目标表多出的列（仅以注释提示，防止误删生产数据）
+        for (int i = 0; i < dst.columns.Count; i = i + 1) {
+            ColumnMeta dc = dst.columns[i];
+            if (SchemaDiffer.FindCol(src.columns, dc.name) == null) {
+                rep.dropColCount = rep.dropColCount + 1;
+                rep.items.Add(new SchemaDiffItem("DROP_COL", dc.name, "仅目标表存在 (" + dc.dataType + ")"));
+                string qCol = Dialect.QuoteIdentifier(dstProviderId, dc.name);
+                ddl.Append("-- [安全保护已注释] 如确认移除目标多余列，请取消注释后执行：\n");
+                ddl.Append("-- ALTER TABLE " + qDstTbl + " DROP COLUMN " + qCol + ";\n");
+            }
+        }
+
+        // 3. 索引对比
+        for (int i = 0; i < src.indexes.Count; i = i + 1) {
+            IndexMeta si = src.indexes[i];
+            if (SchemaDiffer.IsAutoIndex(si.name)) { continue; }
+            if (SchemaDiffer.FindIdx(dst.indexes, si.name) == null) {
+                rep.addIdxCount = rep.addIdxCount + 1;
+                rep.items.Add(new SchemaDiffItem("ADD_IDX", si.name, (si.unique ? "UNIQUE " : "INDEX ") + "(" + si.columns + ")"));
+                if (si.columns.Trim().Length > 0) {
+                    string uniqKw = si.unique ? "UNIQUE " : "";
+                    string qIdx = Dialect.QuoteIdentifier(dstProviderId, si.name);
+                    ddl.Append("CREATE " + uniqKw + "INDEX " + qIdx + " ON " + qDstTbl + " (" + si.columns + ");\n");
+                }
+            }
+        }
+        for (int i = 0; i < dst.indexes.Count; i = i + 1) {
+            IndexMeta di = dst.indexes[i];
+            if (SchemaDiffer.IsAutoIndex(di.name)) { continue; }
+            if (SchemaDiffer.FindIdx(src.indexes, di.name) == null) {
+                rep.dropIdxCount = rep.dropIdxCount + 1;
+                rep.items.Add(new SchemaDiffItem("DROP_IDX", di.name, "仅目标表存在 (" + di.columns + ")"));
+                ddl.Append("-- [安全保护已注释] " + TableDdlBuilder.BuildDropIndex(dstProviderId, dstSqlTbl, di.name) + ";\n");
+            }
+        }
+
+        if (rep.items.Count == 0) {
+            ddl.Append("-- 两表结构一致，无待执行 DDL。\n");
+        }
+        rep.syncSql = ddl.ToString();
+        return rep;
+    }
+}

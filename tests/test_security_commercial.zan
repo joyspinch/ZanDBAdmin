@@ -404,6 +404,54 @@ public class DbAdminSecurityCommercialTest {
             && rep.sumVal > 41.49 && rep.sumVal < 41.51 && rep.minVal > 10.49 && rep.maxVal > 20.49,
             "ColumnStatsReport.Compute calculates exact row/null/distinct/numeric aggregates");
 
+        // 6. SchemaDiffer, EntityCodeGenerator, ColumnPivotReport & DataExporter.BuildSqlInClause
+        TableMeta diffSrc = new TableMeta("orders", "TABLE");
+        diffSrc.columns.Add(new ColumnMeta("id", "BIGINT", false, true, "", ""));
+        diffSrc.columns.Add(new ColumnMeta("status", "VARCHAR(32)", false, false, "'pending'", ""));
+        diffSrc.columns.Add(new ColumnMeta("total_cents", "INT", false, false, "0", ""));
+        diffSrc.indexes.Add(new IndexMeta("idx_orders_status", false, "status", ""));
+
+        TableMeta diffDst = new TableMeta("orders", "TABLE");
+        diffDst.columns.Add(new ColumnMeta("id", "BIGINT", false, true, "", ""));
+        diffDst.columns.Add(new ColumnMeta("status", "VARCHAR(16)", true, false, "", ""));
+        diffDst.columns.Add(new ColumnMeta("legacy_flag", "INT", true, false, "", ""));
+
+        SchemaDiffReport dRep = SchemaDiffer.Compare(diffSrc, "dev.orders", diffDst, "prod.orders", Zan.Data.Orm.DbProvider.MySQL);
+        Check(dRep.addColCount == 1 && dRep.modColCount == 1 && dRep.dropColCount == 1 && dRep.addIdxCount == 1
+            && dRep.syncSql.IndexOf("ADD COLUMN `total_cents`") >= 0
+            && dRep.syncSql.IndexOf("MODIFY COLUMN `status`") >= 0
+            && dRep.syncSql.IndexOf("-- ALTER TABLE `orders` DROP COLUMN `legacy_flag`") >= 0
+            && dRep.syncSql.IndexOf("CREATE INDEX `idx_orders_status`") >= 0,
+            "SchemaDiffer.Compare produces accurate diff counts & safe dialect sync DDL");
+
+        string zanCode = EntityCodeGenerator.Generate(diffSrc, EntityCodeGenerator.LangZan);
+        string tsCode = EntityCodeGenerator.Generate(diffSrc, EntityCodeGenerator.LangTypeScript);
+        string goCode = EntityCodeGenerator.Generate(diffSrc, EntityCodeGenerator.LangGo);
+        string csCode = EntityCodeGenerator.Generate(diffSrc, EntityCodeGenerator.LangCSharp);
+        string jsCode = EntityCodeGenerator.Generate(diffSrc, EntityCodeGenerator.LangJsonSchema);
+        Check(zanCode.IndexOf("public class Orders") >= 0 && zanCode.IndexOf("public long id = 0L;") >= 0
+            && tsCode.IndexOf("export interface Orders") >= 0
+            && goCode.IndexOf("type Orders struct") >= 0 && goCode.IndexOf("`json:\"total_cents\" db:\"total_cents\"`") >= 0
+            && csCode.IndexOf("public sealed class Orders") >= 0
+            && jsCode.IndexOf("\"title\": \"Orders\"") >= 0 && jsCode.IndexOf("\"required\":") >= 0,
+            "EntityCodeGenerator generates valid Zan/TS/Go/C#/JSON Schema");
+
+        ColumnPivotReport pRep = ColumnPivotReport.Compute(statRes, null, 1, statSrc);
+        Check(pRep.totalRows == 4 && pRep.distinctCount == 3 && pRep.buckets.Count == 3
+            && pRep.buckets[0].valueText == "10.5" && pRep.buckets[0].count == 2,
+            "ColumnPivotReport.Compute ranks top values with exact counts");
+
+        string inNum = DataExporter.BuildSqlInClause(statRes, 1, null, statSrc, Zan.Data.Orm.DbProvider.SQLite);
+        Check(inNum == "\"amount\" IN (10.5, 20.5)", "DataExporter.BuildSqlInClause deduplicates numeric values without quotes: " + inNum);
+        DbResult strRes = new DbResult();
+        strRes.SetColumnCount(1);
+        strRes.AddColumnName("tag");
+        strRes.AddRow(new List<string>{ "o'clock" });
+        strRes.AddRow(new List<string>{ "ok" });
+        strRes.AddRow(new List<string>{ "ok" });
+        string inStr = DataExporter.BuildSqlInClause(strRes, 0, null, null, Zan.Data.Orm.DbProvider.SQLite);
+        Check(inStr == "\"tag\" IN ('o''clock', 'ok')", "DataExporter.BuildSqlInClause quotes & escapes string values: " + inStr);
+
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));

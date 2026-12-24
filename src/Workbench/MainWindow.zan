@@ -811,6 +811,14 @@ public partial class MainWindow {
             List<int>? scope = targetSelRows.Count > 1 ? targetSelRows : null;
             this.ShowColumnStatsModal(res, scope, safeCol, true);
         }));
+        items.Add(TableContextMenuItem.Item("按此列分组分布 (Top 值与占比)...", "table", (s, ds, r, c) => {
+            List<int>? scope = targetSelRows.Count > 1 ? targetSelRows : null;
+            this.ShowColumnPivotModal(res, scope, safeCol, true);
+        }));
+        items.Add(TableContextMenuItem.Item("复制此列值为 SQL IN (...)", "terminal", (s, ds, r, c) => {
+            List<int>? scope = targetSelRows.Count > 0 ? targetSelRows : null;
+            this.CopyColumnAsSqlInClause(res, scope, safeCol, true);
+        }));
         items.Add(TableContextMenuItem.Item("按此格值筛选 (" + colName + ")", "filter", (s, ds, r, c) => {
             this.ApplyQuickCellFilter(colName, isNull ? "IS NULL" : "=", cellVal);
         }));
@@ -877,6 +885,12 @@ public partial class MainWindow {
         string cellVal = res.IsNull(row, safeCol) ? "NULL" : res.GetString(row, safeCol);
         items.Add(TableContextMenuItem.Item("统计此列「" + colName + "」(求和/均值/去重)...", "activity", (s, ds, r, c) => {
             this.ShowColumnStatsModal(res, null, safeCol, false);
+        }));
+        items.Add(TableContextMenuItem.Item("按此列分组分布 (Top 值与占比)...", "table", (s, ds, r, c) => {
+            this.ShowColumnPivotModal(res, null, safeCol, false);
+        }));
+        items.Add(TableContextMenuItem.Item("复制此列值为 SQL IN (...)", "terminal", (s, ds, r, c) => {
+            this.CopyColumnAsSqlInClause(res, null, safeCol, false);
         }));
         items.Add(TableContextMenuItem.Item("复制单元格值", "copy", (s, ds, r, c) => {
             NativeClipboard.SetText(cellVal);
