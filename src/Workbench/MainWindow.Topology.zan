@@ -85,6 +85,10 @@ public partial class MainWindow {
             this.SwitchContextToConnAndDb(connId, dbName);
             this.OpenMockDataGeneratorModal(tblName);
         });
+        cm.AddItem("表数据差异比对与同步 SQL...", () => {
+            this.SwitchContextToConnAndDb(connId, dbName);
+            this.OpenTableDataDiffModal(tblName);
+        });
     }
 
     // ---- 1. 外键关系拓扑 / Mermaid ER / 一键生成多表 JOIN ----

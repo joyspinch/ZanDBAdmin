@@ -1,0 +1,357 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow SQL 执行计划可视化分析（EXPLAIN + 索引建议）与两表数据差异比对同步弹窗（100% 确定性，零 AI）。
+public partial class MainWindow {
+    Input? expSqlInput = null;
+    Label? expStatusLabel = null;
+    Panel? expGridHost = null;
+    TextArea? expAdviceArea = null;
+
+    SelectBox? ddiffSrcSel = null;
+    SelectBox? ddiffDstSel = null;
+    Checkbox? ddiffDelCheck = null;
+    Label? ddiffStatusLabel = null;
+    Panel? ddiffGridHost = null;
+    TextArea? ddiffSqlArea = null;
+    List<string> ddiffTableNames = new List<string>();
+
+    // ---- 1. SQL 执行计划分析与索引优化建议 (EXPLAIN) ----
+
+    public void OpenExplainAnalyzerModal(string initialSql) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        string seedSql = initialSql != null ? initialSql.Trim() : "";
+        if (seedSql.Length == 0 && this.sqlEditor != null) {
+            string edText = this.sqlEditor!.GetText();
+            if (edText.Trim().Length > 0) {
+                string atCur = SqlFormatter.ExtractStatementAtCursor(edText, this.sqlEditor!.cursorPos);
+                seedSql = atCur.Trim().Length > 0 ? atCur.Trim() : edText.Trim();
+            }
+        }
+        if (seedSql.Length == 0 && this.activeTableName.Length > 0) {
+            seedSql = "SELECT * FROM " + Dialect.QuoteIdentifier(sess.ProviderId(), this.activeTableName) + " LIMIT 50";
+        }
+
+        Modal m = new Modal("SQL 执行计划分析与索引建议 (EXPLAIN)");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        Flex bar = Flex.Row().AlignCenter();
+        bar.AddClass("db-bar");
+        Input inp = new Input("输入要分析的 SELECT / WITH 查询语句...");
+        inp.SetText(seedSql);
+        inp.Grow();
+        this.expSqlInput = inp;
+        Button btnRun = new Button("分析执行计划").Primary().Small();
+        btnRun.Click.Add(() => { this.RunExplainAnalysisInModal(); });
+        bar.Add(inp);
+        bar.Add(btnRun);
+        body.Add(bar);
+
+        this.expStatusLabel = new Label("点击“分析执行计划”运行只读 EXPLAIN（不执行写操作）...");
+        this.expStatusLabel!.AddClass("db-subtle");
+        body.Add(this.expStatusLabel);
+
+        this.expGridHost = Panel.Column();
+        this.expGridHost!.AddClass("db-grid-host");
+        this.expGridHost!.InlineStyle("min-height: 150px; max-height: 200px;");
+        body.Add(this.expGridHost);
+
+        TextArea adv = new TextArea("等待执行计划分析...");
+        adv.InlineStyle("min-height: 140px;");
+        this.expAdviceArea = adv;
+        body.Add(adv);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+        Button btnCopy = new Button("复制分析与索引 DDL").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.expAdviceArea != null ? this.expAdviceArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制执行计划建议与索引 DDL");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开 DDL").Primary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.expAdviceArea != null ? this.expAdviceArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        leftActs.Add(btnCopy);
+        leftActs.Add(btnOpenTab);
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        if (seedSql.Length > 0) {
+            this.RunExplainAnalysisInModal();
+        }
+    }
+
+    void RunExplainAnalysisInModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || this.expSqlInput == null) { return; }
+        string qSql = this.expSqlInput!.GetText().Trim();
+        if (this.expStatusLabel != null) { this.expStatusLabel!.Text = "正在后台执行 EXPLAIN 分析..."; }
+
+        DbSession sessSnap = sess;
+        ExplainAnalysisReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = ExplainAnalyzer.AnalyzeSync(sessSnap, qSql);
+        }, (Exception? ex) => {
+            if (this.expStatusLabel == null || this.expAdviceArea == null || this.expGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.expStatusLabel!.Text = "执行计划分析失败: " + (ex != null ? ex.Message : "未知错误");
+            } else if (!rep!.ok) {
+                this.expStatusLabel!.Text = rep!.error;
+                this.expAdviceArea!.SetText(rep!.error);
+            } else {
+                this.expStatusLabel!.Text = "步骤数: " + Convert.ToString(rep!.stepCount)
+                    + " · 告警: " + Convert.ToString(rep!.warningCount)
+                    + (rep!.hasFullScan ? " · 存在全表扫描" : " · 无全表扫描")
+                    + (rep!.usesIndex ? " · 已命中索引" : "")
+                    + (rep!.hasTempSort ? " · 存在临时排序" : "");
+                this.MountExplainResultGrid(rep!.rawResult);
+                this.expAdviceArea!.SetText(ExplainAnalyzer.FormatReportSummary(rep!));
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountExplainResultGrid(DbResult? res) {
+        if (this.expGridHost == null) { return; }
+        this.ClearHost(this.expGridHost!);
+        if (res == null || res.RowCount() == 0) {
+            Empty emp = new Empty("EXPLAIN 未返回计划行");
+            emp.WithIcon("terminal");
+            this.expGridHost!.Add(emp);
+            return;
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res!, false);
+        DbResultRowSource src = new DbResultRowSource(res!);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.expGridHost!.Add(grid);
+    }
+
+    // ---- 2. 两表数据级差异比对与同步 SQL 生成 ----
+
+    public void OpenTableDataDiffModal(string initialSrcTable) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        this.ddiffTableNames.Clear();
+        for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+            TableMeta tm = sess.catalog.tables[i];
+            if (!tm.IsView() && !tm.IsRedisDb() && tm.sqlSchema != "VECTOR") {
+                this.ddiffTableNames.Add(tm.name);
+            }
+        }
+        if (this.ddiffTableNames.Count < 2) {
+            Toast.Show(this.app, "当前库至少需要 2 张数据表才能进行表间数据比对");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("两表数据差异比对与同步 SQL（主键对齐）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        Flex ctrlBar = Flex.Row().Between().AlignCenter();
+        ctrlBar.AddClass("db-bar");
+        Flex pickers = Flex.Row().AlignCenter();
+        pickers.AddClass("db-subbar");
+
+        StringBuilder optSb = new StringBuilder();
+        int srcIdx = 0;
+        for (int i = 0; i < this.ddiffTableNames.Count; i = i + 1) {
+            if (i > 0) { optSb.Append("|"); }
+            optSb.Append(this.ddiffTableNames[i]);
+            if (initialSrcTable != null && this.ddiffTableNames[i] == initialSrcTable) { srcIdx = i; }
+        }
+        int dstIdx = srcIdx == 0 ? 1 : 0;
+        string optJoined = optSb.ToString();
+
+        SelectBox sSel = new SelectBox(optJoined);
+        sSel.SetIndex(srcIdx);
+        this.ddiffSrcSel = sSel;
+        Label arrow = new Label("-> 目标表:");
+        arrow.AddClass("db-subtle");
+        SelectBox dSel = new SelectBox(optJoined);
+        dSel.SetIndex(dstIdx);
+        this.ddiffDstSel = dSel;
+        Checkbox chkDel = new Checkbox("取消注释 DELETE");
+        this.ddiffDelCheck = chkDel;
+        Button btnDiff = new Button("开始比对").Primary().Small();
+        btnDiff.Click.Add(() => { this.RunTableDataDiffInModal(); });
+
+        pickers.Add(new Label("源表:"));
+        pickers.Add(sSel);
+        pickers.Add(arrow);
+        pickers.Add(dSel);
+        ctrlBar.Add(pickers);
+        Flex rActs = Flex.Row().AlignCenter();
+        rActs.AddClass("db-subbar");
+        rActs.Add(chkDel);
+        rActs.Add(btnDiff);
+        ctrlBar.Add(rActs);
+        body.Add(ctrlBar);
+
+        this.ddiffStatusLabel = new Label("选择源表与目标表后点击“开始比对”（每表最多抽样比对 500 行）");
+        this.ddiffStatusLabel!.AddClass("db-subtle");
+        body.Add(this.ddiffStatusLabel);
+
+        this.ddiffGridHost = Panel.Column();
+        this.ddiffGridHost!.AddClass("db-grid-host");
+        this.ddiffGridHost!.InlineStyle("min-height: 150px; max-height: 200px;");
+        body.Add(this.ddiffGridHost);
+
+        TextArea ta = new TextArea("等待比对结果...");
+        ta.InlineStyle("min-height: 150px;");
+        this.ddiffSqlArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftBtns = Flex.Row().AlignCenter();
+        leftBtns.AddClass("db-subbar");
+        Button btnCopy = new Button("复制同步 SQL").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.ddiffSqlArea != null ? this.ddiffSqlArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制数据同步 SQL 到剪贴板");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Primary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.ddiffSqlArea != null ? this.ddiffSqlArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        leftBtns.Add(btnCopy);
+        leftBtns.Add(btnOpenTab);
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftBtns);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+    }
+
+    void RunTableDataDiffInModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || this.ddiffSrcSel == null || this.ddiffDstSel == null) { return; }
+        int si = this.ddiffSrcSel!.SelectedIndex;
+        int di = this.ddiffDstSel!.SelectedIndex;
+        if (si < 0 || si >= this.ddiffTableNames.Count || di < 0 || di >= this.ddiffTableNames.Count) { return; }
+        string srcTbl = this.ddiffTableNames[si];
+        string dstTbl = this.ddiffTableNames[di];
+        bool incDel = this.ddiffDelCheck != null && this.ddiffDelCheck!.Checked.Get();
+
+        if (this.ddiffStatusLabel != null) { this.ddiffStatusLabel!.Text = "正在后台比对「" + srcTbl + "」与「" + dstTbl + "」的数据..."; }
+        DbSession sessSnap = sess;
+        TableDataDiffReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = TableDataDiffer.CompareTablesSync(sessSnap, srcTbl, sessSnap, dstTbl, 500, incDel);
+        }, (Exception? ex) => {
+            if (this.ddiffStatusLabel == null || this.ddiffSqlArea == null || this.ddiffGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.ddiffStatusLabel!.Text = "数据比对失败: " + (ex != null ? ex.Message : "未知错误");
+            } else if (!rep!.ok) {
+                this.ddiffStatusLabel!.Text = rep!.error;
+                this.ddiffSqlArea!.SetText(rep!.error);
+            } else {
+                this.ddiffStatusLabel!.Text = "对齐键: " + rep!.pkColumn
+                    + " · 仅源表(INSERT): " + Convert.ToString(rep!.onlyInSrcCount)
+                    + " · 变更(UPDATE): " + Convert.ToString(rep!.modifiedCount)
+                    + " · 仅目标表(DELETE): " + Convert.ToString(rep!.onlyInDstCount)
+                    + " · 一致: " + Convert.ToString(rep!.identicalCount);
+                this.MountTableDataDiffGrid(rep!);
+                this.ddiffSqlArea!.SetText(rep!.syncSql);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountTableDataDiffGrid(TableDataDiffReport rep) {
+        if (this.ddiffGridHost == null) { return; }
+        this.ClearHost(this.ddiffGridHost!);
+        if (rep.items.Count == 0) {
+            Empty emp = new Empty("两表抽样数据完全一致（0 项差异）");
+            emp.WithIcon("check");
+            this.ddiffGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(3);
+        res.AddColumnName("差异类型");
+        res.AddColumnName("对齐键");
+        res.AddColumnName("差异详情");
+        for (int i = 0; i < rep.items.Count; i = i + 1) {
+            DataDiffRowItem it = rep.items[i];
+            res.AddRow(new List<string>{ it.kind, it.pkDisplay, it.diffSummary });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.ddiffGridHost!.Add(grid);
+    }
+}

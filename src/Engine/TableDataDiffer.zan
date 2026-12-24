@@ -1,0 +1,237 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 单行数据差异项。
+[ThreadSafe]
+public class DataDiffRowItem {
+    public string kind = ""; // "ONLY_IN_SRC" | "ONLY_IN_DST" | "MODIFIED"
+    public string pkDisplay = "";
+    public string diffSummary = "";
+    public string syncSql = "";
+
+    public DataDiffRowItem(string kind, string pkDisplay, string diffSummary, string syncSql) {
+        this.kind = kind;
+        this.pkDisplay = pkDisplay;
+        this.diffSummary = diffSummary;
+        this.syncSql = syncSql;
+    }
+}
+
+// 两表数据级差异比对与同步 DML 报告（100% 确定性主键对齐，零 AI）。
+[ThreadSafe]
+public class TableDataDiffReport {
+    public bool ok = false;
+    public string error = "";
+    public string srcLabel = "";
+    public string dstLabel = "";
+    public string pkColumn = "";
+    public int srcRowCount = 0;
+    public int dstRowCount = 0;
+    public int onlyInSrcCount = 0;
+    public int onlyInDstCount = 0;
+    public int modifiedCount = 0;
+    public int identicalCount = 0;
+    public List<DataDiffRowItem> items = new List<DataDiffRowItem>();
+    public string syncSql = "";
+
+    public TableDataDiffReport() { }
+}
+
+public class TableDataDiffer {
+    static string FormatSqlLiteral(DbResult res, int row, int col) {
+        if (res.IsNull(row, col)) { return "NULL"; }
+        string v = res.GetString(row, col);
+        if (v.Length > 0 && TableDataDiffer.LooksStrictNumber(v)) {
+            return v;
+        }
+        return "'" + v.Replace("'", "''") + "'";
+    }
+
+    static bool LooksStrictNumber(string s) {
+        if (s == null || s.Length == 0 || s.Length > 20) { return false; }
+        int start = 0;
+        if ((s[0] & 255) == 45) {
+            if (s.Length == 1) { return false; }
+            start = 1;
+        }
+        if (s.Length - start > 1 && (s[start] & 255) == 48 && (s[start + 1] & 255) != 46) { return false; }
+        int dots = 0;
+        for (int i = start; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 46) {
+                dots = dots + 1;
+                if (dots > 1 || i == start || i == s.Length - 1) { return false; }
+            } else if (c < 48 || c > 57) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static string ResolvePkColumn(DbSession sess, string tableName, DbResult res) {
+        if (sess != null && sess.catalog != null) {
+            for (int i = 0; i < sess.catalog.tables.Count; i = i + 1) {
+                TableMeta tm = sess.catalog.tables[i];
+                if (tm.name == tableName) {
+                    if (!tm.detailLoaded) { SchemaIntrospector.LoadTableDetailSync(sess, tm); }
+                    List<string> pks = tm.PrimaryKeyColumns();
+                    if (pks.Count > 0) { return pks[0]; }
+                    break;
+                }
+            }
+        }
+        return res.ColumnCount() > 0 ? res.GetColumnName(0) : "";
+    }
+
+    static int FindColIndex(DbResult res, string colName) {
+        string low = colName.ToLower();
+        for (int c = 0; c < res.ColumnCount(); c = c + 1) {
+            if (res.GetColumnName(c).ToLower() == low) { return c; }
+        }
+        return -1;
+    }
+
+    public static TableDataDiffReport CompareTablesSync(
+        DbSession srcSess, string srcTable,
+        DbSession dstSess, string dstTable,
+        int maxRows, bool includeDeletes)
+    {
+        TableDataDiffReport rep = new TableDataDiffReport();
+        rep.srcLabel = srcTable;
+        rep.dstLabel = dstTable;
+        if (srcSess == null || !srcSess.IsConnected() || dstSess == null || !dstSess.IsConnected()) {
+            rep.error = "源连接或目标连接尚未打开";
+            return rep;
+        }
+        if (srcTable == null || srcTable.Trim().Length == 0 || dstTable == null || dstTable.Trim().Length == 0) {
+            rep.error = "请指定源表与目标表名称";
+            return rep;
+        }
+        int cap = maxRows > 0 ? (maxRows > 2000 ? 2000 : maxRows) : 500;
+        int srcProv = srcSess.ProviderId();
+        int dstProv = dstSess.ProviderId();
+
+        string qSrc = Dialect.QuoteIdentifier(srcProv, srcTable.Trim());
+        string qDst = Dialect.QuoteIdentifier(dstProv, dstTable.Trim());
+        QueryOutcome outSrc = srcSess.RunCommandSync("SELECT * FROM " + qSrc + " LIMIT " + Convert.ToString(cap));
+        if (!outSrc.ok || outSrc.result == null) {
+            rep.error = "读取源表失败: " + outSrc.error;
+            return rep;
+        }
+        QueryOutcome outDst = dstSess.RunCommandSync("SELECT * FROM " + qDst + " LIMIT " + Convert.ToString(cap));
+        if (!outDst.ok || outDst.result == null) {
+            rep.error = "读取目标表失败: " + outDst.error;
+            return rep;
+        }
+
+        DbResult rSrc = outSrc.result!;
+        DbResult rDst = outDst.result!;
+        rep.srcRowCount = rSrc.RowCount();
+        rep.dstRowCount = rDst.RowCount();
+
+        string pkCol = TableDataDiffer.ResolvePkColumn(srcSess, srcTable.Trim(), rSrc);
+        int srcPkIdx = TableDataDiffer.FindColIndex(rSrc, pkCol);
+        int dstPkIdx = TableDataDiffer.FindColIndex(rDst, pkCol);
+        if (srcPkIdx < 0 || dstPkIdx < 0) {
+            rep.error = "源表与目标表缺少同名对齐键列: " + pkCol;
+            return rep;
+        }
+        rep.pkColumn = pkCol;
+
+        // 收集同名公共列（按源表顺序）
+        List<string> commonCols = new List<string>();
+        List<int> srcColIdx = new List<int>();
+        List<int> dstColIdx = new List<int>();
+        for (int c = 0; c < rSrc.ColumnCount(); c = c + 1) {
+            string cn = rSrc.GetColumnName(c);
+            int dIdx = TableDataDiffer.FindColIndex(rDst, cn);
+            if (dIdx >= 0) {
+                commonCols.Add(cn);
+                srcColIdx.Add(c);
+                dstColIdx.Add(dIdx);
+            }
+        }
+
+        Dictionary<string, int> dstByPk = new Dictionary<string, int>();
+        for (int r = 0; r < rDst.RowCount(); r = r + 1) {
+            string k = rDst.IsNull(r, dstPkIdx) ? "<NULL>" : rDst.GetString(r, dstPkIdx);
+            if (!dstByPk.ContainsKey(k)) { dstByPk[k] = r; }
+        }
+        Dictionary<string, bool> matchedDst = new Dictionary<string, bool>();
+
+        StringBuilder sqlSb = new StringBuilder();
+        sqlSb.Append("-- 数据差异同步脚本: " + srcTable + " -> " + dstTable + " (对齐键: " + pkCol + ")\n");
+        string qPkDst = Dialect.QuoteIdentifier(dstProv, pkCol);
+
+        for (int r = 0; r < rSrc.RowCount(); r = r + 1) {
+            string k = rSrc.IsNull(r, srcPkIdx) ? "<NULL>" : rSrc.GetString(r, srcPkIdx);
+            if (!dstByPk.ContainsKey(k)) {
+                // 仅源表存在 -> INSERT
+                StringBuilder cNames = new StringBuilder();
+                StringBuilder cVals = new StringBuilder();
+                for (int ci = 0; ci < commonCols.Count; ci = ci + 1) {
+                    if (ci > 0) { cNames.Append(", "); cVals.Append(", "); }
+                    cNames.Append(Dialect.QuoteIdentifier(dstProv, commonCols[ci]));
+                    cVals.Append(TableDataDiffer.FormatSqlLiteral(rSrc, r, srcColIdx[ci]));
+                }
+                string ins = "INSERT INTO " + qDst + " (" + cNames.ToString() + ") VALUES (" + cVals.ToString() + ");";
+                rep.onlyInSrcCount = rep.onlyInSrcCount + 1;
+                rep.items.Add(new DataDiffRowItem("ONLY_IN_SRC", pkCol + "=" + k, "目标表缺失该行（将 INSERT）", ins));
+                sqlSb.Append(ins + "\n");
+            } else {
+                int dr = dstByPk[k];
+                matchedDst[k] = true;
+                StringBuilder setSb = new StringBuilder();
+                StringBuilder descSb = new StringBuilder();
+                int chgCnt = 0;
+                for (int ci = 0; ci < commonCols.Count; ci = ci + 1) {
+                    int sc = srcColIdx[ci];
+                    int dc = dstColIdx[ci];
+                    bool sNull = rSrc.IsNull(r, sc);
+                    bool dNull = rDst.IsNull(dr, dc);
+                    string sv = sNull ? "NULL" : rSrc.GetString(r, sc);
+                    string dv = dNull ? "NULL" : rDst.GetString(dr, dc);
+                    if (sNull != dNull || sv != dv) {
+                        if (chgCnt > 0) { setSb.Append(", "); descSb.Append("; "); }
+                        setSb.Append(Dialect.QuoteIdentifier(dstProv, commonCols[ci]) + " = " + TableDataDiffer.FormatSqlLiteral(rSrc, r, sc));
+                        descSb.Append(commonCols[ci] + ": " + dv + " -> " + sv);
+                        chgCnt = chgCnt + 1;
+                    }
+                }
+                if (chgCnt == 0) {
+                    rep.identicalCount = rep.identicalCount + 1;
+                } else {
+                    string pkLit = TableDataDiffer.FormatSqlLiteral(rSrc, r, srcPkIdx);
+                    string upd = "UPDATE " + qDst + " SET " + setSb.ToString() + " WHERE " + qPkDst + " = " + pkLit + ";";
+                    rep.modifiedCount = rep.modifiedCount + 1;
+                    rep.items.Add(new DataDiffRowItem("MODIFIED", pkCol + "=" + k, descSb.ToString(), upd));
+                    sqlSb.Append(upd + "\n");
+                }
+            }
+        }
+
+        for (int dr = 0; dr < rDst.RowCount(); dr = dr + 1) {
+            string k = rDst.IsNull(dr, dstPkIdx) ? "<NULL>" : rDst.GetString(dr, dstPkIdx);
+            if (!matchedDst.ContainsKey(k)) {
+                string pkLit = TableDataDiffer.FormatSqlLiteral(rDst, dr, dstPkIdx);
+                string del = (includeDeletes ? "" : "-- ") + "DELETE FROM " + qDst + " WHERE " + qPkDst + " = " + pkLit + ";";
+                rep.onlyInDstCount = rep.onlyInDstCount + 1;
+                rep.items.Add(new DataDiffRowItem("ONLY_IN_DST", pkCol + "=" + k,
+                    includeDeletes ? "仅目标表多余行（将 DELETE）" : "仅目标表多余行（已注释保护）", del));
+                sqlSb.Append(del + "\n");
+            }
+        }
+
+        if (rep.items.Count == 0) {
+            sqlSb.Append("-- 两表抽样数据完全一致，无需同步。\n");
+        }
+        rep.syncSql = sqlSb.ToString();
+        rep.ok = true;
+        return rep;
+    }
+}

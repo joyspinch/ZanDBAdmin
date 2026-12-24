@@ -1,0 +1,303 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// SQL 查询执行计划分析结果与索引优化建议（100% 确定性词法/规则分析，零 AI）。
+[ThreadSafe]
+public class ExplainAnalysisReport {
+    public bool ok = false;
+    public string error = "";
+    public string explainSql = "";
+    public string sourceSql = "";
+    public int stepCount = 0;
+    public int warningCount = 0;
+    public bool hasFullScan = false;
+    public bool hasTempSort = false;
+    public bool usesIndex = false;
+    public List<string> findings = new List<string>();
+    public List<string> suggestedIndexDdls = new List<string>();
+    public DbResult? rawResult = null;
+
+    public ExplainAnalysisReport() { }
+}
+
+public class ExplainAnalyzer {
+    // 剥离前导空白与单行/块注释，安全检查是否为只读 SELECT / WITH 查询。
+    public static string StripLeadingCommentsAndSpaces(string sql) {
+        if (sql == null) { return ""; }
+        int n = sql.Length;
+        int i = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i + 1;
+                continue;
+            }
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                i = i + 2;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) { i = i + 1; }
+                if (i + 1 < n) { i = i + 2; }
+                continue;
+            }
+            break;
+        }
+        return i < n ? sql.Substring(i, n - i).Trim() : "";
+    }
+
+    public static bool IsSafeExplainableQuery(string sql) {
+        string clean = ExplainAnalyzer.StripLeadingCommentsAndSpaces(sql);
+        if (clean.Length == 0) { return false; }
+        string up = clean.ToUpper();
+        return up.StartsWith("SELECT ") || up.StartsWith("SELECT\t") || up.StartsWith("SELECT\n")
+            || up.StartsWith("WITH ") || up.StartsWith("WITH\t") || up.StartsWith("WITH\n");
+    }
+
+    public static string BuildExplainSql(int engine, string sql) {
+        string clean = ExplainAnalyzer.StripLeadingCommentsAndSpaces(sql);
+        while (clean.EndsWith(";")) {
+            clean = clean.Substring(0, clean.Length - 1).Trim();
+        }
+        if (engine == EngineKind.SQLite) {
+            return "EXPLAIN QUERY PLAN " + clean;
+        }
+        if (engine == EngineKind.PostgreSQL || engine == EngineKind.OpenGauss || engine == EngineKind.Kingbase) {
+            return "EXPLAIN (ANALYZE false, FORMAT TEXT) " + clean;
+        }
+        return "EXPLAIN " + clean;
+    }
+
+    static bool IsIdentChar(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    static string ReadIdentifierAt(string s, int startPos, out int nextPos) {
+        int n = s.Length;
+        int i = startPos;
+        while (i < n && ((s[i] & 255) == 32 || (s[i] & 255) == 9 || (s[i] & 255) == 10 || (s[i] & 255) == 13)) {
+            i = i + 1;
+        }
+        if (i >= n) { nextPos = i; return ""; }
+        int q = s[i] & 255;
+        if (q == 34 || q == 96 || q == 91) {
+            int closeQ = q == 91 ? 93 : q;
+            i = i + 1;
+            int b = i;
+            while (i < n && (s[i] & 255) != closeQ) { i = i + 1; }
+            string ident = i > b ? s.Substring(b, i - b) : "";
+            nextPos = (i < n) ? (i + 1) : i;
+            return ident;
+        }
+        int st = i;
+        while (i < n && ExplainAnalyzer.IsIdentChar(s[i] & 255)) { i = i + 1; }
+        nextPos = i;
+        return i > st ? s.Substring(st, i - st) : "";
+    }
+
+    static bool IsSqlKeyword(string word) {
+        string u = word.ToUpper();
+        return u == "WHERE" || u == "AND" || u == "OR" || u == "NOT" || u == "IN" || u == "IS"
+            || u == "NULL" || u == "LIKE" || u == "BETWEEN" || u == "ORDER" || u == "GROUP"
+            || u == "BY" || u == "LIMIT" || u == "OFFSET" || u == "ASC" || u == "DESC"
+            || u == "HAVING" || u == "JOIN" || u == "LEFT" || u == "RIGHT" || u == "INNER"
+            || u == "ON" || u == "AS" || u == "SELECT" || u == "FROM" || u == "TRUE" || u == "FALSE";
+    }
+
+    // 确定性提取 FROM 主表名以及 WHERE / ORDER BY 涉及的过滤/排序列，生成可直接复制的索引建议。
+    public static List<string> SuggestIndexesFromQuery(int providerId, string sql) {
+        List<string> ddls = new List<string>();
+        string clean = ExplainAnalyzer.StripLeadingCommentsAndSpaces(sql);
+        if (clean.Length == 0) { return ddls; }
+        string up = clean.ToUpper();
+
+        int fromPos = up.IndexOf(" FROM ", 0);
+        if (fromPos < 0) { fromPos = up.IndexOf("\nFROM ", 0); }
+        if (fromPos < 0) { return ddls; }
+
+        int afterTbl = 0;
+        string tbl = ExplainAnalyzer.ReadIdentifierAt(clean, fromPos + 6, out afterTbl);
+        if (tbl.Length == 0 || ExplainAnalyzer.IsSqlKeyword(tbl)) { return ddls; }
+        // 处理 schema.table
+        if (afterTbl < clean.Length && (clean[afterTbl] & 255) == 46) {
+            int afterTbl2 = 0;
+            string tbl2 = ExplainAnalyzer.ReadIdentifierAt(clean, afterTbl + 1, out afterTbl2);
+            if (tbl2.Length > 0) { tbl = tbl2; }
+        }
+
+        List<string> cols = new List<string>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        int wherePos = up.IndexOf(" WHERE ", fromPos);
+        if (wherePos < 0) { wherePos = up.IndexOf("\nWHERE ", fromPos); }
+        int orderPos = up.IndexOf(" ORDER BY ", fromPos);
+        if (orderPos < 0) { orderPos = up.IndexOf("\nORDER BY ", fromPos); }
+        int groupPos = up.IndexOf(" GROUP BY ", fromPos);
+        int limitPos = up.IndexOf(" LIMIT ", fromPos);
+
+        if (wherePos >= 0) {
+            int endW = clean.Length;
+            if (groupPos > wherePos && groupPos < endW) { endW = groupPos; }
+            if (orderPos > wherePos && orderPos < endW) { endW = orderPos; }
+            if (limitPos > wherePos && limitPos < endW) { endW = limitPos; }
+            string wSlice = clean.Substring(wherePos + 7, endW - (wherePos + 7));
+            int wi = 0;
+            while (wi < wSlice.Length && cols.Count < 3) {
+                int c = wSlice[wi] & 255;
+                if (c == 39) {
+                    wi = wi + 1;
+                    while (wi < wSlice.Length && (wSlice[wi] & 255) != 39) { wi = wi + 1; }
+                    wi = wi + 1;
+                    continue;
+                }
+                if (ExplainAnalyzer.IsIdentChar(c) || c == 34 || c == 96) {
+                    int nxt = 0;
+                    string tok = ExplainAnalyzer.ReadIdentifierAt(wSlice, wi, out nxt);
+                    wi = nxt > wi ? nxt : (wi + 1);
+                    if (wi < wSlice.Length && (wSlice[wi] & 255) == 46) {
+                        int nxt2 = 0;
+                        tok = ExplainAnalyzer.ReadIdentifierAt(wSlice, wi + 1, out nxt2);
+                        wi = nxt2 > wi ? nxt2 : (wi + 1);
+                    }
+                    // 检查后续是否紧跟比较运算符 (=, <, >, IN, LIKE, BETWEEN)
+                    int peek = wi;
+                    while (peek < wSlice.Length && ((wSlice[peek] & 255) == 32 || (wSlice[peek] & 255) == 9)) { peek = peek + 1; }
+                    bool isCond = false;
+                    if (peek < wSlice.Length) {
+                        int pc = wSlice[peek] & 255;
+                        if (pc == 61 || pc == 60 || pc == 62 || pc == 33) { isCond = true; }
+                        else {
+                            string tail = wSlice.Substring(peek, wSlice.Length - peek).ToUpper();
+                            if (tail.StartsWith("IN ") || tail.StartsWith("IN(") || tail.StartsWith("LIKE ") || tail.StartsWith("BETWEEN ")) {
+                                isCond = true;
+                            }
+                        }
+                    }
+                    string tokLow = tok.ToLower();
+                    if (isCond && tok.Length > 0 && !ExplainAnalyzer.IsSqlKeyword(tok) && !seen.ContainsKey(tokLow)) {
+                        seen[tokLow] = true;
+                        cols.Add(tok);
+                    }
+                } else {
+                    wi = wi + 1;
+                }
+            }
+        }
+
+        if (orderPos >= 0 && cols.Count < 3) {
+            int endO = (limitPos > orderPos) ? limitPos : clean.Length;
+            string oSlice = clean.Substring(orderPos + 10, endO - (orderPos + 10));
+            int nxtO = 0;
+            string oCol = ExplainAnalyzer.ReadIdentifierAt(oSlice, 0, out nxtO);
+            if (nxtO < oSlice.Length && (oSlice[nxtO] & 255) == 46) {
+                int nxtO2 = 0;
+                oCol = ExplainAnalyzer.ReadIdentifierAt(oSlice, nxtO + 1, out nxtO2);
+            }
+            string oLow = oCol.ToLower();
+            if (oCol.Length > 0 && !ExplainAnalyzer.IsSqlKeyword(oCol) && !seen.ContainsKey(oLow)) {
+                seen[oLow] = true;
+                cols.Add(oCol);
+            }
+        }
+
+        if (cols.Count > 0) {
+            StringBuilder idxName = new StringBuilder();
+            idxName.Append("idx_" + tbl);
+            StringBuilder colList = new StringBuilder();
+            for (int i = 0; i < cols.Count; i = i + 1) {
+                idxName.Append("_" + cols[i]);
+                if (i > 0) { colList.Append(", "); }
+                colList.Append(Dialect.QuoteIdentifier(providerId, cols[i]));
+            }
+            string qIdx = Dialect.QuoteIdentifier(providerId, idxName.ToString());
+            string qTbl = Dialect.QuoteIdentifier(providerId, tbl);
+            ddls.Add("CREATE INDEX " + qIdx + " ON " + qTbl + " (" + colList.ToString() + ");");
+        }
+        return ddls;
+    }
+
+    public static ExplainAnalysisReport AnalyzeSync(DbSession sess, string sql) {
+        ExplainAnalysisReport rep = new ExplainAnalysisReport();
+        rep.sourceSql = sql != null ? sql.Trim() : "";
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            rep.error = "请先连接一个 SQL 数据库";
+            return rep;
+        }
+        if (!ExplainAnalyzer.IsSafeExplainableQuery(rep.sourceSql)) {
+            rep.error = "仅支持对只读 SELECT / WITH 查询执行计划分析（避免触发写入副作用）";
+            return rep;
+        }
+
+        rep.explainSql = ExplainAnalyzer.BuildExplainSql(sess.profile.engine, rep.sourceSql);
+        QueryOutcome outcome = sess.RunCommandSync(rep.explainSql);
+        if (!outcome.ok || outcome.result == null) {
+            rep.error = outcome.error.Length > 0 ? outcome.error : "EXPLAIN 未返回执行计划结果";
+            return rep;
+        }
+
+        rep.ok = true;
+        rep.rawResult = outcome.result;
+        DbResult res = outcome.result!;
+        rep.stepCount = res.RowCount();
+
+        for (int r = 0; r < res.RowCount(); r = r + 1) {
+            StringBuilder lineSb = new StringBuilder();
+            for (int c = 0; c < res.ColumnCount(); c = c + 1) {
+                if (c > 0) { lineSb.Append(" | "); }
+                lineSb.Append(res.GetString(r, c));
+            }
+            string rowText = lineSb.ToString();
+            string up = rowText.ToUpper();
+
+            if (up.IndexOf("USING INDEX", 0) >= 0 || up.IndexOf("USING COVERING INDEX", 0) >= 0
+                || up.IndexOf("USING PRIMARY KEY", 0) >= 0 || up.IndexOf("INDEX SCAN", 0) >= 0
+                || up.IndexOf("INDEX ONLY SCAN", 0) >= 0 || up.IndexOf("| REF |", 0) >= 0
+                || up.IndexOf("| EQ_REF |", 0) >= 0 || up.IndexOf("| CONST |", 0) >= 0) {
+                rep.usesIndex = true;
+            }
+            if ((up.IndexOf("SCAN ", 0) >= 0 && up.IndexOf("USING INDEX", 0) < 0 && up.IndexOf("USING COVERING INDEX", 0) < 0 && up.IndexOf("USING INTEGER PRIMARY KEY", 0) < 0)
+                || up.IndexOf("SEQ SCAN", 0) >= 0
+                || up.IndexOf("| ALL |", 0) >= 0
+                || up.IndexOf("TABLE ACCESS FULL", 0) >= 0) {
+                rep.hasFullScan = true;
+                rep.warningCount = rep.warningCount + 1;
+                rep.findings.Add("[WARN] 检测到全表扫描：" + rowText);
+            }
+            if (up.IndexOf("TEMP B-TREE", 0) >= 0 || up.IndexOf("USING FILESORT", 0) >= 0
+                || up.IndexOf("USING TEMPORARY", 0) >= 0 || up.IndexOf("EXTERNAL MERGE", 0) >= 0) {
+                rep.hasTempSort = true;
+                rep.warningCount = rep.warningCount + 1;
+                rep.findings.Add("[WARN] 检测到临时排序/临时表开销：" + rowText);
+            }
+        }
+
+        if (rep.warningCount == 0) {
+            rep.findings.Add("[OK] 未检测到全表扫描或临时排序瓶颈" + (rep.usesIndex ? "（已命中索引访问路径）" : ""));
+        }
+        if (rep.hasFullScan || rep.hasTempSort) {
+            rep.suggestedIndexDdls = ExplainAnalyzer.SuggestIndexesFromQuery(sess.ProviderId(), rep.sourceSql);
+        }
+        return rep;
+    }
+
+    public static string FormatReportSummary(ExplainAnalysisReport rep) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("-- 执行计划语句: " + rep.explainSql + "\n");
+        for (int i = 0; i < rep.findings.Count; i = i + 1) {
+            sb.Append("-- " + rep.findings[i] + "\n");
+        }
+        if (rep.suggestedIndexDdls.Count > 0) {
+            sb.Append("\n-- 推荐补充索引 DDL（请结合基数与写入频率评估后执行）:\n");
+            for (int i = 0; i < rep.suggestedIndexDdls.Count; i = i + 1) {
+                sb.Append(rep.suggestedIndexDdls[i] + "\n");
+            }
+        }
+        return sb.ToString();
+    }
+}

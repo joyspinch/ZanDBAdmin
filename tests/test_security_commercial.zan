@@ -593,6 +593,37 @@ public class DbAdminSecurityCommercialTest {
                 Check(insRes.ok, "MockDataGenerator generated INSERT executes cleanly against live SQLite table: " + insRes.error);
             }
 
+            // 13. ExplainAnalyzer (EXPLAIN + CREATE INDEX advisor) & TableDataDiffer (PK-aligned data diff + sync DML)
+            ExplainAnalysisReport badExp = ExplainAnalyzer.AnalyzeSync(searchSess!, "DELETE FROM users WHERE id = 1");
+            Check(!badExp.ok && badExp.error.IndexOf("只读") >= 0, "ExplainAnalyzer blocks mutating SQL fail-closed");
+
+            string slowSql = "SELECT * FROM users WHERE city = 'Shanghai' ORDER BY tier";
+            ExplainAnalysisReport expBefore = ExplainAnalyzer.AnalyzeSync(searchSess!, slowSql);
+            Check(expBefore.ok && expBefore.hasFullScan && expBefore.warningCount >= 1
+                && expBefore.suggestedIndexDdls.Count == 1
+                && expBefore.suggestedIndexDdls[0].IndexOf("CREATE INDEX") >= 0
+                && expBefore.suggestedIndexDdls[0].IndexOf("\"city\"") >= 0,
+                "ExplainAnalyzer detects full table scan & suggests CREATE INDEX DDL");
+            if (expBefore.suggestedIndexDdls.Count > 0) {
+                QueryOutcome idxOut = searchSess!.RunCommandSync(expBefore.suggestedIndexDdls[0]);
+                Check(idxOut.ok, "Suggested CREATE INDEX executes cleanly: " + idxOut.error);
+                ExplainAnalysisReport expAfter = ExplainAnalyzer.AnalyzeSync(searchSess!, slowSql);
+                Check(expAfter.ok && expAfter.usesIndex && !expAfter.hasFullScan && expAfter.warningCount == 0,
+                    "ExplainAnalyzer verifies index usage with 0 warnings after applying suggested index");
+            }
+
+            searchSess!.RunCommandSync("CREATE TABLE users_diff_dst AS SELECT * FROM users");
+            searchSess!.RunCommandSync("DELETE FROM users_diff_dst WHERE id = 1");
+            searchSess!.RunCommandSync("UPDATE users_diff_dst SET city = 'Nanjing' WHERE id = 2");
+            searchSess!.RunCommandSync("INSERT INTO users_diff_dst (id, username, email, city, tier, created_at) VALUES (9999, 'extra_u', 'extra@example.com', 'Wuhan', 'vip', '2026-12-24 00:00:00')");
+            SchemaIntrospector.RefreshCatalogSync(searchSess!);
+            TableDataDiffReport tdd = TableDataDiffer.CompareTablesSync(searchSess!, "users", searchSess!, "users_diff_dst", 500, false);
+            Check(tdd.ok && tdd.pkColumn == "id" && tdd.onlyInSrcCount == 1 && tdd.modifiedCount == 1 && tdd.onlyInDstCount == 1
+                && tdd.syncSql.IndexOf("INSERT INTO \"users_diff_dst\"") >= 0
+                && tdd.syncSql.IndexOf("UPDATE \"users_diff_dst\" SET \"city\" =") >= 0
+                && tdd.syncSql.IndexOf("-- DELETE FROM \"users_diff_dst\" WHERE \"id\" = 9999;") >= 0,
+                "TableDataDiffer detects insert/update/delete diffs & generates safe dialect sync SQL");
+
             sMgr.CloseSession(sampleProf.id);
         }
 
