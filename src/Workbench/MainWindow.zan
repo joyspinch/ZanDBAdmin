@@ -866,6 +866,9 @@ public partial class MainWindow {
             NativeClipboard.SetText(DataExporter.ToTsv(res));
             Toast.Show(this.app, "已复制 TSV 表格（可直接粘贴到 Excel / 飞书表格）");
         }));
+        items.Add(TableContextMenuItem.Item("脱敏导出当前页 (自动遮罩隐私列)...", "download", (s, ds, r, c) => {
+            this.OpenMaskedExportModal(res, this.activeTableName);
+        }));
         items.Add(TableContextMenuItem.Item("弹窗编辑选中行...", "edit", (s, ds, r, c) => {
             this.OpenEditSelectedRowDialog();
         }));
@@ -930,6 +933,9 @@ public partial class MainWindow {
         }));
         items.Add(TableContextMenuItem.Item("导出结果集为 CSV...", "download", (s, ds, r, c) => {
             this.ExportResult("csv", res, "grid_export");
+        }));
+        items.Add(TableContextMenuItem.Item("脱敏导出结果集 (自动遮罩隐私列)...", "download", (s, ds, r, c) => {
+            this.OpenMaskedExportModal(res, "query_result");
         }));
         return items;
     }

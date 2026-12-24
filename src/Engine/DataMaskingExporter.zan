@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+
+namespace ZanDBAdmin;
+
+// 确定性结果集隐私列识别与脱敏导出引擎（零 AI）：
+// 自动识别邮箱、手机号、证件号/银行卡、密码/密钥/Token 等敏感列，并在导出 CSV / Markdown 前按规则安全遮罩。
+public class DataMaskingExporter {
+    public const int RuleNone = 0;
+    public const int RuleEmail = 1;
+    public const int RulePhone = 2;
+    public const int RuleSecret = 3;
+    public const int RuleIdOrCard = 4;
+    public const int RuleGenericPii = 5;
+
+    public static int DetectColumnRule(string colName) {
+        if (colName == null || colName.Trim().Length == 0) { return DataMaskingExporter.RuleNone; }
+        string low = colName.Trim().ToLower();
+
+        if (low.IndexOf("pass", 0) >= 0 || low.IndexOf("pwd", 0) >= 0
+            || low.IndexOf("secret", 0) >= 0 || low.IndexOf("token", 0) >= 0
+            || low.IndexOf("api_key", 0) >= 0 || low.IndexOf("apikey", 0) >= 0
+            || low.IndexOf("private_key", 0) >= 0 || low.IndexOf("salt", 0) >= 0) {
+            return DataMaskingExporter.RuleSecret;
+        }
+        if (low.IndexOf("email", 0) >= 0 || low.IndexOf("e_mail", 0) >= 0 || low == "mail") {
+            return DataMaskingExporter.RuleEmail;
+        }
+        if (low.IndexOf("phone", 0) >= 0 || low.IndexOf("mobile", 0) >= 0
+            || low.IndexOf("tel", 0) >= 0 || low.IndexOf("cell", 0) >= 0) {
+            return DataMaskingExporter.RulePhone;
+        }
+        if (low.IndexOf("id_card", 0) >= 0 || low.IndexOf("idcard", 0) >= 0
+            || low.IndexOf("ssn", 0) >= 0 || low.IndexOf("passport", 0) >= 0
+            || low.IndexOf("bank", 0) >= 0 || low.IndexOf("card_no", 0) >= 0
+            || low.IndexOf("cardno", 0) >= 0 || low.IndexOf("credit", 0) >= 0) {
+            return DataMaskingExporter.RuleIdOrCard;
+        }
+        if (low.IndexOf("address", 0) >= 0 || low.IndexOf("addr", 0) >= 0
+            || low.IndexOf("real_name", 0) >= 0 || low.IndexOf("realname", 0) >= 0
+            || low.IndexOf("full_name", 0) >= 0 || low.IndexOf("ip_addr", 0) >= 0) {
+            return DataMaskingExporter.RuleGenericPii;
+        }
+        return DataMaskingExporter.RuleNone;
+    }
+
+    public static string RuleDisplayName(int rule) {
+        if (rule == DataMaskingExporter.RuleEmail) { return "邮箱脱敏"; }
+        if (rule == DataMaskingExporter.RulePhone) { return "手机号脱敏"; }
+        if (rule == DataMaskingExporter.RuleSecret) { return "密钥全遮罩"; }
+        if (rule == DataMaskingExporter.RuleIdOrCard) { return "证件/卡号脱敏"; }
+        if (rule == DataMaskingExporter.RuleGenericPii) { return "隐私文本脱敏"; }
+        return "原样保留";
+    }
+
+    static string SingleByteText(string raw, int index) {
+        byte[] one = new byte[1];
+        one[0] = (byte)(raw[index] & 255);
+        return one.ToStr(0, 1);
+    }
+
+    public static string MaskValue(string raw, int rule) {
+        if (raw == null || raw.Length == 0 || rule == DataMaskingExporter.RuleNone) {
+            return raw != null ? raw : "";
+        }
+        if (rule == DataMaskingExporter.RuleSecret) {
+            return "******";
+        }
+        if (rule == DataMaskingExporter.RuleEmail) {
+            int at = raw.IndexOf("@", 0);
+            if (at > 1 && (raw[0] & 0x80) == 0) {
+                return DataMaskingExporter.SingleByteText(raw, 0) + "***" + raw.Substring(at, raw.Length - at);
+            }
+            if (at >= 1) {
+                return "***" + raw.Substring(at, raw.Length - at);
+            }
+            return "***@***";
+        }
+        if (rule == DataMaskingExporter.RulePhone) {
+            int n = raw.Length;
+            if (n >= 7) {
+                return raw.Substring(0, 3) + "****" + raw.Substring(n - 4, 4);
+            }
+            return "****";
+        }
+        if (rule == DataMaskingExporter.RuleIdOrCard) {
+            int n = raw.Length;
+            if (n >= 8) {
+                return raw.Substring(0, 3) + "********" + raw.Substring(n - 4, 4);
+            }
+            return "********";
+        }
+        // Generic PII: 保留首尾字节（仅 ASCII 安全切分，非 ASCII 直接返回 *** 避免截断 UTF-8）
+        int len = raw.Length;
+        if (len >= 4 && (raw[0] & 0x80) == 0 && (raw[len - 1] & 0x80) == 0) {
+            return DataMaskingExporter.SingleByteText(raw, 0) + "***" + DataMaskingExporter.SingleByteText(raw, len - 1);
+        }
+        return "***";
+    }
+
+    // 根据每列规则生成脱敏后的新 DbResult（绝不修改原查询结果集）。
+    public static DbResult BuildMaskedResult(DbResult src, List<int> colRules) {
+        DbResult dst = new DbResult();
+        if (src == null || src.ColumnCount() == 0) { return dst; }
+        int cols = src.ColumnCount();
+        dst.SetColumnCount(cols);
+        for (int c = 0; c < cols; c = c + 1) {
+            dst.AddColumnName(src.GetColumnName(c));
+        }
+
+        int rows = src.RowCount();
+        for (int r = 0; r < rows; r = r + 1) {
+            List<string> vals = new List<string>();
+            List<bool> nulls = new List<bool>();
+            for (int c = 0; c < cols; c = c + 1) {
+                bool isN = src.IsNull(r, c);
+                nulls.Add(isN);
+                if (isN) {
+                    vals.Add("");
+                } else {
+                    int rule = (colRules != null && c < colRules.Count) ? colRules[c] : DataMaskingExporter.RuleNone;
+                    vals.Add(DataMaskingExporter.MaskValue(src.GetString(r, c), rule));
+                }
+            }
+            dst.AddRowNulls(vals, nulls);
+        }
+        return dst;
+    }
+
+    public static List<int> AutoDetectRules(DbResult src) {
+        List<int> rules = new List<int>();
+        if (src == null) { return rules; }
+        for (int c = 0; c < src.ColumnCount(); c = c + 1) {
+            rules.Add(DataMaskingExporter.DetectColumnRule(src.GetColumnName(c)));
+        }
+        return rules;
+    }
+}

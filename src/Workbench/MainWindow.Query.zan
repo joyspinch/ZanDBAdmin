@@ -174,6 +174,7 @@ public partial class MainWindow {
         btnFavSql.Tip = "一键将当前 SQL 收藏到 SQL 收藏夹";
         btnFavSql.Click.Add(() => { this.BookmarkActiveQuerySql(); });
         rightActs.Add(btnFavSql);
+        this.AppendQueryToolbarExtraButtons(rightActs);
         rightActs.Add(this.btnToggleFind);
         rightActs.Add(this.btnOpenSqlScript);
         rightActs.Add(this.btnSaveSqlScript);

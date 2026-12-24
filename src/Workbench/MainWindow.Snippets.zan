@@ -1,0 +1,375 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 内置 SQL/Redis 运维代码片段库 + 结果集隐私列一键脱敏导出弹窗（100% 确定性，零 AI）。
+public partial class MainWindow {
+    Input? snippetSearchInput = null;
+    Checkbox? snippetAllEnginesCheck = null;
+    Panel? snippetGridHost = null;
+    TextArea? snippetPreviewArea = null;
+    List<SqlSnippetItem> filteredSnippets = new List<SqlSnippetItem>();
+    int selectedSnippetIdx = -1;
+
+    DbResult? maskSourceResult = null;
+    string maskSourceTableName = "";
+    List<Checkbox> maskColChecks = new List<Checkbox>();
+    List<int> maskDetectedRules = new List<int>();
+    Panel? maskPreviewHost = null;
+    Label? maskStatusLabel = null;
+
+    // 供 MainWindow.Query.zan 单行接入查询工具条（严格保持 MainWindow.Query.zan <= 1200 行）。
+    void AppendQueryToolbarExtraButtons(Flex rightActs) {
+        Button btnSnippets = new Button("片段库").Ghost().Small();
+        btnSnippets.AddClass("db-no-shrink");
+        btnSnippets.Tip = "打开跨方言 SQL / Redis 运维与诊断代码片段库";
+        btnSnippets.Click.Add(() => { this.OpenSqlSnippetsModal(); });
+        rightActs.Add(btnSnippets);
+    }
+
+    // ---- 1. SQL / Redis 运维代码片段库弹窗 ----
+
+    public void OpenSqlSnippetsModal() {
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.selectedSnippetIdx = -1;
+
+        DbSession? sess = this.ActiveSession();
+        string engLabel = sess != null ? EngineKind.DisplayName(sess.profile.engine) : "SQLite";
+        Modal m = new Modal("SQL / Redis 运维诊断代码片段库 · 当前引擎 " + engLabel);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 760px;");
+
+        Flex filterBar = Flex.Row().Between().AlignCenter();
+        filterBar.AddClass("db-bar");
+        Input inp = new Input("按标题、分类或关键字检索运维片段（如 锁、体积、重复、慢查询、SLOWLOG）...");
+        inp.Clearable = true;
+        inp.Grow();
+        this.snippetSearchInput = inp;
+        inp.Change.Add(() => { this.RefreshSnippetsList(); });
+
+        Checkbox chkAll = new Checkbox("显示全部引擎");
+        this.snippetAllEnginesCheck = chkAll;
+        chkAll.Change.Add(() => { this.RefreshSnippetsList(); });
+
+        filterBar.Add(inp);
+        filterBar.Add(chkAll);
+        body.Add(filterBar);
+
+        this.snippetGridHost = Panel.Column();
+        this.snippetGridHost!.AddClass("db-grid-host");
+        this.snippetGridHost!.InlineStyle("min-height: 200px; max-height: 240px;");
+        body.Add(this.snippetGridHost);
+
+        TextArea ta = new TextArea("点击上方任意片段预览 SQL，双击直接在新查询页签打开...");
+        ta.InlineStyle("min-height: 150px;");
+        this.snippetPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnInsert = new Button("插入到当前查询页").Secondary().Small();
+        btnInsert.Click.Add(() => { this.ApplySelectedSnippet(false, false); });
+        Button btnNewTab = new Button("新查询页签打开").Secondary().Small();
+        btnNewTab.Click.Add(() => { this.ApplySelectedSnippet(true, false); });
+        Button btnNewAndRun = new Button("新页签打开并运行").Primary().Small();
+        btnNewAndRun.Click.Add(() => { this.ApplySelectedSnippet(true, true); });
+        leftActs.Add(btnInsert);
+        leftActs.Add(btnNewTab);
+        leftActs.Add(btnNewAndRun);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.RefreshSnippetsList();
+        m.Show(this.app);
+        inp.Focus();
+    }
+
+    void RefreshSnippetsList() {
+        if (this.snippetGridHost == null) { return; }
+        DbSession? sess = this.ActiveSession();
+        int eng = sess != null ? sess.profile.engine : EngineKind.SQLite;
+        bool showAll = this.snippetAllEnginesCheck != null && this.snippetAllEnginesCheck!.Checked.Get();
+        string q = this.snippetSearchInput != null ? this.snippetSearchInput!.GetText() : "";
+        this.filteredSnippets = SqlSnippetLibrary.FilterSnippets(eng, showAll, q);
+
+        this.ClearHost(this.snippetGridHost!);
+        if (this.filteredSnippets.Count == 0) {
+            Empty emp = new Empty("未找到匹配的运维代码片段");
+            emp.WithIcon("search");
+            this.snippetGridHost!.Add(emp);
+            this.selectedSnippetIdx = -1;
+            if (this.snippetPreviewArea != null) { this.snippetPreviewArea!.SetText(""); }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+            return;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("分类");
+        res.AddColumnName("片段名称");
+        res.AddColumnName("适用引擎");
+        res.AddColumnName("说明");
+        for (int i = 0; i < this.filteredSnippets.Count; i = i + 1) {
+            SqlSnippetItem it = this.filteredSnippets[i];
+            res.AddRow(new List<string>{ it.category, it.title, it.engineScope, it.description });
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        st.RowClick.Add(() => { this.SelectSnippetRow(st.HitRow()); });
+        st.CellClick.Add(() => { this.SelectSnippetRow(st.HitRow()); });
+        st.CellDoubleClick.Add(() => {
+            this.SelectSnippetRow(st.HitRow());
+            this.ApplySelectedSnippet(true, false);
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.snippetGridHost!.Add(grid);
+
+        this.SelectSnippetRow(0);
+    }
+
+    void SelectSnippetRow(int row) {
+        if (row < 0 || row >= this.filteredSnippets.Count) { return; }
+        this.selectedSnippetIdx = row;
+        if (this.snippetPreviewArea != null) {
+            this.snippetPreviewArea!.SetText(this.filteredSnippets[row].sql);
+        }
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void ApplySelectedSnippet(bool openNewTab, bool runImmediately) {
+        if (this.selectedSnippetIdx < 0 || this.selectedSnippetIdx >= this.filteredSnippets.Count) {
+            Toast.Show(this.app, "请先选择一条代码片段");
+            return;
+        }
+        string sqlText = this.snippetPreviewArea != null
+            ? this.snippetPreviewArea!.GetText().Trim()
+            : this.filteredSnippets[this.selectedSnippetIdx].sql;
+        if (sqlText.Length == 0) { return; }
+
+        this.CloseActiveModal();
+        this.ShowWorkspaceTab(2);
+        if (openNewTab) {
+            this.AddNewQueryTab(sqlText);
+        } else if (this.sqlEditor != null) {
+            string existing = this.sqlEditor!.GetText();
+            string next = existing.Trim().Length > 0 ? (existing.TrimEnd() + "\n\n" + sqlText) : sqlText;
+            this.suppressEditorChangeCompletion = true;
+            this.sqlEditor!.SetText(next);
+            this.sqlEditor!.cursorPos = next.Length;
+            this.sqlEditor!.ClampCursor();
+            this.suppressEditorChangeCompletion = false;
+            this.SaveCurrentQueryTabState();
+            this.UpdateQueryCaretAndSelectionUi();
+        }
+        if (runImmediately) {
+            this.ExecuteEditorQuery(false);
+        }
+    }
+
+    // ---- 2. 结果集隐私列一键脱敏导出弹窗 ----
+
+    public void OpenMaskedExportModal(DbResult? res, string tableName) {
+        if (res == null || res!.ColumnCount() == 0 || res!.RowCount() == 0) {
+            Toast.Show(this.app, "当前没有可脱敏导出的数据行");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        this.maskSourceResult = res;
+        this.maskSourceTableName = (tableName != null && tableName.Length > 0) ? tableName : "masked_export";
+        this.maskDetectedRules = DataMaskingExporter.AutoDetectRules(res!);
+        this.maskColChecks.Clear();
+
+        Modal m = new Modal("结果集脱敏导出 · " + this.maskSourceTableName + "（" + Convert.ToString(res!.RowCount()) + " 行）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 740px;");
+
+        int autoHit = 0;
+        for (int i = 0; i < this.maskDetectedRules.Count; i = i + 1) {
+            if (this.maskDetectedRules[i] != DataMaskingExporter.RuleNone) { autoHit = autoHit + 1; }
+        }
+        this.maskStatusLabel = new Label("已按列名自动识别 " + Convert.ToString(autoHit)
+            + " 个敏感字段（可自由勾选/取消任意列，原表数据不会被修改）：");
+        this.maskStatusLabel!.AddClass("db-subtle");
+        body.Add(this.maskStatusLabel);
+
+        ScrollColumn colScroll = new ScrollColumn();
+        colScroll.InlineStyle("max-height: 120px;");
+        Flex colRow = Flex.Row().AlignCenter();
+        colRow.AddClass("db-bar");
+        int colCap = res!.ColumnCount() > 32 ? 32 : res!.ColumnCount();
+        for (int c = 0; c < colCap; c = c + 1) {
+            string cn = res!.GetColumnName(c);
+            int rule = this.maskDetectedRules[c];
+            string lbl = rule != DataMaskingExporter.RuleNone
+                ? (cn + " (" + DataMaskingExporter.RuleDisplayName(rule) + ")")
+                : cn;
+            Checkbox chk = new Checkbox(lbl);
+            chk.Checked.Set(rule != DataMaskingExporter.RuleNone);
+            chk.Change.Add(() => { this.RefreshMaskedExportPreview(); });
+            this.maskColChecks.Add(chk);
+            colRow.Add(chk);
+            if (colRow.SnapshotChildren().Count >= 4) {
+                colScroll.Add(colRow);
+                colRow = Flex.Row().AlignCenter();
+                colRow.AddClass("db-bar");
+            }
+        }
+        if (colRow.SnapshotChildren().Count > 0) {
+            colScroll.Add(colRow);
+        }
+        body.Add(colScroll);
+
+        this.maskPreviewHost = Panel.Column();
+        this.maskPreviewHost!.AddClass("db-grid-host");
+        this.maskPreviewHost!.InlineStyle("min-height: 220px; max-height: 280px;");
+        body.Add(this.maskPreviewHost);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+
+        Button btnCopyCsv = new Button("复制脱敏 CSV").Secondary().Small();
+        btnCopyCsv.Click.Add(() => {
+            DbResult masked = this.BuildCurrentMaskedResult();
+            NativeClipboard.SetText(DataExporter.ToCsv(masked));
+            Toast.Show(this.app, "已复制脱敏 CSV（共 " + Convert.ToString(masked.RowCount()) + " 行）");
+        });
+        Button btnCopyMd = new Button("复制脱敏 Markdown").Secondary().Small();
+        btnCopyMd.Click.Add(() => {
+            DbResult masked = this.BuildCurrentMaskedResult();
+            NativeClipboard.SetText(DataExporter.ToMarkdownTable(masked));
+            Toast.Show(this.app, "已复制脱敏 Markdown 表格");
+        });
+        Button btnSaveCsv = new Button("保存脱敏 CSV 文件...").Primary().Small();
+        btnSaveCsv.Click.Add(() => { this.SaveCurrentMaskedCsvFile(); });
+
+        leftActs.Add(btnCopyCsv);
+        leftActs.Add(btnCopyMd);
+        leftActs.Add(btnSaveCsv);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.RefreshMaskedExportPreview();
+        m.Show(this.app);
+    }
+
+    List<int> ResolveActiveMaskRules() {
+        List<int> rules = new List<int>();
+        if (this.maskSourceResult == null) { return rules; }
+        int cols = this.maskSourceResult!.ColumnCount();
+        for (int c = 0; c < cols; c = c + 1) {
+            bool checkedMask = (c < this.maskColChecks.Count) && this.maskColChecks[c].Checked.Get();
+            if (!checkedMask) {
+                rules.Add(DataMaskingExporter.RuleNone);
+            } else {
+                int det = (c < this.maskDetectedRules.Count) ? this.maskDetectedRules[c] : DataMaskingExporter.RuleNone;
+                rules.Add(det != DataMaskingExporter.RuleNone ? det : DataMaskingExporter.RuleGenericPii);
+            }
+        }
+        return rules;
+    }
+
+    DbResult BuildCurrentMaskedResult() {
+        if (this.maskSourceResult == null) { return new DbResult(); }
+        return DataMaskingExporter.BuildMaskedResult(this.maskSourceResult!, this.ResolveActiveMaskRules());
+    }
+
+    void RefreshMaskedExportPreview() {
+        if (this.maskPreviewHost == null || this.maskSourceResult == null) { return; }
+        this.ClearHost(this.maskPreviewHost!);
+        DbResult masked = this.BuildCurrentMaskedResult();
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(masked, false);
+        DbResultRowSource src = new DbResultRowSource(masked);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.maskPreviewHost!.Add(grid);
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void SaveCurrentMaskedCsvFile() {
+        DbResult masked = this.BuildCurrentMaskedResult();
+        string csvText = DataExporter.ToCsv(masked);
+        if (!this.CanUseNativeFileDialog()) {
+            NativeClipboard.SetText(csvText);
+            Toast.Show(this.app, "已复制脱敏 CSV 到剪贴板");
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "保存脱敏后的 CSV 文件";
+        opts.DefaultName = this.maskSourceTableName + "_masked_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".csv";
+        opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+        FileDialogFilter fCsv = new FileDialogFilter("CSV 文件 (*.csv)");
+        fCsv.Add("csv");
+        opts.Filters.Add(fCsv);
+        string snapCsv = csvText;
+        int rc = masked.RowCount();
+        FileDialog.SaveFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+            string targetPath = r.Path;
+            this.workQueue.Submit(this.app!, () => {
+                ConnectionStore.AtomicWriteAllText(targetPath, snapCsv);
+            }, (Exception? ex) => {
+                if (ex != null) {
+                    Toast.Show(this.app, "保存脱敏 CSV 失败: " + ex.Message);
+                } else {
+                    Toast.Show(this.app, "已保存脱敏 CSV（共 " + Convert.ToString(rc) + " 行）");
+                    this.SetStatus("已导出脱敏 CSV -> " + targetPath);
+                }
+                if (this.app != null) { this.app!.RequestRedraw(); }
+            });
+        });
+    }
+}

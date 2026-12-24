@@ -554,6 +554,34 @@ public class DbAdminSecurityCommercialTest {
             sMgr.CloseSession(sampleProf.id);
         }
 
+        // 10. SqlSnippetLibrary & DataMaskingExporter
+        List<SqlSnippetItem> pgSnips = SqlSnippetLibrary.FilterSnippets(EngineKind.PostgreSQL, false, "");
+        List<SqlSnippetItem> redisSnips = SqlSnippetLibrary.FilterSnippets(EngineKind.Redis, false, "SLOWLOG");
+        Check(pgSnips.Count >= 8 && redisSnips.Count == 1 && redisSnips[0].sql == "SLOWLOG GET 20",
+            "SqlSnippetLibrary filters snippets by engine scope & keyword");
+
+        DbResult piiRes = new DbResult();
+        piiRes.SetColumnCount(5);
+        piiRes.AddColumnName("username");
+        piiRes.AddColumnName("email");
+        piiRes.AddColumnName("mobile_phone");
+        piiRes.AddColumnName("api_token");
+        piiRes.AddColumnName("bank_card_no");
+        piiRes.AddRow(new List<string>{ "lin_wei", "lin@example.com", "13812345678", "sk-secret-999", "6222021234567890" });
+        List<int> autoRules = DataMaskingExporter.AutoDetectRules(piiRes);
+        DbResult maskedRes = DataMaskingExporter.BuildMaskedResult(piiRes, autoRules);
+        Check(autoRules.Count == 5 && autoRules[0] == DataMaskingExporter.RuleNone
+            && autoRules[1] == DataMaskingExporter.RuleEmail
+            && autoRules[2] == DataMaskingExporter.RulePhone
+            && autoRules[3] == DataMaskingExporter.RuleSecret
+            && autoRules[4] == DataMaskingExporter.RuleIdOrCard
+            && maskedRes.GetString(0, 0) == "lin_wei"
+            && maskedRes.GetString(0, 1) == "l***@example.com"
+            && maskedRes.GetString(0, 2) == "138****5678"
+            && maskedRes.GetString(0, 3) == "******"
+            && maskedRes.GetString(0, 4) == "622********7890",
+            "DataMaskingExporter auto-detects sensitive columns & masks values safely");
+
         try { Directory.DeleteRecursive(root); } catch (Exception) { }
         if (DbAdminSecurityCommercialTest.failures > 0) {
             Console.ErrorWriteLine("[ZanDBAdmin] FAILED: " + Convert.ToString(DbAdminSecurityCommercialTest.failures));

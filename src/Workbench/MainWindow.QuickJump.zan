@@ -339,6 +339,8 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(17, "查看外键关系与 ER 拓扑 (Mermaid / JOIN)...", "解析全库外键依赖拓扑、生成 Mermaid erDiagram 与多表 JOIN SQL");
         this.AddQuickActionCandidate(18, "导出整库结构 DDL (外键安全拓扑序)...", "按父表优先拓扑序批量导出建表、索引与视图 DDL 并支持保存 .sql");
         this.AddQuickActionCandidate(19, "整库表健康与索引审计报告...", "统计各表精确行数、检测缺失主键与左前缀冗余索引并导出 Markdown");
+        this.AddQuickActionCandidate(20, "打开 SQL / Redis 运维代码片段库...", "按当前引擎检索慢查询、锁等待、表体积、重复检测等精选脚本模板");
+        this.AddQuickActionCandidate(21, "脱敏导出当前数据结果...", "自动识别邮箱/手机号/密钥/卡号并安全遮罩导出 CSV 或 Markdown");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -527,6 +529,11 @@ public partial class MainWindow {
             else if (it.intArg == 17) { this.OpenSchemaTopologyModal(this.activeTableName); }
             else if (it.intArg == 18) { this.OpenBatchDdlExportModal(); }
             else if (it.intArg == 19) { this.OpenSchemaAuditModal(); }
+            else if (it.intArg == 20) { this.OpenSqlSnippetsModal(); }
+            else if (it.intArg == 21) {
+                DbResult? activeRes = this.currentWorkspaceTab == 2 ? this.lastQueryResult : this.lastBrowseResult;
+                this.OpenMaskedExportModal(activeRes, this.currentWorkspaceTab == 2 ? "query_result" : this.activeTableName);
+            }
         }
     }
 

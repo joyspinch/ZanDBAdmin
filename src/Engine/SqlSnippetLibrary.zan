@@ -1,0 +1,193 @@
+using System;
+using System.Collections.Generic;
+
+namespace ZanDBAdmin;
+
+// 单条内置 SQL / Redis 运维与诊断代码片段。
+[ThreadSafe]
+public class SqlSnippetItem {
+    public string id = "";
+    public string category = "";
+    public string title = "";
+    public string description = "";
+    public string engineScope = "ALL"; // ALL | MYSQL | PG | SQLITE | SQLSERVER | REDIS | ZANDB
+    public string sql = "";
+
+    public SqlSnippetItem(string id, string category, string title, string description, string engineScope, string sql) {
+        this.id = id;
+        this.category = category;
+        this.title = title;
+        this.description = description;
+        this.engineScope = engineScope;
+        this.sql = sql;
+    }
+}
+
+// 跨方言 SQL / Redis 运维诊断代码片段库（100% 确定性精选模板，参数化片段可直接联动运行前弹窗填值，零 AI）。
+public class SqlSnippetLibrary {
+    public static string ScopeForEngine(int engine) {
+        if (EngineKind.IsRedis(engine)) { return "REDIS"; }
+        if (EngineKind.IsMySqlFamily(engine)) { return "MYSQL"; }
+        if (EngineKind.IsPgFamily(engine)) { return "PG"; }
+        if (engine == EngineKind.SqlServer) { return "SQLSERVER"; }
+        if (EngineKind.IsZanDb(engine)) { return "ZANDB"; }
+        return "SQLITE";
+    }
+
+    public static List<SqlSnippetItem> AllSnippets() {
+        List<SqlSnippetItem> list = new List<SqlSnippetItem>();
+
+        // ---- 通用参数化分析模板（联动 SqlParamBinder） ----
+        list.Add(new SqlSnippetItem(
+            "tpl_dup_check", "通用模板", "检测重复记录 (GROUP BY HAVING)",
+            "按指定列查找出现次数 > 1 的重复值（运行前自动弹窗填入表名/列名）", "ALL",
+            "SELECT {{column_name}}, COUNT(*) AS dup_count\nFROM {{table_name}}\nGROUP BY {{column_name}}\nHAVING COUNT(*) > 1\nORDER BY dup_count DESC\nLIMIT 50;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "tpl_dist_ratio", "通用模板", "按状态/枚举列统计数量与占比",
+            "快速计算各维度值行数与百分比", "ALL",
+            "SELECT {{group_col}},\n       COUNT(*) AS cnt,\n       ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM {{table_name}}), 2) AS pct\nFROM {{table_name}}\nGROUP BY {{group_col}}\nORDER BY cnt DESC\nLIMIT 50;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "tpl_time_range", "通用模板", "按时间区间参数化检索",
+            "使用 :start_val / :end_val 模板参数快速筛选时间窗", "ALL",
+            "SELECT *\nFROM {{table_name}}\nWHERE {{time_col}} >= :start_val\n  AND {{time_col}} <= :end_val\nORDER BY {{time_col}} DESC\nLIMIT 100;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "tpl_keyset_page", "通用模板", "高性能游标深分页查询",
+            "基于主键/自增 ID 的 Keyset 分页，避免 OFFSET 深翻页全表扫描", "ALL",
+            "SELECT *\nFROM {{table_name}}\nWHERE id > :last_id\nORDER BY id ASC\nLIMIT 100;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "tpl_null_audit", "通用模板", "空值率快速核查",
+            "统计目标表总行数与某列的 NULL 数量", "ALL",
+            "SELECT COUNT(*) AS total_rows,\n       SUM(CASE WHEN {{col_name}} IS NULL THEN 1 ELSE 0 END) AS null_rows\nFROM {{table_name}};"
+        ));
+
+        // ---- MySQL / MariaDB 运维诊断 ----
+        list.Add(new SqlSnippetItem(
+            "mysql_process", "MySQL 运维", "查看活跃会话与慢查询进程",
+            "列出当前非 Sleep 连接并按耗时降序排列", "MYSQL",
+            "SELECT id, user, host, db, command, time AS sec, state, LEFT(info, 200) AS sql_preview\nFROM information_schema.PROCESSLIST\nWHERE command <> 'Sleep'\nORDER BY time DESC;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "mysql_table_size", "MySQL 运维", "表体积与碎片 Top 20",
+            "按数据+索引总大小降序查看当前库最大表与 data_free 碎片", "MYSQL",
+            "SELECT table_name, table_rows,\n       ROUND(data_length / 1048576, 2) AS data_mb,\n       ROUND(index_length / 1048576, 2) AS idx_mb,\n       ROUND(data_free / 1048576, 2) AS free_mb\nFROM information_schema.TABLES\nWHERE table_schema = DATABASE()\nORDER BY (data_length + index_length) DESC\nLIMIT 20;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "mysql_locks", "MySQL 运维", "InnoDB 活跃事务与锁等待排查",
+            "检查当前运行中的 InnoDB 事务与锁等待时间", "MYSQL",
+            "SELECT trx_id, trx_state, trx_started, trx_mysql_thread_id, trx_rows_locked, LEFT(trx_query, 180) AS query\nFROM information_schema.INNODB_TRX\nORDER BY trx_started ASC;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "mysql_slow_vars", "MySQL 运维", "检查连接上限与慢日志配置",
+            "查看 max_connections、slow_query_log、long_query_time", "MYSQL",
+            "SHOW VARIABLES WHERE Variable_name IN ('max_connections', 'slow_query_log', 'long_query_time', 'innodb_buffer_pool_size');"
+        ));
+
+        // ---- PostgreSQL / OpenGauss / Kingbase 运维诊断 ----
+        list.Add(new SqlSnippetItem(
+            "pg_activity", "PG 运维", "查看活跃长查询与等待事件",
+            "排查当前正在执行的慢 SQL 及 wait_event 阻塞", "PG",
+            "SELECT pid, usename, datname, state, wait_event_type, wait_event,\n       NOW() - query_start AS duration, LEFT(query, 200) AS sql_preview\nFROM pg_stat_activity\nWHERE state <> 'idle' AND pid <> pg_backend_pid()\nORDER BY duration DESC;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "pg_table_size", "PG 运维", "表与索引磁盘占用 Top 20",
+            "含 TOAST 与索引总大小的人类可读排行", "PG",
+            "SELECT relname AS table_name,\n       pg_size_pretty(pg_total_relation_size(relid)) AS total_size,\n       pg_size_pretty(pg_relation_size(relid)) AS table_size,\n       pg_size_pretty(pg_indexes_size(relid)) AS index_size\nFROM pg_catalog.pg_statio_user_tables\nORDER BY pg_total_relation_size(relid) DESC\nLIMIT 20;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "pg_dead_tuples", "PG 运维", "死元组与 Autovacuum 健康巡检",
+            "识别膨胀风险高、亟需 VACUUM 的用户表", "PG",
+            "SELECT relname, n_live_tup, n_dead_tup,\n       ROUND(n_dead_tup * 100.0 / GREATEST(n_live_tup + n_dead_tup, 1), 2) AS dead_pct,\n       last_autovacuum\nFROM pg_stat_user_tables\nORDER BY n_dead_tup DESC\nLIMIT 20;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "pg_seq_scan", "PG 运维", "顺序扫描高发缺索引表排行",
+            "找出 seq_scan 远高于 idx_scan 的大表", "PG",
+            "SELECT relname, seq_scan, idx_scan, n_live_tup\nFROM pg_stat_user_tables\nWHERE n_live_tup > 1000\nORDER BY seq_scan DESC\nLIMIT 20;"
+        ));
+
+        // ---- SQLite 运维诊断 ----
+        list.Add(new SqlSnippetItem(
+            "sqlite_objects", "SQLite 运维", "查看全部表、索引与视图定义",
+            "从 sqlite_master 检视库内全部 DDL 对象", "SQLITE",
+            "SELECT type, name, tbl_name, sql\nFROM sqlite_master\nWHERE name NOT LIKE 'sqlite_%'\nORDER BY type, name;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "sqlite_integrity", "SQLite 运维", "数据库文件完整性校验 (quick_check)",
+            "快速检测 B-Tree 页与索引损坏情况", "SQLITE",
+            "PRAGMA quick_check;"
+        ));
+        list.Add(new SqlSnippetItem(
+            "sqlite_wal", "SQLite 运维", "查看日志模式与页大小配置",
+            "检查 journal_mode、page_size 与外键开关", "SQLITE",
+            "PRAGMA journal_mode;\nPRAGMA page_size;\nPRAGMA foreign_keys;"
+        ));
+
+        // ---- SQL Server 运维诊断 ----
+        list.Add(new SqlSnippetItem(
+            "mssql_requests", "SQL Server 运维", "查看当前运行请求与阻塞会话",
+            "列出活跃请求耗时、等待类型与 blocking_session_id", "SQLSERVER",
+            "SELECT TOP 30 r.session_id, r.blocking_session_id, r.status, r.wait_type,\n       r.total_elapsed_time / 1000 AS elapsed_sec, DB_NAME(r.database_id) AS db_name\nFROM sys.dm_exec_requests r\nWHERE r.session_id > 50\nORDER BY r.total_elapsed_time DESC;"
+        ));
+
+        // ---- ZanDB 多模模板 ----
+        list.Add(new SqlSnippetItem(
+            "zandb_tables", "ZanDB 运维", "查询当前库表数据示例",
+            "按参数化表名快速抽样查看前 50 条记录", "ZANDB",
+            "SELECT *\nFROM {{table_name}}\nLIMIT 50;"
+        ));
+
+        // ---- Redis 运维诊断 ----
+        list.Add(new SqlSnippetItem(
+            "redis_slowlog", "Redis 运维", "查看最近 20 条慢命令 (SLOWLOG)",
+            "定位高延迟 Redis 命令与耗时微秒数", "REDIS",
+            "SLOWLOG GET 20"
+        ));
+        list.Add(new SqlSnippetItem(
+            "redis_mem", "Redis 运维", "内存占用与碎片率详情 (INFO memory)",
+            "查看 used_memory_human、mem_fragmentation_ratio 与峰值", "REDIS",
+            "INFO memory"
+        ));
+        list.Add(new SqlSnippetItem(
+            "redis_keyspace", "Redis 运维", "各逻辑库 Key 与过期统计 (INFO keyspace)",
+            "查看 db0..db15 的 keys、expires 与 avg_ttl", "REDIS",
+            "INFO keyspace"
+        ));
+        list.Add(new SqlSnippetItem(
+            "redis_clients", "Redis 运维", "列出当前客户端连接 (CLIENT LIST)",
+            "排查异常连接数暴涨与空闲连接", "REDIS",
+            "CLIENT LIST"
+        ));
+
+        return list;
+    }
+
+    public static List<SqlSnippetItem> FilterSnippets(int engine, bool includeAllEngines, string keyword) {
+        List<SqlSnippetItem> all = SqlSnippetLibrary.AllSnippets();
+        string wantScope = SqlSnippetLibrary.ScopeForEngine(engine);
+        string q = keyword != null ? keyword.Trim().ToLower() : "";
+        List<SqlSnippetItem> matched = new List<SqlSnippetItem>();
+
+        for (int i = 0; i < all.Count; i = i + 1) {
+            SqlSnippetItem it = all[i];
+            if (!includeAllEngines) {
+                if (wantScope == "REDIS") {
+                    if (it.engineScope != "REDIS") { continue; }
+                } else if (it.engineScope != "ALL" && it.engineScope != wantScope) {
+                    continue;
+                }
+            }
+            if (q.Length > 0) {
+                bool hit = it.title.ToLower().IndexOf(q, 0) >= 0
+                    || it.category.ToLower().IndexOf(q, 0) >= 0
+                    || it.description.ToLower().IndexOf(q, 0) >= 0
+                    || it.sql.ToLower().IndexOf(q, 0) >= 0;
+                if (!hit) { continue; }
+            }
+            matched.Add(it);
+        }
+        return matched;
+    }
+}
