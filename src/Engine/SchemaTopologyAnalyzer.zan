@@ -1,0 +1,375 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 单条表间外键依赖边（fromTable.fromColumn -> toTable.toColumn）。
+[ThreadSafe]
+public class ForeignKeyEdge {
+    public string fromTable = "";
+    public string fromColumn = "";
+    public string toTable = "";
+    public string toColumn = "";
+
+    public ForeignKeyEdge(string fromTable, string fromColumn, string toTable, string toColumn) {
+        this.fromTable = fromTable != null ? fromTable : "";
+        this.fromColumn = fromColumn != null ? fromColumn : "";
+        this.toTable = toTable != null ? toTable : "";
+        this.toColumn = toColumn != null ? toColumn : "";
+    }
+}
+
+// 数据库外键拓扑与 ER 关系分析报告。
+[ThreadSafe]
+public class SchemaTopologyReport {
+    public string dbLabel = "";
+    public int tableCount = 0;
+    public int viewCount = 0;
+    public bool hasCycle = false;
+    public List<ForeignKeyEdge> edges = new List<ForeignKeyEdge>();
+    public List<string> topoOrder = new List<string>();
+    public List<string> isolatedTables = new List<string>();
+    public string mermaidEr = "";
+
+    public SchemaTopologyReport() { }
+}
+
+// 数据库外键关系拓扑、ER 图源码（Mermaid erDiagram）与多表 JOIN SQL 生成器（100% 确定性词法解析，零 AI）。
+public class SchemaTopologyAnalyzer {
+    static bool IsIdentByte(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || c == 95 || c == 36;
+    }
+
+    static int SkipWs(string s, int pos) {
+        int n = s.Length;
+        while (pos < n) {
+            int c = s[pos] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        return pos;
+    }
+
+    // 读取单个（可能带引号或 schema.table 前缀的）标识符，返回裸对象名并推进 pos。
+    static string ReadSqlIdentifier(string s, ref int pos) {
+        pos = SchemaTopologyAnalyzer.SkipWs(s, pos);
+        int n = s.Length;
+        if (pos >= n) { return ""; }
+
+        string lastSeg = "";
+        while (pos < n) {
+            int c = s[pos] & 255;
+            string seg = "";
+            if (c == 96 || c == 34 || c == 91) {
+                int closeCh = c == 91 ? 93 : c;
+                pos = pos + 1;
+                int st = pos;
+                while (pos < n && (s[pos] & 255) != closeCh) {
+                    pos = pos + 1;
+                }
+                if (pos > st) { seg = s.Substring(st, pos - st); }
+                if (pos < n && (s[pos] & 255) == closeCh) { pos = pos + 1; }
+            } else {
+                int st = pos;
+                while (pos < n && SchemaTopologyAnalyzer.IsIdentByte(s[pos] & 255)) {
+                    pos = pos + 1;
+                }
+                if (pos > st) { seg = s.Substring(st, pos - st); }
+            }
+            if (seg.Length > 0) { lastSeg = seg; }
+            int after = SchemaTopologyAnalyzer.SkipWs(s, pos);
+            if (after < n && (s[after] & 255) == 46) {
+                pos = SchemaTopologyAnalyzer.SkipWs(s, after + 1);
+                continue;
+            }
+            pos = after;
+            break;
+        }
+        return lastSeg;
+    }
+
+    // 从单张表的建表 DDL 中提取全部 FOREIGN KEY (col) REFERENCES target(ref_col) 约束。
+    public static List<ForeignKeyEdge> ParseForeignKeysFromDdl(string tableName, string ddl) {
+        List<ForeignKeyEdge> list = new List<ForeignKeyEdge>();
+        if (tableName == null || tableName.Length == 0 || ddl == null || ddl.Length == 0) {
+            return list;
+        }
+        string low = ddl.ToLower();
+        int n = ddl.Length;
+        HashSet<string> seen = new HashSet<string>();
+
+        int searchFrom = 0;
+        while (searchFrom < n) {
+            int fkIdx = low.IndexOf("foreign key", searchFrom);
+            if (fkIdx < 0) { break; }
+            int p = SchemaTopologyAnalyzer.SkipWs(ddl, fkIdx + 11);
+            if (p >= n || (ddl[p] & 255) != 40) {
+                searchFrom = fkIdx + 11;
+                continue;
+            }
+            p = p + 1;
+            string fromCol = SchemaTopologyAnalyzer.ReadSqlIdentifier(ddl, ref p);
+            int closeParen = ddl.IndexOf(")", p);
+            if (closeParen < 0) { break; }
+
+            int refIdx = low.IndexOf("references", closeParen + 1);
+            if (refIdx < 0) { break; }
+            int rp = refIdx + 10;
+            string toTbl = SchemaTopologyAnalyzer.ReadSqlIdentifier(ddl, ref rp);
+            string toCol = "id";
+            rp = SchemaTopologyAnalyzer.SkipWs(ddl, rp);
+            if (rp < n && (ddl[rp] & 255) == 40) {
+                rp = rp + 1;
+                string parsedRefCol = SchemaTopologyAnalyzer.ReadSqlIdentifier(ddl, ref rp);
+                if (parsedRefCol.Length > 0) { toCol = parsedRefCol; }
+            }
+
+            if (fromCol.Length > 0 && toTbl.Length > 0) {
+                string key = tableName.ToLower() + "." + fromCol.ToLower() + "->" + toTbl.ToLower() + "." + toCol.ToLower();
+                if (!seen.Contains(key)) {
+                    seen.Add(key);
+                    list.Add(new ForeignKeyEdge(tableName, fromCol, toTbl, toCol));
+                }
+            }
+            searchFrom = refIdx + 10;
+        }
+        return list;
+    }
+
+    static string SanitizeMermaidIdent(string raw) {
+        if (raw == null || raw.Length == 0) { return "tbl"; }
+        byte[] buf = new byte[raw.Length];
+        int outLen = 0;
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            int c = raw[i] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) {
+                buf[outLen] = (byte)c;
+                outLen = outLen + 1;
+            } else {
+                buf[outLen] = (byte)95;
+                outLen = outLen + 1;
+            }
+        }
+        return outLen > 0 ? buf.ToStr(0, outLen) : "tbl";
+    }
+
+    static string ShortMermaidType(string rawType) {
+        if (rawType == null || rawType.Trim().Length == 0) { return "text"; }
+        string t = rawType.Trim();
+        int sp = t.IndexOf(" ", 0);
+        if (sp > 0) { t = t.Substring(0, sp); }
+        int lp = t.IndexOf("(", 0);
+        if (lp > 0) { t = t.Substring(0, lp); }
+        return SchemaTopologyAnalyzer.SanitizeMermaidIdent(t.ToLower());
+    }
+
+    public static SchemaTopologyReport AnalyzeDatabaseSync(DbSession sess, int maxTables) {
+        SchemaTopologyReport rep = new SchemaTopologyReport();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            return rep;
+        }
+        SchemaCatalog cat = sess.catalog;
+        rep.dbLabel = (cat.multiDbTree && cat.currentDatabase.Length > 0)
+            ? cat.currentDatabase
+            : (sess.profile.database.Length > 0 ? sess.profile.database : sess.profile.name);
+        rep.viewCount = cat.views.Count;
+
+        int cap = maxTables > 0 ? maxTables : 120;
+        List<TableMeta> sqlTables = new List<TableMeta>();
+        Dictionary<string, string> canonNameByLower = new Dictionary<string, string>();
+        for (int i = 0; i < cat.tables.Count && sqlTables.Count < cap; i = i + 1) {
+            TableMeta tm = cat.tables[i];
+            if (tm.IsView() || tm.IsRedisDb() || tm.sqlSchema == "VECTOR") { continue; }
+            if (!tm.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm);
+            }
+            sqlTables.Add(tm);
+            canonNameByLower[tm.name.ToLower()] = tm.name;
+        }
+        rep.tableCount = sqlTables.Count;
+
+        // 1. 提取全部外键边，并统计每张表的父依赖集合（parent -> child）
+        Dictionary<string, int> inDegree = new Dictionary<string, int>();
+        Dictionary<string, List<string>> childrenByParent = new Dictionary<string, List<string>>();
+        HashSet<string> touchedTables = new HashSet<string>();
+
+        for (int i = 0; i < sqlTables.Count; i = i + 1) {
+            string tn = sqlTables[i].name;
+            inDegree[tn] = 0;
+            childrenByParent[tn] = new List<string>();
+        }
+
+        for (int i = 0; i < sqlTables.Count; i = i + 1) {
+            TableMeta tm = sqlTables[i];
+            List<ForeignKeyEdge> fks = SchemaTopologyAnalyzer.ParseForeignKeysFromDdl(tm.name, tm.ddl);
+            HashSet<string> parentsForThis = new HashSet<string>();
+            for (int k = 0; k < fks.Count; k = k + 1) {
+                ForeignKeyEdge e = fks[k];
+                string canonTo = e.toTable;
+                if (canonNameByLower.ContainsKey(e.toTable.ToLower())) {
+                    canonTo = canonNameByLower[e.toTable.ToLower()];
+                    e.toTable = canonTo;
+                }
+                rep.edges.Add(e);
+                touchedTables.Add(e.fromTable);
+                touchedTables.Add(canonTo);
+
+                if (canonTo != tm.name && inDegree.ContainsKey(canonTo) && !parentsForThis.Contains(canonTo)) {
+                    parentsForThis.Add(canonTo);
+                    childrenByParent[canonTo].Add(tm.name);
+                    inDegree[tm.name] = inDegree[tm.name] + 1;
+                }
+            }
+        }
+
+        for (int i = 0; i < sqlTables.Count; i = i + 1) {
+            if (!touchedTables.Contains(sqlTables[i].name)) {
+                rep.isolatedTables.Add(sqlTables[i].name);
+            }
+        }
+
+        // 2. Kahn 算法拓扑排序（被引用的父表排在子表之前，确保建表与导入不触发外键约束错误）
+        List<string> queue = new List<string>();
+        for (int i = 0; i < sqlTables.Count; i = i + 1) {
+            string tn = sqlTables[i].name;
+            if (inDegree[tn] == 0) { queue.Add(tn); }
+        }
+        int qHead = 0;
+        while (qHead < queue.Count) {
+            string cur = queue[qHead];
+            qHead = qHead + 1;
+            rep.topoOrder.Add(cur);
+            List<string> kids = childrenByParent[cur];
+            for (int k = 0; k < kids.Count; k = k + 1) {
+                string child = kids[k];
+                int nextDeg = inDegree[child] - 1;
+                inDegree[child] = nextDeg;
+                if (nextDeg == 0) { queue.Add(child); }
+            }
+        }
+        if (rep.topoOrder.Count < sqlTables.Count) {
+            rep.hasCycle = true;
+            for (int i = 0; i < sqlTables.Count; i = i + 1) {
+                string tn = sqlTables[i].name;
+                if (!rep.topoOrder.Contains(tn)) { rep.topoOrder.Add(tn); }
+            }
+        }
+
+        // 3. 生成 Mermaid erDiagram 源码
+        StringBuilder mSb = new StringBuilder();
+        mSb.Append("erDiagram\n");
+        for (int i = 0; i < rep.edges.Count; i = i + 1) {
+            ForeignKeyEdge e = rep.edges[i];
+            mSb.Append("    ");
+            mSb.Append(SchemaTopologyAnalyzer.SanitizeMermaidIdent(e.toTable));
+            mSb.Append(" ||--o{ ");
+            mSb.Append(SchemaTopologyAnalyzer.SanitizeMermaidIdent(e.fromTable));
+            mSb.Append(" : \"");
+            mSb.Append(e.fromColumn);
+            mSb.Append("\"\n");
+        }
+        for (int i = 0; i < sqlTables.Count; i = i + 1) {
+            TableMeta tm = sqlTables[i];
+            HashSet<string> fkCols = new HashSet<string>();
+            for (int eIdx = 0; eIdx < rep.edges.Count; eIdx = eIdx + 1) {
+                if (rep.edges[eIdx].fromTable == tm.name) {
+                    fkCols.Add(rep.edges[eIdx].fromColumn.ToLower());
+                }
+            }
+            mSb.Append("    ");
+            mSb.Append(SchemaTopologyAnalyzer.SanitizeMermaidIdent(tm.name));
+            mSb.Append(" {\n");
+            int colLim = tm.columns.Count > 16 ? 16 : tm.columns.Count;
+            for (int c = 0; c < colLim; c = c + 1) {
+                ColumnMeta cm = tm.columns[c];
+                string tag = "";
+                if (cm.primaryKey) { tag = " PK"; }
+                else if (fkCols.Contains(cm.name.ToLower())) { tag = " FK"; }
+                mSb.Append("        ");
+                mSb.Append(SchemaTopologyAnalyzer.ShortMermaidType(cm.dataType));
+                mSb.Append(" ");
+                mSb.Append(SchemaTopologyAnalyzer.SanitizeMermaidIdent(cm.name));
+                mSb.Append(tag);
+                mSb.Append("\n");
+            }
+            mSb.Append("    }\n");
+        }
+        rep.mermaidEr = mSb.ToString();
+        return rep;
+    }
+
+    // 基于已解析的外键关系，为指定焦点表（或第一条关系主表）生成规范的多表 LEFT JOIN 模板 SQL。
+    public static string BuildJoinSqlForTable(int providerId, SchemaTopologyReport rep, string focusTable) {
+        if (rep == null || rep.edges.Count == 0) {
+            return "-- 当前数据库未检测到外键约束，无法自动生成多表 JOIN 语句。";
+        }
+        string root = (focusTable != null && focusTable.Trim().Length > 0)
+            ? focusTable.Trim()
+            : rep.edges[0].fromTable;
+
+        List<ForeignKeyEdge> relevant = new List<ForeignKeyEdge>();
+        for (int i = 0; i < rep.edges.Count; i = i + 1) {
+            ForeignKeyEdge e = rep.edges[i];
+            if (e.fromTable.ToLower() == root.ToLower() || e.toTable.ToLower() == root.ToLower()) {
+                relevant.Add(e);
+            }
+        }
+        if (relevant.Count == 0) {
+            root = rep.edges[0].fromTable;
+            for (int i = 0; i < rep.edges.Count; i = i + 1) {
+                ForeignKeyEdge e = rep.edges[i];
+                if (e.fromTable.ToLower() == root.ToLower() || e.toTable.ToLower() == root.ToLower()) {
+                    relevant.Add(e);
+                }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("SELECT t0.*\nFROM ");
+        sb.Append(Dialect.QuoteIdentifier(providerId, root));
+        sb.Append(" t0");
+
+        HashSet<string> joinedTables = new HashSet<string>();
+        joinedTables.Add(root.ToLower());
+        int aliasSeq = 1;
+
+        for (int i = 0; i < relevant.Count; i = i + 1) {
+            ForeignKeyEdge e = relevant[i];
+            bool rootIsFrom = e.fromTable.ToLower() == root.ToLower();
+            string otherTbl = rootIsFrom ? e.toTable : e.fromTable;
+            if (joinedTables.Contains(otherTbl.ToLower())) { continue; }
+            joinedTables.Add(otherTbl.ToLower());
+
+            string alias = "t" + Convert.ToString(aliasSeq);
+            aliasSeq = aliasSeq + 1;
+            string leftCol = Dialect.QuoteIdentifier(providerId, rootIsFrom ? e.fromColumn : e.toColumn);
+            string rightCol = Dialect.QuoteIdentifier(providerId, rootIsFrom ? e.toColumn : e.fromColumn);
+
+            sb.Append("\nLEFT JOIN ");
+            sb.Append(Dialect.QuoteIdentifier(providerId, otherTbl));
+            sb.Append(" ");
+            sb.Append(alias);
+            sb.Append(" ON t0.");
+            sb.Append(leftCol);
+            sb.Append(" = ");
+            sb.Append(alias);
+            sb.Append(".");
+            sb.Append(rightCol);
+        }
+
+        if (providerId == DbProvider.SqlServer) {
+            return sb.ToString().Replace("SELECT t0.*", "SELECT TOP 50 t0.*") + ";";
+        }
+        if (providerId == DbProvider.Firebird) {
+            return sb.ToString().Replace("SELECT t0.*", "SELECT FIRST 50 t0.*") + ";";
+        }
+        sb.Append("\nLIMIT 50;");
+        return sb.ToString();
+    }
+}

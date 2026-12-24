@@ -553,6 +553,7 @@ public partial class MainWindow {
                         this.ActivateConnectionSilent(connId);
                         this.OpenGlobalDataSearchModal();
                     });
+                    this.AppendTopologyAndDdlConnMenuItems(cm, connId);
                     cm.AddItem("导入 CSV / JSON 数据...", () => {
                         this.ActivateConnectionSilent(connId);
                         this.OpenImportDataDialog("");
@@ -600,6 +601,7 @@ public partial class MainWindow {
                 this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
                 this.OpenGlobalDataSearchModal();
             });
+            this.AppendTopologyAndDdlDbMenuItems(cm, connId, dbName);
             cm.AddItem("导入 CSV / JSON 数据到此库...", () => {
                 this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
                 this.OpenImportDataDialog("");
@@ -653,6 +655,7 @@ public partial class MainWindow {
                 cm.AddItem("表结构对比与同步 DDL...", () => {
                     this.OpenSchemaDiffModal(connId, dbName, tblName);
                 });
+                this.AppendTopologyTableMenuItem(cm, connId, dbName, tblName);
             }
             DbSession? zSess = this.sessionMgr.GetById(connId);
             if (!isView && zSess != null && EngineKind.IsZanDb(zSess.profile.engine) && zSess.catalog != null) {

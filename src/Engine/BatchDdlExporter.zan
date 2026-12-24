@@ -1,0 +1,153 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Orm;
+
+namespace ZanDBAdmin;
+
+// 整库批量 DDL 导出选项。
+[ThreadSafe]
+public class BatchDdlExportOptions {
+    public bool includeDrop = false;
+    public bool includeIndexes = true;
+    public bool includeViews = true;
+    public bool includeHeader = true;
+
+    public BatchDdlExportOptions() { }
+}
+
+// 整库批量 DDL 导出结果。
+[ThreadSafe]
+public class BatchDdlExportResult {
+    public string sql = "";
+    public int tableCount = 0;
+    public int indexCount = 0;
+    public int viewCount = 0;
+    public bool hasCycle = false;
+
+    public BatchDdlExportResult() { }
+}
+
+// 整库结构批量 DDL 导出器：
+// 复用 SchemaTopologyAnalyzer 的 Kahn 拓扑序：
+// - DROP 语句按逆拓扑序（先删子表再删父表，避免外键约束拦截）；
+// - CREATE TABLE 按正拓扑序（先建父表再建子表），自动补齐索引与视图 DDL。
+public class BatchDdlExporter {
+    static string EnsureTrailingSemicolon(string raw) {
+        if (raw == null) { return ""; }
+        string t = raw.Trim();
+        if (t.Length == 0) { return ""; }
+        if (t.EndsWith(";")) { return t; }
+        return t + ";";
+    }
+
+    public static BatchDdlExportResult ExportDatabaseDdlSync(DbSession sess, BatchDdlExportOptions opts) {
+        BatchDdlExportResult res = new BatchDdlExportResult();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            return res;
+        }
+        BatchDdlExportOptions eff = opts != null ? opts : new BatchDdlExportOptions();
+        SchemaTopologyReport topo = SchemaTopologyAnalyzer.AnalyzeDatabaseSync(sess, 200);
+        res.hasCycle = topo.hasCycle;
+
+        int prov = sess.ProviderId();
+        SchemaCatalog cat = sess.catalog;
+        StringBuilder sb = new StringBuilder();
+
+        if (eff.includeHeader) {
+            sb.Append("-- ZanDBAdmin 整库结构 DDL 导出\n");
+            sb.Append("-- 引擎: " + EngineKind.DisplayName(sess.profile.engine)
+                + " | 数据库: " + topo.dbLabel
+                + " | 表: " + Convert.ToString(topo.tableCount)
+                + " | 视图: " + Convert.ToString(cat.views.Count)
+                + " | 外键: " + Convert.ToString(topo.edges.Count) + "\n");
+            sb.Append(topo.hasCycle
+                ? "-- 注意: 检测到循环外键依赖，请按需在导入前临时关闭外键检查\n\n"
+                : "-- 顺序: 已按外键依赖拓扑序排列（父表在前、子表在后；DROP 为逆序）\n\n");
+        }
+
+        // 1. 可选逆拓扑序 DROP（先删视图、再删子表、最后删父表）
+        if (eff.includeDrop) {
+            if (eff.includeViews) {
+                for (int vi = 0; vi < cat.views.Count; vi = vi + 1) {
+                    string qv = Dialect.QuoteIdentifier(prov, cat.views[vi].name);
+                    sb.Append(prov == DbProvider.Firebird ? ("DROP VIEW " + qv + ";\n") : ("DROP VIEW IF EXISTS " + qv + ";\n"));
+                }
+            }
+            for (int i = topo.topoOrder.Count - 1; i >= 0; i = i - 1) {
+                sb.Append(TableDdlBuilder.BuildDropTable(prov, topo.topoOrder[i]));
+                sb.Append(";\n");
+            }
+            sb.Append("\n");
+        }
+
+        // 2. 正拓扑序 CREATE TABLE + 索引
+        HashSet<string> emittedIdx = new HashSet<string>();
+        for (int i = 0; i < topo.topoOrder.Count; i = i + 1) {
+            string tn = topo.topoOrder[i];
+            TableMeta? tm = cat.FindObject(tn);
+            if (tm == null || tm!.IsView() || tm!.IsRedisDb()) { continue; }
+            if (!tm!.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm!);
+            }
+
+            string tblDdl = (tm!.ddl != null && tm!.ddl.Trim().Length > 0)
+                ? BatchDdlExporter.EnsureTrailingSemicolon(tm!.ddl)
+                : BatchDdlExporter.EnsureTrailingSemicolon(TableDdlBuilder.BuildCreateTable(prov, tm!.name, tm!.columns, true));
+            if (tblDdl.Length == 0) { continue; }
+
+            sb.Append("-- Table: " + tm!.name + "\n");
+            sb.Append(tblDdl);
+            sb.Append("\n\n");
+            res.tableCount = res.tableCount + 1;
+
+            if (eff.includeIndexes && tm!.indexes.Count > 0) {
+                string lowTblDdl = tblDdl.ToLower();
+                for (int k = 0; k < tm!.indexes.Count; k = k + 1) {
+                    IndexMeta idx = tm!.indexes[k];
+                    if (idx.name.Length == 0) { continue; }
+                    string lowIdxName = idx.name.ToLower();
+                    if (lowIdxName.StartsWith("sqlite_autoindex_") || lowIdxName == "primary") { continue; }
+                    string dedupKey = tm!.name.ToLower() + "." + lowIdxName;
+                    if (emittedIdx.Contains(dedupKey)) { continue; }
+                    emittedIdx.Add(dedupKey);
+
+                    string idxSql = "";
+                    if (idx.definition != null && idx.definition.Trim().Length > 0) {
+                        idxSql = BatchDdlExporter.EnsureTrailingSemicolon(idx.definition);
+                    } else if (idx.columns != null && idx.columns.Trim().Length > 0) {
+                        if (lowTblDdl.IndexOf(lowIdxName, 0) >= 0) { continue; }
+                        idxSql = BatchDdlExporter.EnsureTrailingSemicolon(
+                            TableDdlBuilder.BuildCreateIndex(prov, tm!.name, idx.name, idx.columns, idx.unique));
+                    }
+                    if (idxSql.Length > 0) {
+                        sb.Append(idxSql);
+                        sb.Append("\n");
+                        res.indexCount = res.indexCount + 1;
+                    }
+                }
+                if (res.indexCount > 0) { sb.Append("\n"); }
+            }
+        }
+
+        // 3. 可选视图 DDL
+        if (eff.includeViews && cat.views.Count > 0) {
+            for (int vi = 0; vi < cat.views.Count; vi = vi + 1) {
+                TableMeta vm = cat.views[vi];
+                if (!vm.detailLoaded) {
+                    SchemaIntrospector.LoadTableDetailSync(sess, vm);
+                }
+                string vDdl = BatchDdlExporter.EnsureTrailingSemicolon(vm.ddl);
+                if (vDdl.Length > 0) {
+                    sb.Append("-- View: " + vm.name + "\n");
+                    sb.Append(vDdl);
+                    sb.Append("\n\n");
+                    res.viewCount = res.viewCount + 1;
+                }
+            }
+        }
+
+        res.sql = sb.ToString();
+        return res;
+    }
+}

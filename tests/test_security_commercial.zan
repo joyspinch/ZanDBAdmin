@@ -491,6 +491,45 @@ public class DbAdminSecurityCommercialTest {
             GlobalSearchReport exactRep = GlobalDataSearcher.SearchDatabaseSync(searchSess!, "ORD-2026-0001", true, 20, 50);
             Check(exactRep.hits.Count == 1 && exactRep.hits[0].tableName == "orders" && exactRep.hits[0].matchedColumn == "order_no",
                 "GlobalDataSearcher.SearchDatabaseSync exactMatch finds ORD-2026-0001 in orders.order_no");
+
+            // 8. SchemaTopologyAnalyzer & BatchDdlExporter (FK edges, Kahn topo order, Mermaid ER, JOIN SQL, ordered batch DDL)
+            SchemaTopologyReport topoRep = SchemaTopologyAnalyzer.AnalyzeDatabaseSync(searchSess!, 50);
+            int idxUsers = -1;
+            int idxProducts = -1;
+            int idxOrders = -1;
+            int idxItems = -1;
+            for (int ti = 0; ti < topoRep.topoOrder.Count; ti = ti + 1) {
+                if (topoRep.topoOrder[ti] == "users") { idxUsers = ti; }
+                else if (topoRep.topoOrder[ti] == "products") { idxProducts = ti; }
+                else if (topoRep.topoOrder[ti] == "orders") { idxOrders = ti; }
+                else if (topoRep.topoOrder[ti] == "order_items") { idxItems = ti; }
+            }
+            Check(!topoRep.hasCycle && topoRep.tableCount == 4 && topoRep.edges.Count == 3
+                && idxUsers >= 0 && idxProducts >= 0 && idxOrders > idxUsers && idxItems > idxOrders && idxItems > idxProducts,
+                "SchemaTopologyAnalyzer resolves 3 FK edges & valid parent-before-child Kahn topoOrder");
+            Check(topoRep.mermaidEr.IndexOf("erDiagram") >= 0
+                && topoRep.mermaidEr.IndexOf("users ||--o{ orders") >= 0
+                && topoRep.mermaidEr.IndexOf("orders ||--o{ order_items") >= 0,
+                "SchemaTopologyAnalyzer generates valid Mermaid erDiagram");
+            string autoJoin = SchemaTopologyAnalyzer.BuildJoinSqlForTable(searchSess!.ProviderId(), topoRep, "order_items");
+            Check(autoJoin.IndexOf("LEFT JOIN \"orders\"") >= 0 && autoJoin.IndexOf("LEFT JOIN \"products\"") >= 0,
+                "SchemaTopologyAnalyzer.BuildJoinSqlForTable joins parent tables for order_items");
+
+            BatchDdlExportOptions ddlOpts = new BatchDdlExportOptions();
+            ddlOpts.includeDrop = true;
+            ddlOpts.includeIndexes = true;
+            ddlOpts.includeViews = true;
+            BatchDdlExportResult ddlOut = BatchDdlExporter.ExportDatabaseDdlSync(searchSess!, ddlOpts);
+            int dropItemsPos = ddlOut.sql.IndexOf("DROP TABLE IF EXISTS \"order_items\"", 0);
+            int dropUsersPos = ddlOut.sql.IndexOf("DROP TABLE IF EXISTS \"users\"", 0);
+            int createUsersPos = ddlOut.sql.IndexOf("-- Table: users", 0);
+            int createItemsPos = ddlOut.sql.IndexOf("-- Table: order_items", 0);
+            Check(ddlOut.tableCount == 4 && ddlOut.indexCount >= 3 && ddlOut.viewCount == 1
+                && dropItemsPos >= 0 && dropUsersPos > dropItemsPos
+                && createUsersPos >= 0 && createItemsPos > createUsersPos
+                && ddlOut.sql.IndexOf("-- View: v_order_summary", 0) >= 0,
+                "BatchDdlExporter exports reverse-order DROP, topo-order CREATE TABLE, indexes & views");
+
             sMgr.CloseSession(sampleProf.id);
         }
 

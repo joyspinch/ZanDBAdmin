@@ -336,6 +336,8 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(14, "表结构对比与一键同步 DDL...", "跨库/跨连接比对两张表字段与索引差异并生成同步 DDL");
         this.AddQuickActionCandidate(15, "生成当前表实体代码 (Zan/TS/Go/C#)...", "一键生成强类型结构体/接口/JSON Schema");
         this.AddQuickActionCandidate(16, "全库跨表搜索数据...", "在当前数据库所有 SQL 表中按关键字检索命中行并双击直达");
+        this.AddQuickActionCandidate(17, "查看外键关系与 ER 拓扑 (Mermaid / JOIN)...", "解析全库外键依赖拓扑、生成 Mermaid erDiagram 与多表 JOIN SQL");
+        this.AddQuickActionCandidate(18, "导出整库结构 DDL (外键安全拓扑序)...", "按父表优先拓扑序批量导出建表、索引与视图 DDL 并支持保存 .sql");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -521,6 +523,8 @@ public partial class MainWindow {
             }
             else if (it.intArg == 15) { this.OpenEntityCodeGenModal("", this.activeDbName, this.activeTableName); }
             else if (it.intArg == 16) { this.OpenGlobalDataSearchModal(); }
+            else if (it.intArg == 17) { this.OpenSchemaTopologyModal(this.activeTableName); }
+            else if (it.intArg == 18) { this.OpenBatchDdlExportModal(); }
         }
     }
 

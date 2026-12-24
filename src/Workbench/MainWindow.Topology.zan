@@ -1,0 +1,381 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 数据库外键关系拓扑（ER / Mermaid / 自动多表 JOIN）与整库批量 DDL 导出对话框（100% 确定性，零 AI）。
+public partial class MainWindow {
+    Label? topoStatusLabel = null;
+    Panel? topoGridHost = null;
+    TextArea? topoPreviewArea = null;
+    SchemaTopologyReport? lastTopoReport = null;
+    string topoFocusTable = "";
+    bool topoShowingJoin = false;
+
+    Checkbox? ddlDropCheck = null;
+    Checkbox? ddlIdxCheck = null;
+    Checkbox? ddlViewCheck = null;
+    Label? ddlStatusLabel = null;
+    TextArea? ddlPreviewArea = null;
+
+    // 供 MainWindow.Schema.zan 一行接入右键菜单，控制单文件行数 <= 1200。
+    void AppendTopologyAndDdlConnMenuItems(ContextMenu cm, string connId) {
+        cm.AddItem("查看外键关系与 ER 拓扑...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenSchemaTopologyModal("");
+        });
+        cm.AddItem("导出整库结构 DDL (拓扑序)...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenBatchDdlExportModal();
+        });
+    }
+
+    void AppendTopologyAndDdlDbMenuItems(ContextMenu cm, string connId, string dbName) {
+        cm.AddItem("查看此库外键关系与 ER 拓扑...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenSchemaTopologyModal("");
+        });
+        cm.AddItem("导出此库全部结构 DDL (拓扑序)...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenBatchDdlExportModal();
+        });
+    }
+
+    void AppendTopologyTableMenuItem(ContextMenu cm, string connId, string dbName, string tblName) {
+        cm.AddItem("查看外键关系与生成多表 JOIN...", () => {
+            this.SwitchContextToConnAndDb(connId, dbName);
+            this.OpenSchemaTopologyModal(tblName);
+        });
+    }
+
+    // ---- 1. 外键关系拓扑 / Mermaid ER / 一键生成多表 JOIN ----
+
+    public void OpenSchemaTopologyModal(string focusTable) {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        this.topoFocusTable = focusTable != null ? focusTable.Trim() : "";
+        this.topoShowingJoin = this.topoFocusTable.Length > 0;
+        this.lastTopoReport = null;
+
+        string titleSuffix = this.topoFocusTable.Length > 0 ? (" · 焦点表 " + this.topoFocusTable) : "";
+        Modal m = new Modal("外键关系拓扑与 ER 图" + titleSuffix);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 720px;");
+
+        this.topoStatusLabel = new Label("正在后台扫描当前库表结构与外键依赖...");
+        this.topoStatusLabel!.AddClass("db-subtle");
+        body.Add(this.topoStatusLabel);
+
+        this.topoGridHost = Panel.Column();
+        this.topoGridHost!.AddClass("db-grid-host");
+        this.topoGridHost!.InlineStyle("min-height: 170px; max-height: 210px;");
+        body.Add(this.topoGridHost);
+
+        Flex switchBar = Flex.Row().Between().AlignCenter();
+        switchBar.AddClass("db-bar");
+        Flex modeBtns = Flex.Row().AlignCenter();
+        modeBtns.AddClass("db-subbar");
+        Button btnMermaid = new Button("Mermaid ER 源码").Secondary().Small();
+        btnMermaid.Click.Add(() => {
+            this.topoShowingJoin = false;
+            this.RefreshTopoPreviewText();
+        });
+        Button btnJoin = new Button("自动多表 JOIN SQL").Secondary().Small();
+        btnJoin.Click.Add(() => {
+            this.topoShowingJoin = true;
+            this.RefreshTopoPreviewText();
+        });
+        modeBtns.Add(btnMermaid);
+        modeBtns.Add(btnJoin);
+
+        Flex rightActs = Flex.Row().AlignCenter();
+        rightActs.AddClass("db-subbar");
+        Button btnCopy = new Button("复制当前源码").Ghost().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.topoPreviewArea != null ? this.topoPreviewArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, this.topoShowingJoin ? "已复制多表 JOIN SQL" : "已复制 Mermaid erDiagram 源码");
+            }
+        });
+        Button btnOpenJoin = new Button("在查询页签打开 JOIN").Primary().Small();
+        btnOpenJoin.Click.Add(() => {
+            DbSession? act = this.ActiveSession();
+            if (act == null || this.lastTopoReport == null) { return; }
+            string joinSql = SchemaTopologyAnalyzer.BuildJoinSqlForTable(act.ProviderId(), this.lastTopoReport!, this.topoFocusTable);
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(joinSql);
+        });
+        rightActs.Add(btnCopy);
+        rightActs.Add(btnOpenJoin);
+        switchBar.Add(modeBtns);
+        switchBar.Add(rightActs);
+        body.Add(switchBar);
+
+        TextArea ta = new TextArea("等待分析完成...");
+        ta.InlineStyle("min-height: 170px;");
+        this.topoPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnExportDdl = new Button("按此拓扑序导出整库 DDL...").Secondary().Small();
+        btnExportDdl.Click.Add(() => { this.OpenBatchDdlExportModal(); });
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnExportDdl);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        SchemaTopologyReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = SchemaTopologyAnalyzer.AnalyzeDatabaseSync(sessSnap, 120);
+        }, (Exception? ex) => {
+            if (this.topoStatusLabel == null || this.topoGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.topoStatusLabel!.Text = "外键拓扑分析失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.lastTopoReport = rep;
+                this.topoStatusLabel!.Text = "库「" + rep!.dbLabel + "」· 共 " + Convert.ToString(rep!.tableCount)
+                    + " 张表 · " + Convert.ToString(rep!.edges.Count) + " 条外键 · "
+                    + Convert.ToString(rep!.isolatedTables.Count) + " 张独立表"
+                    + (rep!.hasCycle ? " · 存在循环依赖" : " · 拓扑序无环") + "（双击关系行直达数据表）";
+                this.MountTopoEdgesGrid(sessSnap.profile.id, rep!);
+                this.RefreshTopoPreviewText();
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void RefreshTopoPreviewText() {
+        if (this.topoPreviewArea == null || this.lastTopoReport == null) { return; }
+        DbSession? act = this.ActiveSession();
+        int prov = act != null ? act.ProviderId() : Zan.Data.Orm.DbProvider.SQLite;
+        string content = this.topoShowingJoin
+            ? SchemaTopologyAnalyzer.BuildJoinSqlForTable(prov, this.lastTopoReport!, this.topoFocusTable)
+            : this.lastTopoReport!.mermaidEr;
+        this.topoPreviewArea!.SetText(content);
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+
+    void MountTopoEdgesGrid(string connId, SchemaTopologyReport rep) {
+        if (this.topoGridHost == null) { return; }
+        this.ClearHost(this.topoGridHost!);
+        if (rep.edges.Count == 0) {
+            Empty emp = new Empty("当前库未检测到显式 FOREIGN KEY 约束（仍可复制上方 Mermaid 实体清单）");
+            emp.WithIcon("database");
+            this.topoGridHost!.Add(emp);
+            return;
+        }
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("子表 (From)");
+        res.AddColumnName("外键列");
+        res.AddColumnName("父表 (References)");
+        res.AddColumnName("目标列");
+        for (int i = 0; i < rep.edges.Count; i = i + 1) {
+            ForeignKeyEdge e = rep.edges[i];
+            res.AddRow(new List<string>{ e.fromTable, e.fromColumn, e.toTable, e.toColumn });
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        string cidSnap = connId;
+        SchemaTopologyReport repSnap = rep;
+        st.CellDoubleClick.Add(() => {
+            int r = st.HitRow();
+            int c = st.HitCol();
+            if (r < 0 || r >= repSnap.edges.Count) { return; }
+            ForeignKeyEdge e = repSnap.edges[r];
+            string targetTbl = (c >= 2) ? e.toTable : e.fromTable;
+            this.CloseActiveModal();
+            this.OpenOrActivateTableTabInDb(cidSnap, this.activeDbName, targetTbl, false, 0);
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.topoGridHost!.Add(grid);
+    }
+
+    // ---- 2. 整库结构批量 DDL 导出（按外键拓扑序，支持预览/复制/查询页签/保存 .sql） ----
+
+    public void OpenBatchDdlExportModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        Modal m = new Modal("导出整库结构 DDL（外键安全拓扑序）");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 720px;");
+
+        Flex optRow = Flex.Row().Between().AlignCenter();
+        optRow.AddClass("db-bar");
+        Flex checks = Flex.Row().AlignCenter();
+        checks.AddClass("db-bar");
+
+        Checkbox chkDrop = new Checkbox("包含逆序 DROP IF EXISTS");
+        Checkbox chkIdx = new Checkbox("包含索引 DDL");
+        chkIdx.Checked.Set(true);
+        Checkbox chkView = new Checkbox("包含视图 DDL");
+        chkView.Checked.Set(true);
+        this.ddlDropCheck = chkDrop;
+        this.ddlIdxCheck = chkIdx;
+        this.ddlViewCheck = chkView;
+
+        checks.Add(chkDrop);
+        checks.Add(chkIdx);
+        checks.Add(chkView);
+
+        Button btnRebuild = new Button("重新生成").Secondary().Small();
+        btnRebuild.Click.Add(() => { this.RunBatchDdlPreview(); });
+        optRow.Add(checks);
+        optRow.Add(btnRebuild);
+        body.Add(optRow);
+
+        this.ddlStatusLabel = new Label("正在生成整库结构 DDL...");
+        this.ddlStatusLabel!.AddClass("db-subtle");
+        body.Add(this.ddlStatusLabel);
+
+        TextArea ta = new TextArea("正在导出...");
+        ta.InlineStyle("min-height: 290px;");
+        this.ddlPreviewArea = ta;
+        body.Add(ta);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+        Button btnCopy = new Button("复制全部 DDL").Secondary().Small();
+        btnCopy.Click.Add(() => {
+            string txt = this.ddlPreviewArea != null ? this.ddlPreviewArea!.GetText() : "";
+            if (txt.Length > 0) {
+                NativeClipboard.SetText(txt);
+                Toast.Show(this.app, "已复制整库结构 DDL 到剪贴板");
+            }
+        });
+        Button btnOpenTab = new Button("在查询页签打开").Secondary().Small();
+        btnOpenTab.Click.Add(() => {
+            string txt = this.ddlPreviewArea != null ? this.ddlPreviewArea!.GetText() : "";
+            if (txt.Length == 0) { return; }
+            this.CloseActiveModal();
+            this.ShowWorkspaceTab(2);
+            this.AddNewQueryTab(txt);
+        });
+        Button btnSaveFile = new Button("保存为 .sql 文件...").Primary().Small();
+        btnSaveFile.Click.Add(() => { this.SaveBatchDdlToFile(); });
+        leftActs.Add(btnCopy);
+        leftActs.Add(btnOpenTab);
+        leftActs.Add(btnSaveFile);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+        this.RunBatchDdlPreview();
+    }
+
+    void RunBatchDdlPreview() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected()) { return; }
+        BatchDdlExportOptions opts = new BatchDdlExportOptions();
+        opts.includeDrop = this.ddlDropCheck != null && this.ddlDropCheck!.Checked.Get();
+        opts.includeIndexes = this.ddlIdxCheck == null || this.ddlIdxCheck!.Checked.Get();
+        opts.includeViews = this.ddlViewCheck == null || this.ddlViewCheck!.Checked.Get();
+        opts.includeHeader = true;
+
+        if (this.ddlStatusLabel != null) { this.ddlStatusLabel!.Text = "正在后台按拓扑序生成结构 DDL..."; }
+        DbSession sessSnap = sess;
+        BatchDdlExportResult? outRes = null;
+        this.workQueue.Submit(this.app!, () => {
+            outRes = BatchDdlExporter.ExportDatabaseDdlSync(sessSnap, opts);
+        }, (Exception? ex) => {
+            if (this.ddlStatusLabel == null || this.ddlPreviewArea == null) { return; }
+            if (ex != null || outRes == null) {
+                this.ddlStatusLabel!.Text = "生成 DDL 失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.ddlStatusLabel!.Text = "已生成 " + Convert.ToString(outRes!.tableCount) + " 张表 · "
+                    + Convert.ToString(outRes!.indexCount) + " 条索引 · "
+                    + Convert.ToString(outRes!.viewCount) + " 个视图（" + Convert.ToString(outRes!.sql.Length) + " 字符）";
+                this.ddlPreviewArea!.SetText(outRes!.sql);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void SaveBatchDdlToFile() {
+        string sqlText = this.ddlPreviewArea != null ? this.ddlPreviewArea!.GetText() : "";
+        if (sqlText.Trim().Length == 0) {
+            Toast.Show(this.app, "当前没有可保存的 DDL 内容");
+            return;
+        }
+        if (!this.CanUseNativeFileDialog()) {
+            NativeClipboard.SetText(sqlText);
+            Toast.Show(this.app, "已复制整库 DDL 到剪贴板");
+            return;
+        }
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "保存整库结构 DDL 脚本";
+        opts.DefaultName = "schema_ddl_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".sql";
+        opts.Owner = this.app != null ? this.app!.WindowHandle() : (nint)0;
+        FileDialogFilter fSql = new FileDialogFilter("SQL 脚本 (*.sql)");
+        fSql.Add("sql");
+        opts.Filters.Add(fSql);
+        string snapSql = sqlText;
+        FileDialog.SaveFile(opts, (FileDialogResult r) => {
+            if (r == null || r.Canceled || !r.Ok || r.Path == null) { return; }
+            string targetPath = r.Path;
+            this.workQueue.Submit(this.app!, () => {
+                ConnectionStore.AtomicWriteAllText(targetPath, snapSql);
+            }, (Exception? ex) => {
+                if (ex != null) {
+                    Toast.Show(this.app, "保存 DDL 文件失败: " + ex.Message);
+                } else {
+                    Toast.Show(this.app, "已保存整库结构 DDL -> " + targetPath);
+                    this.SetStatus("已导出结构 DDL -> " + targetPath);
+                }
+                if (this.app != null) { this.app!.RequestRedraw(); }
+            });
+        });
+    }
+}
