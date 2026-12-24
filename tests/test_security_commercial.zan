@@ -530,6 +530,27 @@ public class DbAdminSecurityCommercialTest {
                 && ddlOut.sql.IndexOf("-- View: v_order_summary", 0) >= 0,
                 "BatchDdlExporter exports reverse-order DROP, topo-order CREATE TABLE, indexes & views");
 
+            // 9. SchemaAuditor (NO_PK warning, redundant left-prefix index warning, empty table info, Markdown export)
+            searchSess!.RunCommandSync("CREATE TABLE audit_nopk_log (msg TEXT, tag TEXT)");
+            searchSess!.RunCommandSync("CREATE INDEX idx_orders_user_only ON orders(user_id)");
+            SchemaIntrospector.RefreshCatalogSync(searchSess!);
+            SchemaAuditReport audRep = SchemaAuditor.AuditDatabaseSync(searchSess!, 50);
+            bool foundNoPk = false;
+            bool foundRedIdx = false;
+            for (int ai = 0; ai < audRep.rows.Count; ai = ai + 1) {
+                TableAuditRow ar = audRep.rows[ai];
+                if (ar.tableName == "audit_nopk_log" && !ar.hasPk && ar.severity == 2 && ar.findings.IndexOf("缺少主键") >= 0) {
+                    foundNoPk = true;
+                }
+                if (ar.tableName == "orders" && ar.redundantIdxCount >= 1 && ar.severity == 2 && ar.findings.IndexOf("冗余索引") >= 0) {
+                    foundRedIdx = true;
+                }
+            }
+            string audMd = SchemaAuditor.FormatMarkdownReport(audRep);
+            Check(audRep.tableCount == 5 && audRep.warningCount >= 2 && foundNoPk && foundRedIdx
+                && audMd.IndexOf("| audit_nopk_log |") >= 0 && audMd.IndexOf("冗余索引") >= 0,
+                "SchemaAuditor detects NO_PK, left-prefix redundant index & formats Markdown report");
+
             sMgr.CloseSession(sampleProf.id);
         }
 

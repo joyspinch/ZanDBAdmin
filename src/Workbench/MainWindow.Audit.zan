@@ -1,0 +1,290 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+using Zan.Gui;
+using Zan.Gui.DataTable;
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Widget;
+
+namespace ZanDBAdmin;
+
+// MainWindow 整库表健康与索引审计面板 + 两行记录逐字段差异对比弹窗（100% 确定性，零 AI）。
+public partial class MainWindow {
+    Label? auditStatusLabel = null;
+    Panel? auditGridHost = null;
+    SchemaAuditReport? lastAuditReport = null;
+
+    Panel? rowDiffGridHost = null;
+    Checkbox? rowDiffOnlyCheck = null;
+    Label? rowDiffSummaryLabel = null;
+    DbResult? rowDiffFullRes = null;
+    DbResult? rowDiffOnlyRes = null;
+
+    // ---- 1. 整库表健康与索引审计面板 ----
+
+    public void OpenSchemaAuditModal() {
+        DbSession? sess = this.ActiveSession();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine)) {
+            Toast.Show(this.app, "请先连接一个 SQL 数据库");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+        this.lastAuditReport = null;
+
+        Modal m = new Modal("整库表健康与索引审计报告");
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 780px;");
+
+        this.auditStatusLabel = new Label("正在后台统计各表精确行数、主键状态与冗余索引...");
+        this.auditStatusLabel!.AddClass("db-subtle");
+        body.Add(this.auditStatusLabel);
+
+        this.auditGridHost = Panel.Column();
+        this.auditGridHost!.AddClass("db-grid-host");
+        this.auditGridHost!.InlineStyle("min-height: 320px; max-height: 400px;");
+        body.Add(this.auditGridHost);
+
+        Flex footer = Flex.Row().Between().AlignCenter();
+        footer.AddClass("db-bar");
+        Flex leftActs = Flex.Row().AlignCenter();
+        leftActs.AddClass("db-subbar");
+        Button btnCopyMd = new Button("复制 Markdown 审计报告").Primary().Small();
+        btnCopyMd.Click.Add(() => {
+            if (this.lastAuditReport != null) {
+                NativeClipboard.SetText(SchemaAuditor.FormatMarkdownReport(this.lastAuditReport!));
+                Toast.Show(this.app, "已复制 Markdown 表健康审计报告");
+            }
+        });
+        Button btnOpenTopo = new Button("查看外键 ER 拓扑...").Secondary().Small();
+        btnOpenTopo.Click.Add(() => { this.OpenSchemaTopologyModal(""); });
+        leftActs.Add(btnCopyMd);
+        leftActs.Add(btnOpenTopo);
+
+        Button btnClose = new Button("关闭").Ghost().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(leftActs);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        m.Show(this.app);
+
+        DbSession sessSnap = sess;
+        SchemaAuditReport? rep = null;
+        this.workQueue.Submit(this.app!, () => {
+            rep = SchemaAuditor.AuditDatabaseSync(sessSnap, 120);
+        }, (Exception? ex) => {
+            if (this.auditStatusLabel == null || this.auditGridHost == null) { return; }
+            if (ex != null || rep == null) {
+                this.auditStatusLabel!.Text = "表健康审计失败: " + (ex != null ? ex.Message : "未知错误");
+            } else {
+                this.lastAuditReport = rep;
+                this.auditStatusLabel!.Text = "库「" + rep!.dbLabel + "」· " + Convert.ToString(rep!.tableCount)
+                    + " 张表 · 总行数 " + Convert.ToString(rep!.totalRows)
+                    + " · 警告 " + Convert.ToString(rep!.warningCount)
+                    + " · 提示 " + Convert.ToString(rep!.noticeCount)
+                    + " · 健康 " + Convert.ToString(rep!.healthyCount)
+                    + "（耗时 " + Convert.ToString(rep!.elapsedMs) + " ms · 双击表名浏览数据，双击右侧列直达表结构）";
+                this.MountSchemaAuditGrid(sessSnap.profile.id, rep!);
+            }
+            if (this.app != null) { this.app!.RequestRedraw(); }
+        });
+    }
+
+    void MountSchemaAuditGrid(string connId, SchemaAuditReport rep) {
+        if (this.auditGridHost == null) { return; }
+        this.ClearHost(this.auditGridHost!);
+        if (rep.rows.Count == 0) {
+            Empty emp = new Empty("当前数据库没有可审计的数据表");
+            emp.WithIcon("table");
+            this.auditGridHost!.Add(emp);
+            return;
+        }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(7);
+        res.AddColumnName("数据表");
+        res.AddColumnName("精确行数");
+        res.AddColumnName("字段数");
+        res.AddColumnName("二级索引");
+        res.AddColumnName("主键");
+        res.AddColumnName("评级");
+        res.AddColumnName("巡检发现");
+        for (int i = 0; i < rep.rows.Count; i = i + 1) {
+            TableAuditRow r = rep.rows[i];
+            res.AddRow(new List<string>{
+                r.tableName,
+                Convert.ToString(r.rowCount),
+                Convert.ToString(r.colCount),
+                Convert.ToString(r.idxCount),
+                r.hasPk ? "有" : "缺失",
+                r.SeverityLabel(),
+                r.findings
+            });
+        }
+
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res, false);
+        DbResultRowSource src = new DbResultRowSource(res);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        string cidSnap = connId;
+        SchemaAuditReport repSnap = rep;
+        st.CellDoubleClick.Add(() => {
+            int r = st.HitRow();
+            int c = st.HitCol();
+            if (r < 0 || r >= repSnap.rows.Count) { return; }
+            string tblName = repSnap.rows[r].tableName;
+            int targetTab = (c >= 2) ? 1 : 0;
+            this.CloseActiveModal();
+            this.OpenOrActivateTableTabInDb(cidSnap, this.activeDbName, tblName, false, targetTab);
+        });
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 28;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.auditGridHost!.Add(grid);
+    }
+
+    // ---- 2. 两行记录逐字段差异对比（Side-by-Side Row Diff） ----
+
+    public void OpenRowDiffModal(DbResult res, int rowA, int rowB, bool isBrowseGrid) {
+        if (res == null || rowA < 0 || rowB < 0 || rowA >= res.RowCount() || rowB >= res.RowCount()) {
+            Toast.Show(this.app, "需要至少两行有效记录才能对比差异");
+            return;
+        }
+        if (this.activeModal != null) { this.CloseActiveModal(); }
+
+        DbResultRowSource? src = isBrowseGrid ? this.browseRowSource : null;
+        string colA = "行 #" + Convert.ToString(rowA + 1);
+        string colB = "行 #" + Convert.ToString(rowB + 1);
+
+        DbResult full = new DbResult();
+        full.SetColumnCount(4);
+        full.AddColumnName("字段名");
+        full.AddColumnName(colA);
+        full.AddColumnName(colB);
+        full.AddColumnName("状态");
+
+        DbResult onlyDiff = new DbResult();
+        onlyDiff.SetColumnCount(4);
+        onlyDiff.AddColumnName("字段名");
+        onlyDiff.AddColumnName(colA);
+        onlyDiff.AddColumnName(colB);
+        onlyDiff.AddColumnName("状态");
+
+        int diffCnt = 0;
+        int sameCnt = 0;
+        for (int c = 0; c < res.ColumnCount(); c = c + 1) {
+            string cn = res.GetColumnName(c);
+            bool nullA = src != null ? src.IsCellNull(rowA, c) : res.IsNull(rowA, c);
+            bool nullB = src != null ? src.IsCellNull(rowB, c) : res.IsNull(rowB, c);
+            string valA = nullA ? "NULL" : (src != null ? src.RawValue(rowA, c) : res.GetString(rowA, c));
+            string valB = nullB ? "NULL" : (src != null ? src.RawValue(rowB, c) : res.GetString(rowB, c));
+            bool isDiff = (nullA != nullB) || (valA != valB);
+            string stTxt = isDiff ? "≠ 差异" : "相同";
+
+            List<string> rFull = new List<string>{ cn, valA, valB, stTxt };
+            full.AddRow(rFull);
+            if (isDiff) {
+                diffCnt = diffCnt + 1;
+                onlyDiff.AddRow(new List<string>{ cn, valA, valB, stTxt });
+            } else {
+                sameCnt = sameCnt + 1;
+            }
+        }
+
+        this.rowDiffFullRes = full;
+        this.rowDiffOnlyRes = onlyDiff;
+
+        Modal m = new Modal("记录逐字段对比 · " + colA + " vs " + colB);
+        m.Actions(new List<Control>());
+        this.activeModal = m;
+
+        Panel body = Panel.Column();
+        body.AddClass("db-confirm-body");
+        body.InlineStyle("min-width: 700px;");
+
+        Flex topBar = Flex.Row().Between().AlignCenter();
+        topBar.AddClass("db-bar");
+        this.rowDiffSummaryLabel = new Label("共 " + Convert.ToString(res.ColumnCount())
+            + " 个字段 · 差异 " + Convert.ToString(diffCnt) + " 项 · 相同 " + Convert.ToString(sameCnt) + " 项");
+        this.rowDiffSummaryLabel!.AddClass("db-subtle");
+
+        Checkbox chkOnly = new Checkbox("仅显示差异字段");
+        chkOnly.Checked.Set(diffCnt > 0);
+        this.rowDiffOnlyCheck = chkOnly;
+        chkOnly.Change.Add(() => { this.RenderRowDiffGrid(); });
+
+        topBar.Add(this.rowDiffSummaryLabel);
+        topBar.Add(chkOnly);
+        body.Add(topBar);
+
+        this.rowDiffGridHost = Panel.Column();
+        this.rowDiffGridHost!.AddClass("db-grid-host");
+        this.rowDiffGridHost!.InlineStyle("min-height: 280px; max-height: 380px;");
+        body.Add(this.rowDiffGridHost);
+
+        Flex footer = Flex.Row().End().AlignCenter();
+        footer.AddClass("db-bar");
+        Button btnCopyMd = new Button("复制对比 Markdown").Secondary().Small();
+        btnCopyMd.Click.Add(() => {
+            bool only = this.rowDiffOnlyCheck != null && this.rowDiffOnlyCheck!.Checked.Get();
+            DbResult? target = only ? this.rowDiffOnlyRes : this.rowDiffFullRes;
+            if (target != null && target!.RowCount() > 0) {
+                NativeClipboard.SetText(DataExporter.ToMarkdownTable(target!));
+                Toast.Show(this.app, "已复制记录对比 Markdown 表格");
+            }
+        });
+        Button btnClose = new Button("关闭").Primary().Small();
+        btnClose.Click.Add(() => { this.CloseActiveModal(); });
+        footer.Add(btnCopyMd);
+        footer.Add(btnClose);
+        body.Add(footer);
+
+        m.Add(body);
+        this.RenderRowDiffGrid();
+        m.Show(this.app);
+    }
+
+    void RenderRowDiffGrid() {
+        if (this.rowDiffGridHost == null) { return; }
+        this.ClearHost(this.rowDiffGridHost!);
+        bool only = this.rowDiffOnlyCheck != null && this.rowDiffOnlyCheck!.Checked.Get();
+        DbResult? res = only ? this.rowDiffOnlyRes : this.rowDiffFullRes;
+        if (res == null || res!.RowCount() == 0) {
+            Empty emp = new Empty("这两行所有字段的值完全一致");
+            emp.WithIcon("check");
+            this.rowDiffGridHost!.Add(emp);
+            if (this.app != null) { this.app!.RequestRedraw(); }
+            return;
+        }
+        List<DataColumn> cols = DbResultRowSource.BuildColumns(res!, false);
+        DbResultRowSource src = new DbResultRowSource(res!);
+        DataTableState st = new DataTableState();
+        st.TitleRowHeight = 28;
+        st.showRowNum = true;
+        st.showSelect = false;
+        st.striped = true;
+        st.showStatusBar = false;
+        st.ScaleDefaultWidths = true;
+
+        DataTableControl grid = new DataTableControl(cols, src, st);
+        grid.RowHeightPx = 26;
+        grid.AddClass("db-grid");
+        grid.Grow();
+        this.rowDiffGridHost!.Add(grid);
+        if (this.app != null) { this.app!.RequestRedraw(); }
+    }
+}

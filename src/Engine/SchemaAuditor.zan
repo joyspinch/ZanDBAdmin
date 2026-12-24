@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ZanDBAdmin;
+
+// 单张数据表的健康巡检与索引审计结果。
+[ThreadSafe]
+public class TableAuditRow {
+    public string tableName = "";
+    public long rowCount = 0L;
+    public int colCount = 0;
+    public int idxCount = 0;
+    public int fkCount = 0;
+    public bool hasPk = false;
+    public int redundantIdxCount = 0;
+    public int severity = 0; // 0=健康, 1=提示, 2=警告
+    public string findings = "";
+
+    public TableAuditRow(string tableName) {
+        this.tableName = tableName != null ? tableName : "";
+    }
+
+    public string SeverityLabel() {
+        if (this.severity >= 2) { return "警告"; }
+        if (this.severity == 1) { return "提示"; }
+        return "健康";
+    }
+}
+
+// 整库表健康与索引审计报告。
+[ThreadSafe]
+public class SchemaAuditReport {
+    public string dbLabel = "";
+    public int tableCount = 0;
+    public long totalRows = 0L;
+    public int warningCount = 0;
+    public int noticeCount = 0;
+    public int healthyCount = 0;
+    public long elapsedMs = 0L;
+    public List<TableAuditRow> rows = new List<TableAuditRow>();
+
+    public SchemaAuditReport() { }
+}
+
+// 整库表健康巡检与冗余索引规则审计引擎（100% 确定性规则，零 AI）：
+// 检查缺少主键、重复/左前缀冗余索引、大表无二级索引、宽表（>=25列）及空表统计。
+public class SchemaAuditor {
+    static string NormalizeIndexCols(string rawCols) {
+        if (rawCols == null || rawCols.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int n = rawCols.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = rawCols[i] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13 || c == 96 || c == 34 || c == 91 || c == 93) {
+                continue;
+            }
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            byte[] one = new byte[1];
+            one[0] = (byte)c;
+            sb.Append(one.ToStr(0, 1));
+        }
+        return sb.ToString();
+    }
+
+    static bool IsSystemAutoIndex(string idxName) {
+        if (idxName == null || idxName.Length == 0) { return true; }
+        string low = idxName.Trim().ToLower();
+        return low == "primary" || low.StartsWith("sqlite_autoindex_") || low.EndsWith("_pkey");
+    }
+
+    // 统计表内重复或被其他索引左前缀完全覆盖的非唯一冗余索引数。
+    public static int CountRedundantIndexes(List<IndexMeta> indexes, out List<string> details) {
+        details = new List<string>();
+        if (indexes == null || indexes.Count < 2) { return 0; }
+
+        List<string> names = new List<string>();
+        List<string> normCols = new List<string>();
+        List<bool> uniques = new List<bool>();
+        for (int i = 0; i < indexes.Count; i = i + 1) {
+            IndexMeta im = indexes[i];
+            if (SchemaAuditor.IsSystemAutoIndex(im.name)) { continue; }
+            string nc = SchemaAuditor.NormalizeIndexCols(im.columns);
+            if (nc.Length == 0) { continue; }
+            names.Add(im.name);
+            normCols.Add(nc);
+            uniques.Add(im.unique);
+        }
+
+        int redundant = 0;
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string ci = normCols[i];
+            bool covered = false;
+            string coveredBy = "";
+            for (int j = 0; j < names.Count; j = j + 1) {
+                if (i == j) { continue; }
+                string cj = normCols[j];
+                if (ci == cj) {
+                    if (j < i || (!uniques[i] && uniques[j])) {
+                        covered = true;
+                        coveredBy = names[j];
+                        break;
+                    }
+                } else if (!uniques[i] && cj.StartsWith(ci + ",")) {
+                    covered = true;
+                    coveredBy = names[j];
+                    break;
+                }
+            }
+            if (covered) {
+                redundant = redundant + 1;
+                details.Add(names[i] + " 被 " + coveredBy + " 覆盖");
+            }
+        }
+        return redundant;
+    }
+
+    public static SchemaAuditReport AuditDatabaseSync(DbSession sess, int maxTables) {
+        SchemaAuditReport rep = new SchemaAuditReport();
+        if (sess == null || !sess.IsConnected() || EngineKind.IsRedis(sess.profile.engine) || sess.catalog == null) {
+            return rep;
+        }
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        SchemaCatalog cat = sess.catalog;
+        rep.dbLabel = (cat.multiDbTree && cat.currentDatabase.Length > 0)
+            ? cat.currentDatabase
+            : (sess.profile.database.Length > 0 ? sess.profile.database : sess.profile.name);
+
+        int cap = maxTables > 0 ? maxTables : 120;
+        for (int i = 0; i < cat.tables.Count && rep.rows.Count < cap; i = i + 1) {
+            TableMeta tm = cat.tables[i];
+            if (tm.IsView() || tm.IsRedisDb() || tm.sqlSchema == "VECTOR") { continue; }
+            if (!tm.detailLoaded) {
+                SchemaIntrospector.LoadTableDetailSync(sess, tm);
+            }
+            long cnt = CrudEngine.CountRowsSync(sess, tm.QualifiedSqlName(), "");
+            if (cnt < 0L) { cnt = tm.rowCountEstimate >= 0L ? tm.rowCountEstimate : 0L; }
+            else { tm.rowCountEstimate = cnt; }
+
+            TableAuditRow row = new TableAuditRow(tm.name);
+            row.rowCount = cnt;
+            row.colCount = tm.columns.Count;
+            row.hasPk = tm.PrimaryKeyColumns().Count > 0;
+            row.fkCount = SchemaTopologyAnalyzer.ParseForeignKeysFromDdl(tm.name, tm.ddl).Count;
+
+            int secondaryIdx = 0;
+            for (int k = 0; k < tm.indexes.Count; k = k + 1) {
+                if (!SchemaAuditor.IsSystemAutoIndex(tm.indexes[k].name)) {
+                    secondaryIdx = secondaryIdx + 1;
+                }
+            }
+            row.idxCount = secondaryIdx;
+
+            List<string> notes = new List<string>();
+            if (!row.hasPk) {
+                row.severity = 2;
+                notes.Add("缺少主键");
+            }
+
+            List<string> redDetails = new List<string>();
+            row.redundantIdxCount = SchemaAuditor.CountRedundantIndexes(tm.indexes, out redDetails);
+            if (row.redundantIdxCount > 0) {
+                row.severity = 2;
+                notes.Add("冗余索引(" + Convert.ToString(row.redundantIdxCount) + "): " + redDetails[0]);
+            }
+
+            if (row.rowCount >= 100L && row.idxCount == 0) {
+                if (row.severity < 1) { row.severity = 1; }
+                notes.Add("无二级索引");
+            }
+            if (row.colCount >= 25) {
+                if (row.severity < 1) { row.severity = 1; }
+                notes.Add("宽表(" + Convert.ToString(row.colCount) + "列)");
+            }
+            if (row.rowCount == 0L) {
+                notes.Add("空表");
+            }
+
+            if (notes.Count == 0) {
+                row.findings = "结构健康";
+            } else {
+                StringBuilder fb = new StringBuilder();
+                for (int n = 0; n < notes.Count; n = n + 1) {
+                    if (n > 0) { fb.Append(" · "); }
+                    fb.Append(notes[n]);
+                }
+                row.findings = fb.ToString();
+            }
+
+            rep.rows.Add(row);
+            rep.totalRows = rep.totalRows + row.rowCount;
+            if (row.severity >= 2) { rep.warningCount = rep.warningCount + 1; }
+            else if (row.severity == 1) { rep.noticeCount = rep.noticeCount + 1; }
+            else { rep.healthyCount = rep.healthyCount + 1; }
+        }
+
+        // 按严重度降序、行数降序排列，优先暴露高风险大表
+        for (int i = 0; i < rep.rows.Count; i = i + 1) {
+            for (int j = i + 1; j < rep.rows.Count; j = j + 1) {
+                TableAuditRow a = rep.rows[i];
+                TableAuditRow b = rep.rows[j];
+                bool swap = (b.severity > a.severity) || (b.severity == a.severity && b.rowCount > a.rowCount);
+                if (swap) {
+                    rep.rows[i] = b;
+                    rep.rows[j] = a;
+                }
+            }
+        }
+
+        rep.tableCount = rep.rows.Count;
+        rep.elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
+        return rep;
+    }
+
+    public static string FormatMarkdownReport(SchemaAuditReport rep) {
+        if (rep == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# 数据库表健康与索引审计报告 — " + rep.dbLabel + "\n\n");
+        sb.Append("- 扫描表数：" + Convert.ToString(rep.tableCount)
+            + " | 总行数：" + Convert.ToString(rep.totalRows)
+            + " | 警告：" + Convert.ToString(rep.warningCount)
+            + " | 提示：" + Convert.ToString(rep.noticeCount)
+            + " | 健康：" + Convert.ToString(rep.healthyCount) + "\n\n");
+        sb.Append("| 表名 | 行数 | 字段数 | 二级索引 | 主键 | 评级 | 巡检发现 |\n");
+        sb.Append("| :--- | ---: | ---: | ---: | :---: | :---: | :--- |\n");
+        for (int i = 0; i < rep.rows.Count; i = i + 1) {
+            TableAuditRow r = rep.rows[i];
+            sb.Append("| " + r.tableName
+                + " | " + Convert.ToString(r.rowCount)
+                + " | " + Convert.ToString(r.colCount)
+                + " | " + Convert.ToString(r.idxCount)
+                + " | " + (r.hasPk ? "有" : "缺失")
+                + " | " + r.SeverityLabel()
+                + " | " + r.findings + " |\n");
+        }
+        return sb.ToString();
+    }
+}

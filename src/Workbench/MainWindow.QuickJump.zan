@@ -338,6 +338,7 @@ public partial class MainWindow {
         this.AddQuickActionCandidate(16, "全库跨表搜索数据...", "在当前数据库所有 SQL 表中按关键字检索命中行并双击直达");
         this.AddQuickActionCandidate(17, "查看外键关系与 ER 拓扑 (Mermaid / JOIN)...", "解析全库外键依赖拓扑、生成 Mermaid erDiagram 与多表 JOIN SQL");
         this.AddQuickActionCandidate(18, "导出整库结构 DDL (外键安全拓扑序)...", "按父表优先拓扑序批量导出建表、索引与视图 DDL 并支持保存 .sql");
+        this.AddQuickActionCandidate(19, "整库表健康与索引审计报告...", "统计各表精确行数、检测缺失主键与左前缀冗余索引并导出 Markdown");
     }
 
     void AddQuickActionCandidate(int actionCode, string title, string sub) {
@@ -525,6 +526,7 @@ public partial class MainWindow {
             else if (it.intArg == 16) { this.OpenGlobalDataSearchModal(); }
             else if (it.intArg == 17) { this.OpenSchemaTopologyModal(this.activeTableName); }
             else if (it.intArg == 18) { this.OpenBatchDdlExportModal(); }
+            else if (it.intArg == 19) { this.OpenSchemaAuditModal(); }
         }
     }
 

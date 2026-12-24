@@ -35,6 +35,10 @@ public partial class MainWindow {
             this.ActivateConnectionSilent(connId);
             this.OpenBatchDdlExportModal();
         });
+        cm.AddItem("整库表健康与索引审计...", () => {
+            this.ActivateConnectionSilent(connId);
+            this.OpenSchemaAuditModal();
+        });
     }
 
     void AppendTopologyAndDdlDbMenuItems(ContextMenu cm, string connId, string dbName) {
@@ -45,6 +49,10 @@ public partial class MainWindow {
         cm.AddItem("导出此库全部结构 DDL (拓扑序)...", () => {
             this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
             this.OpenBatchDdlExportModal();
+        });
+        cm.AddItem("此库表健康与索引审计...", () => {
+            this.ActivateAndLoadDatabaseInTree(connId, dbName, false);
+            this.OpenSchemaAuditModal();
         });
     }
 

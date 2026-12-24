@@ -795,6 +795,19 @@ public partial class MainWindow {
         items.Add(TableContextMenuItem.Item("展开查看 / JSON 格式化 (" + colName + ")...", "code", (s, ds, r, c) => {
             this.OpenLargeFieldEditorModal(row, safeCol);
         }));
+        if (targetSelRows.Count >= 2) {
+            int cmpA = targetSelRows[0];
+            int cmpB = targetSelRows[1];
+            items.Add(TableContextMenuItem.Item("逐字段对比已选 2 行 (#" + Convert.ToString(cmpA + 1) + " vs #" + Convert.ToString(cmpB + 1) + ")...", "eye", (s, ds, r, c) => {
+                this.OpenRowDiffModal(res, cmpA, cmpB, true);
+            }));
+        } else if (row + 1 < res.RowCount()) {
+            int cmpA = row;
+            int cmpB = row + 1;
+            items.Add(TableContextMenuItem.Item("与下一行逐字段对比 (#" + Convert.ToString(cmpA + 1) + " vs #" + Convert.ToString(cmpB + 1) + ")...", "eye", (s, ds, r, c) => {
+                this.OpenRowDiffModal(res, cmpA, cmpB, true);
+            }));
+        }
 
         if (allowInlineEdit) {
             items.Add(TableContextMenuItem.Item("批量修改选中行「" + colName + "」值" + selBadge + " (暂存)...", "edit", (s, ds, r, c) => {
@@ -892,6 +905,13 @@ public partial class MainWindow {
         items.Add(TableContextMenuItem.Item("复制此列值为 SQL IN (...)", "terminal", (s, ds, r, c) => {
             this.CopyColumnAsSqlInClause(res, null, safeCol, false);
         }));
+        if (row + 1 < res.RowCount()) {
+            int cmpA = row;
+            int cmpB = row + 1;
+            items.Add(TableContextMenuItem.Item("与下一行逐字段对比 (#" + Convert.ToString(cmpA + 1) + " vs #" + Convert.ToString(cmpB + 1) + ")...", "eye", (s, ds, r, c) => {
+                this.OpenRowDiffModal(res, cmpA, cmpB, false);
+            }));
+        }
         items.Add(TableContextMenuItem.Item("复制单元格值", "copy", (s, ds, r, c) => {
             NativeClipboard.SetText(cellVal);
             Toast.Show(this.app, "已复制单元格内容");
